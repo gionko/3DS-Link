@@ -53,6 +53,15 @@ UdsHle* g_hle = nullptr;
 GateSite g_sites[kMaxSites];
 u32 g_site_count = 0;
 
+// The exit guard's words (InstallExitGuard), noted by InstallSvcHooks in its own two passes over the text when it keeps room for the guard's
+// trampoline (a New 3DS with Luma3DS), so that the guard reads the text no more: where each ARM svc 0x03 is, and how many Thumb `svc 3`
+// halfwords there are (counted only). A game has 1-3 ARM ones; past kMaxExitSites the guard reads the text once for them (the list is full).
+constexpr u32 kMaxExitSites = 32;
+u32 g_exit_sites[kMaxExitSites];
+u32 g_exit_site_count = 0; // every ARM svc 0x03 word found (the first kMaxExitSites of them are in g_exit_sites)
+u32 g_exit_thumb = 0;
+bool g_exit_noted = false; // InstallSvcHooks looked for them (reserve_exit_tramp)
+
 // The gate's page (ctr/gate_page.hpp) and its header; the swap flips the header's flag (CloseGate, OpenGate) and nothing else.
 GatePage g_gate_page;
 GateHeader* g_gate = nullptr;
@@ -784,11 +793,66 @@ u32 RewriteStubbedGspWrappers() {
     return rewritten;
 }
 
+namespace {
+
+// InstallSvcHooks's two passes over the game's text. The sites: every ARM svc 0x32 / 0x23, one word each (the instruction after the svc stays
+// the game's own, wherever it is and whatever it is); Thumb call sites are only counted (a Thumb "svc 0x32" is the halfword 0xDF32). With
+// kExitWords (a New 3DS with Luma3DS: the exit guard comes next, InstallExitGuard) the same passes note the guard's ARM svc 0x03 words and
+// count its Thumb `svc 3` halfwords (0xDF03), so that the guard reads the text no more; without it the loops are the ones they were.
+template <bool kExitWords>
+__attribute__((noinline)) u32 FindTextSites(u32 first, u32 end, HookStats* stats) {
+    u32 found = 0;
+    u32 exit_words = 0;
+    for (u32 addr = first; addr + 4 <= end; addr += 4) {
+        const u32 word = *reinterpret_cast<const u32*>(addr);
+        bool framework_site = false;
+        if (!IsHookSite(word, addr, g_framework_sites, g_framework_site_count, &framework_site)) {
+            if (framework_site) {
+                ++stats->framework_sites;
+                Log("hook: svc at 0x%08lx left to CTRPluginFramework (it hooks GSPGPU::RegisterInterruptRelayQueue)",
+                    static_cast<unsigned long>(addr));
+            } else if (kExitWords && word == kSvcExitProcess) { // (the exit guard's: noted, never a site of the gate)
+                if (exit_words < kMaxExitSites) {
+                    g_exit_sites[exit_words] = addr;
+                }
+                ++exit_words;
+            }
+            continue;
+        }
+        ++found;
+        if (g_site_count < kMaxSites) {
+            g_sites[g_site_count++] = {addr, word};
+        }
+    }
+    u32 exit_thumb = 0;
+    for (u32 addr = first; addr + 2 <= end; addr += 2) {
+        const u16 half = *reinterpret_cast<const u16*>(addr);
+        if (kExitWords && (half & 0xFF00) != 0xDF00) {
+            continue; // (not a Thumb svc: most halfwords, with one test for the two it looks for)
+        }
+        if (half == 0xDF32) {
+            ++stats->thumb_candidates;
+        } else if (kExitWords && half == 0xDF03) {
+            ++exit_thumb;
+        }
+    }
+    if (kExitWords) {
+        g_exit_site_count = exit_words;
+        g_exit_thumb = exit_thumb;
+    }
+    return found;
+}
+
+} // namespace
+
 HookStats InstallSvcHooks(UdsHle* hle, bool reserve_exit_tramp) {
     HookStats stats;
     g_hle = hle;
     g_site_count = 0;
     g_gate = nullptr;
+    g_exit_site_count = 0;
+    g_exit_thumb = 0;
+    g_exit_noted = false;
 
     stats.text_start = kGameTextBase;
     stats.text_size = CTRPluginFramework::Process::GetTextSize();
@@ -809,31 +873,10 @@ HookStats InstallSvcHooks(UdsHle* hle, bool reserve_exit_tramp) {
     // The framework hooks one of the game's svc 0x32 words by itself: do not touch that one.
     g_framework_site_count = FindFrameworkSites(ReadGameWord, nullptr, first, end, g_framework_sites, kMaxFrameworkSites);
 
-    // The sites: every ARM svc 0x32 / 0x23 of the text (nothing in the game is written yet). One word each: the instruction after the svc
-    // stays the game's own, wherever it is and whatever it is.
-    u32 found = 0;
-    for (u32 addr = first; addr + 4 <= end; addr += 4) {
-        const u32 word = *reinterpret_cast<const u32*>(addr);
-        bool framework_site = false;
-        if (!IsHookSite(word, addr, g_framework_sites, g_framework_site_count, &framework_site)) {
-            if (framework_site) {
-                ++stats.framework_sites;
-                Log("hook: svc at 0x%08lx left to CTRPluginFramework (it hooks GSPGPU::RegisterInterruptRelayQueue)",
-                    static_cast<unsigned long>(addr));
-            }
-            continue;
-        }
-        ++found;
-        if (g_site_count < kMaxSites) {
-            g_sites[g_site_count++] = {addr, word};
-        }
-    }
-    // Thumb call sites are only counted (a Thumb "svc 0x32" is the halfword 0xDF32).
-    for (u32 addr = first; addr + 2 <= end; addr += 2) {
-        if (*reinterpret_cast<const u16*>(addr) == 0xDF32) {
-            ++stats.thumb_candidates;
-        }
-    }
+    // The sites: every ARM svc 0x32 / 0x23 of the text (nothing in the game is written yet), and the exit guard's words when it will be installed.
+    // Two copies of the passes: an Old 3DS and Azahar, where there is no guard, run them as before, with no test more at every word.
+    g_exit_noted = reserve_exit_tramp;
+    const u32 found = reserve_exit_tramp ? FindTextSites<true>(first, end, &stats) : FindTextSites<false>(first, end, &stats);
 
     // The gate's page, then the gate, the stubs and the sites (azl/gate_plan.hpp: WriteGate, the function the host tests run).
     const GateBlob blob{azl_gate_begin, static_cast<u32>(reinterpret_cast<u32>(azl_gate_end) - reinterpret_cast<u32>(azl_gate_begin)),
@@ -1006,17 +1049,14 @@ ExitGuardStats InstallExitGuard(void (*guard)(), u32 stack_top) {
     const u32 off_fn = static_cast<u32>(reinterpret_cast<u32>(azl_exit_tramp_fn) - reinterpret_cast<u32>(azl_exit_tramp_begin));
     const u32 off_stack = static_cast<u32>(reinterpret_cast<u32>(azl_exit_tramp_stack) - reinterpret_cast<u32>(azl_exit_tramp_begin));
     const u32 off_state = static_cast<u32>(reinterpret_cast<u32>(azl_exit_tramp_state) - reinterpret_cast<u32>(azl_exit_tramp_begin));
-    // (the sites first, counted, so that a game with none leaves the page as it was)
-    for (u32 addr = text; addr + 4 <= text + text_size; addr += 4) {
-        if (*reinterpret_cast<const u32*>(addr) == kSvcExitProcess) {
-            ++stats.sites;
-        }
+    // (the sites first, counted, so that a game with none leaves the page as it was: InstallSvcHooks noted them in its own passes, before it
+    //  wrote anything, and it writes no svc 0x03 word)
+    if (!g_exit_noted) {
+        stats.why_not = "the hooks did not note the svc 0x03 words";
+        return stats;
     }
-    for (u32 addr = text; addr + 2 <= text + text_size; addr += 2) {
-        if (*reinterpret_cast<const u16*>(addr) == 0xDF03) {
-            ++stats.thumb;
-        }
-    }
+    stats.sites = g_exit_site_count;
+    stats.thumb = g_exit_thumb;
     if (stats.sites == 0) {
         stats.why_not = "no ARM svc 0x03 in the game's text";
         return stats;
@@ -1031,7 +1071,11 @@ ExitGuardStats InstallExitGuard(void (*guard)(), u32 stack_top) {
     svcFlushProcessDataCache(CUR_PROCESS_HANDLE, tramp, tramp_bytes);
     svcInvalidateEntireInstructionCache();
     stats.tramp = tramp;
-    for (u32 addr = text; addr + 4 <= text + text_size; addr += 4) {
+    // (the noted words; with the list full, every word of the text once, as before. Each is looked at again before it is written)
+    const bool listed = g_exit_site_count <= kMaxExitSites;
+    const u32 candidates = listed ? g_exit_site_count : text_size / 4;
+    for (u32 i = 0; i < candidates; ++i) {
+        const u32 addr = listed ? g_exit_sites[i] : text + 4 * i;
         if (*reinterpret_cast<const u32*>(addr) != kSvcExitProcess) {
             continue;
         }

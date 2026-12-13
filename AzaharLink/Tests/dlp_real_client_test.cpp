@@ -26,6 +26,12 @@
 //        scans again every 10 s: NETCODE point 7); a session played to 9 while the others go on announcing
 //   R5c  frames of the announcement lost on their way to the probe: one group short (the probe closes with a later group), every frame 3
 //        for 2 s (the probe gives up at kProbeCollectMs with a part, the host is probed again at once and listed)
+//   R6m  six Azahar hosts of Luigi, more than the probes' cache holds (verification of 2026-12-03), 10 s of
+//        scan: a listed host never evicted from the cache (a full cache keeps a verified host until the lobby drops it), four hosts listed,
+//        about one probe per host
+//   R6x  a mixed room: four Azahar hosts of ANOTHER game hosting and verified, then one host of Luigi starts (verification of 2026-12-03, round
+//        two): the cache keeps only the hosts the game wants (ScanWanted), so the host of Luigi is probed and listed, and never evicted while
+//        listed
 //   R6f  a host listed by a second searcher fills up (its beacon total == max): it leaves that list
 //   R9c  a host whose announcement has a malformed frame, and one that announces nothing (EndHosting): ignored for the rest of the scan
 //        (probed once), never listed
@@ -498,6 +504,140 @@ static void R6_Three() {
     CheckHost(h1);
     CheckHost(h2);
     CheckHost(h3);
+    CHECK_RULES();
+}
+
+/// R6m (verification of 2026-12-03): six Azahar hosts of Luigi in the room, more than the engine's table of beacons and the probes' cache
+/// hold (kHeardLobbies = kProbeCache = 4; design R19: four are seen). The engine's table turns at every beacon; a new host in it must not
+/// evict a verified host the lobby still lists, or each probe makes room for the next one for ever: a probe every 0.5-1 s for the whole
+/// scan, and listed hosts that leave the game's list for kGroupTtlMs and come back. 10 s of scan: at every round every host of the game's
+/// list is a verified host of the cache, at least four hosts listed, and about one probe per host. (A host the engine's table leaves out
+/// for kGroupTtlMs still leaves the list - R19 - and may then make room for another one, probed: counted, not a failure.)
+static void R6m_SixHosts() {
+    std::printf("R6m: six Azahar hosts of Luigi, more than the probes' cache holds\n");
+    g_rules.Reset();
+    MockRoom room;
+    constexpr u32 kHosts = 6;
+    static_assert(kHosts > RealDlpNet::kProbeCache + 1, "more hosts than the cache holds, and more than one too many");
+    const char* names[kHosts] = {"L1", "L2", "L3", "L4", "L5", "L6"};
+    std::vector<std::unique_ptr<AzaharDlpHost>> hosts;
+    for (u32 i = 0; i < kHosts; ++i) {
+        hosts.push_back(std::make_unique<AzaharDlpHost>(room, static_cast<u8>(10 + i), names[i], kLuigiChild, 1, 70u + i));
+    }
+    RClient c(room, 2, "Client");
+    std::vector<UdsEngine*> engines;
+    for (auto& h : hosts) {
+        engines.push_back(&h->e());
+    }
+    engines.push_back(&c.e());
+    Ticker ticker(engines);
+    for (auto& h : hosts) {
+        h->StartHosting(true, 6);
+    }
+    CHECK_EQ(c.lobby.ClientInitialize(nullptr, 4), 0u);  // (a list of four: every host of the cache can be listed)
+    CHECK_EQ(c.lobby.ClientStartScan(kLuigiChild), 0u);
+    bool listed[kHosts] = {};
+    u32 entered[kHosts] = {}, left[kHosts] = {}, evicted_listed = 0;
+    u32 at_s[4] = {};  // (the probes at 2, 4, 6, 8 s)
+    bool at_set[4] = {};
+    const u64 t0 = platform::NowMs();
+    GroupView v;
+    PumpUntil(c, 10000, [&] {
+        for (u32 i = 0; i < kHosts; ++i) {
+            const bool in = c.lobby.ClientTitleInfo(hosts[i]->mac(), &v) == 0;
+            entered[i] += in && !listed[i] ? 1 : 0;
+            left[i] += !in && listed[i] ? 1 : 0;
+            listed[i] = in;
+            evicted_listed += in && c.net.HeardState(hosts[i]->mac()) != RealDlpNet::kHeardVerified ? 1 : 0;
+        }
+        const u64 mark = (platform::NowMs() - t0) / 2000;
+        if (mark >= 1 && mark <= 4 && !at_set[mark - 1]) {
+            at_set[mark - 1] = true;
+            at_s[mark - 1] = c.net.counters().probes;
+        }
+        return false;
+    });
+    const u32 probes = c.net.counters().probes;
+    u32 shown = 0, gone = 0;
+    std::printf("   probes: %u (at 2/4/6/8/10 s: %u %u %u %u %u), rounds with a listed host out of the cache: %u\n", probes, at_s[0], at_s[1], at_s[2],
+                at_s[3], probes, evicted_listed);
+    for (u32 i = 0; i < kHosts; ++i) {
+        std::printf("   host %s: entered the list %u, left it %u\n", names[i], entered[i], left[i]);
+        shown += entered[i] != 0 ? 1 : 0;
+        gone += left[i];
+    }
+    std::printf("   left the list in all: %u (R19: a host the engine's table left out for kGroupTtlMs)\n", gone);
+    CHECK(probes <= 2 * kHosts);  // (about one per host, R19 making a few more; the eviction made 9-20)
+    CHECK(shown >= RealDlpNet::kProbeCache);  // (design R19: four are seen)
+    CHECK_EQ(evicted_listed, 0u);  // (a host the game sees is never evicted from the cache: no flicker made by the probes)
+    c.lobby.ClientStopScan();
+    CheckClean(c, "after StopScan");
+    CHECK_EQ(c.lobby.ClientFinalize(), 0u);
+    for (auto& h : hosts) {
+        CheckHost(*h);
+    }
+    CHECK_RULES();
+}
+
+/// R6x (verification of 2026-12-03, round two): four Download Play hosts of ANOTHER game already hosting and verified (the cache full), then
+/// one host of Luigi starts. ScanRead reports every verified host of any game; only the lobby knows its game: a full cache must keep only the
+/// hosts the lobby wants (ScanWanted), never those it drops (another game, or a full host), or the host of Luigi is never probed nor listed.
+/// 10 s of scan after it starts: it is listed, and at every round it is listed its entry is a verified one of the cache.
+static void R6x_MixedRoom() {
+    std::printf("R6x: four hosts of another game verified, then one host of Luigi\n");
+    g_rules.Reset();
+    MockRoom room;
+    constexpr u32 kOthers = RealDlpNet::kProbeCache;
+    std::vector<std::unique_ptr<AzaharDlpHost>> hosts;
+    for (u32 i = 0; i < kOthers; ++i) {
+        hosts.push_back(std::make_unique<AzaharDlpHost>(room, static_cast<u8>(10 + i), "Other", kOtherChild, 1, 90u + i));
+    }
+    hosts.push_back(std::make_unique<AzaharDlpHost>(room, static_cast<u8>(30), "Luigi", kLuigiChild, 1, 99u));
+    AzaharDlpHost& luigi = *hosts[kOthers];
+    RClient c(room, 2, "Client");
+    std::vector<UdsEngine*> engines;
+    for (auto& h : hosts) {
+        engines.push_back(&h->e());
+    }
+    engines.push_back(&c.e());
+    Ticker ticker(engines);
+    for (u32 i = 0; i < kOthers; ++i) {
+        hosts[i]->StartHosting(true, 6);
+    }
+    CHECK_EQ(c.lobby.ClientInitialize(nullptr, 4), 0u);
+    CHECK_EQ(c.lobby.ClientStartScan(kLuigiChild), 0u);
+    const bool full = PumpUntil(c, 6000, [&] {
+        u32 n = 0;
+        for (u32 i = 0; i < kOthers; ++i) {
+            n += c.net.HeardState(hosts[i]->mac()) == RealDlpNet::kHeardVerified ? 1 : 0;
+        }
+        return n == kOthers;
+    });
+    CHECK(full);  // (the cache is full of hosts of the other game before the host of Luigi starts)
+    luigi.StartHosting(true, 6);
+    const u32 p0 = c.net.counters().probes;
+    GroupView v;
+    u32 rounds = 0, rounds_in = 0, evicted_listed = 0;
+    PumpUntil(c, 10000, [&] {
+        ++rounds;
+        const bool in = c.lobby.ClientTitleInfo(luigi.mac(), &v) == 0;
+        rounds_in += in ? 1 : 0;
+        evicted_listed += in && c.net.HeardState(luigi.mac()) != RealDlpNet::kHeardVerified ? 1 : 0;
+        return false;
+    });
+    std::printf("   Luigi listed in %u of %u rounds, probes after it started: %u, rounds listed out of the cache: %u\n", rounds_in, rounds,
+                c.net.counters().probes - p0, evicted_listed);
+    CHECK(rounds_in > 0);  // (the refuted round one: 0 - the cache kept the other game's hosts, ScanRead stamped them)
+    CHECK_EQ(evicted_listed, 0u);
+    for (u32 i = 0; i < kOthers; ++i) {
+        CHECK(c.lobby.ClientTitleInfo(hosts[i]->mac(), &v) != 0);  // (another game: never listed)
+    }
+    c.lobby.ClientStopScan();
+    CheckClean(c, "after StopScan");
+    CHECK_EQ(c.lobby.ClientFinalize(), 0u);
+    for (auto& h : hosts) {
+        CheckHost(*h);
+    }
     CHECK_RULES();
 }
 
@@ -1533,6 +1673,8 @@ int main() {
     (void)&R5c_ProbeLosses;
     (void)&R6f_Full;
     (void)&R6_Three;
+    (void)&R6m_SixHosts;
+    (void)&R6x_MixedRoom;
     (void)&R9c_R12c;
     (void)&R3a_Ours;
     (void)&Rel_Paths;
@@ -1554,6 +1696,8 @@ int main() {
     R5c_ProbeLosses(true);
     R6f_Full();
     R6_Three();
+    R6m_SixHosts();
+    R6x_MixedRoom();
     R9c_R12c();
     R3a_Ours();
     Rel_Paths();

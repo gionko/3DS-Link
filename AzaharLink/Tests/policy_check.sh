@@ -131,6 +131,29 @@ need_after Sources/main.cpp "    if (g_chat_keys == Key::Select || clash(g_chat_
 need_after Sources/main.cpp "    if (clash(g_chat_keys, g_menu_keys)) {" "        g_menu_keys = ParseKeys(azl::ini::kDefaultMenuKey) | Key::Select;" "a menu chord that still clashes takes its default"
 need_order Sources/main.cpp "    g_menu_keys = ParseKeys(cfg.menu_key) | Key::Select;" "    if (g_chat_keys == Key::Select || clash(g_chat_keys, g_menu_keys)) {" "the clash is looked for with the menu's chord read"
 need_line Tests/log_files_test.cpp '    CHECK(ini::ChordsNested("L+Left+Select", "l+left") && ini::ChordsNested("L+Select", ini::kDefaultChatKey));' "the ini test checks the nested chords"
+# (verification of 3/12, P13; the user's choice: a warning, the chord is saved all the same) a chord that holds Rosalina's menu keys or is held by
+# them is told in the toast; the keys come from Luma3DS's own sdmc:/luma/config.ini (read only), Luma3DS's default L+Down+Select without them
+# (repair of P13: read with ReadForeignTextFile, which puts no config.ini.bak back, never with ReadTextFile; only the 0x23FF bytes Luma3DS reads;
+# an indented line is more of the previous key's value, as Luma3DS's inih takes it; second repair: a line inih cannot read stops the reading
+# and Luma3DS keeps what it had read (INI_STOP_ON_FIRST_ERROR, ini_parse_string >= 0), lines of at most 199 bytes as inih reads them)
+need Includes/azl/ini_values.hpp 'constexpr const char* kRosalinaDefaultCombo = "L+Down+Select";' "Rosalina's keys without config.ini are Luma3DS's default"
+need_after Includes/azl/ini_values.hpp "inline bool ChordMeetsRosalina(const std::string& chord, unsigned rosalina) {" "    return rosalina != 0 && ((x & rosalina) == x || (x & rosalina) == rosalina);" "a chord meets Rosalina's keys when one holds the other"
+need_line Includes/azl/ini_values.hpp '        if (section != "rosalina" || name != "rosalina_menu_combo") {' "Rosalina's keys are the key rosalina_menu_combo of [rosalina], as Luma3DS reads it"
+need_line Includes/azl/ini_values.hpp '        const bool more = !previous.empty() && space(line[0]);' "an indented line is more of the previous key's value, as Luma3DS's inih takes it"
+need_line Includes/azl/ini_values.hpp 'constexpr std::size_t kLumaConfigReadBytes = 0x2400 - 1;' "Rosalina's keys are looked for only in the bytes of config.ini Luma3DS reads"
+need_line Includes/azl/ini_values.hpp "                return combo; // (no ']': inih stops here, Luma3DS keeps what it had read)" "a '[section' without ']' stops the reading of config.ini, what was read before it is kept, as Luma3DS does"
+need_line Includes/azl/ini_values.hpp "                return combo; // (no '=' or ':': inih stops here, Luma3DS keeps what it had read)" "a line without '=' or ':' stops the reading of config.ini, what was read before it is kept, as Luma3DS does"
+need_line Includes/azl/ini_values.hpp '    constexpr std::size_t kLumaLineBytes = 200 - 1; // (INI_MAX_LINE with its NUL: a longer line comes in pieces of 199 bytes)' "config.ini is read in lines of at most 199 bytes, as Luma3DS's inih reads it"
+need_line Tests/log_files_test.cpp '    CHECK(ini::RosalinaComboFrom(rx + "junk\n").text == "R+X" && ini::RosalinaComboFrom(rx + "key ; x = 1\n").text == "R+X");' "the ini test checks that a line inih cannot read keeps the keys read before it"
+need_line ConfigApp/source/pages_config.cpp '    if (setup::ReadForeignTextFile(azl::ini::kLumaConfigPath, azl::ini::kLumaConfigReadBytes, luma) != setup::LoadResult::Loaded) {' "the app reads Rosalina's keys from Luma3DS's config.ini, only reading it"
+[ "$(tr -d '\r' < ConfigApp/source/pages_config.cpp | grep -c 'ReadTextFile(azl::ini::kLumaConfigPath')" = "0" ] || fail "ConfigApp/source/pages_config.cpp reads Luma3DS's config.ini with ReadTextFile, which puts a config.ini.bak back in its place (a write on Luma3DS's folder)"
+need_line ConfigApp/source/fileio.cpp '    FILE* f = std::fopen(path.c_str(), "rb"); // (read only: no rename, no .bak)' "ReadForeignTextFile opens the file only to read it"
+tr -d '\r' < ConfigApp/source/fileio.cpp | awk '/^LoadResult ReadForeignTextFile\(/ { on = 1 } on { print } on && /^}$/ { exit }' | sed 's://.*$::' | grep -q -E 'rename|remove|"wb"|\.bak' && fail "ConfigApp/source/fileio.cpp: ReadForeignTextFile renames, removes or writes a file (Luma3DS's config.ini is only read)"
+need_line Tests/settings_test/settings_test.cpp '    CHECK(!fs::exists(ini) && fs::exists(bak)); // nothing written on Luma3DS'"'"'s folder' "the settings test checks that a config.ini.bak of Luma3DS is left as it is"
+need_after ConfigApp/source/pages_config.cpp "    const azl::ini::RosalinaCombo rosalina = azl::ini::RosalinaComboFrom(luma);" "    if (azl::ini::ChordMeetsRosalina(chord, rosalina.bits)) {" "the toast of a saved chord warns when it meets Rosalina's keys"
+need ConfigApp/source/pages_config.cpp 'ToastChordSaved("Menu keys: ", chord);' "the menu's keys, once saved, are checked against Rosalina's"
+need ConfigApp/source/pages_config.cpp 'ToastChordSaved("Chat keys: ", chord);' "the chat's keys, once saved, are checked against Rosalina's"
+need_line Tests/log_files_test.cpp '    CHECK(ini::ChordMeetsRosalina("L+Select", none.bits) && ini::ChordMeetsRosalina("L+Down", none.bits));' "the ini test checks the chords that meet Rosalina's keys"
 # The chat is OFF by default since 2026-11-19 (the user's choice for the build 2h: In-game chat and In-game menu both off in a new file; it was on
 # since 2026-11-04 - a file that says chat=1 keeps it on, it can be switched on in the app and in the in-game menu), and its lines are
 # at the bottom left of the top screen until the user moves them. The word in the file is one of four; anything else is the default, read
@@ -1210,7 +1233,8 @@ need ConfigApp/source/pages_check.cpp "return summary_ ? \"Continue\" : \"Save &
 need ConfigApp/source/pages_startup.cpp "setup::ShouldOfferLoader(g.loader, g.cfg.enabled && g.cfg.tunnel)" "the Plugin Loader question is asked on the first start too, before the summary"
 need ConfigApp/source/titles.cpp "catalog_build(&impl->ctx, &impl->catalog, OnProgress)" "the scan is the module's own catalog_build, with a progress count"
 # The module's log is opened by its own sender and receiver, and by 3DS Link Delivery (the Download Play host has no module code of its own) through the bridge's
-# dl_log_open / dl_log_close, which only the page of 3DS Link Delivery calls: no other file of the app, and no other line of the bridge, opens it.
+# dl_log_open / dl_log_close, which only the page of 3DS Link Delivery calls (and the bridge's own search for rooms, when the wireless stops under it): no other
+# file of the app, and no other line of the bridge, opens it.
 if grep -rn -E 'ts_log_open|ts_log_close' ConfigApp/source; then
   fail "the app opens the delivery module's log (only its own sender and receiver, and the bridge's dl_log_open for 3DS Link Delivery, open it)"
 fi
@@ -1253,9 +1277,22 @@ fi
 need ConfigApp/source/pages_dlp.cpp 'bk_get(BK_DLP_CHECKSUM_IV, cfg.iv);' "the app gives the Download Play library the IV of its checksum"
 need ConfigApp/dlph/dlph.c 'ctr[i] = G.cfg.iv[i] ^ G.cfg.mac[i % 6];' "the checksum's counter is the caller's IV xor the MAC"
 need ConfigApp/dlph/dlph.c 'L("no checksum IV in the configuration (cfg.iv)"); return false;' "the library refuses to open without an IV"
+# a room the system took down by itself (the wireless switch, sleep: status 11, then 3) is noticed: 1 s without "host" (6 and bit 0 of the mask) or without a status,
+# then the room is closed on this side too and made again every 2 s by the path that was already there (otherwise "Room open" for ever, and no room)
+need ConfigApp/dlph/dlph.c 'if (R_FAILED(csrc) || cs.status != 6 || !(cs.node_bitmask & 1)) {' "the library notices that the system took its room down (wireless off)"
+need ConfigApp/dlph/dlph.c '#define NETLOST_MS      1000 ' "a passing status of the firmware (~100 ms) does not re-make the room: 1 s of it does"
+need ConfigApp/dlph/dlph.c 'G.retry_at = now_ms();                                                // the path at the top makes it again every 2 s' "a room the system took down is made again by the retry path"
 # The Download Play child carries the descriptor makerom makes itself with the wildcard programId (tried on a console, 2026-10-23): no file of Nintendo's is needed by default
 need ../DlpLink/tools/build_all.sh 'DLP_AD="${DLP_AD:-wild}" bash DlpLink/tools/build_cias.sh' "the checks and the reference child are made with the descriptor of makerom by default"
 need ../DlpLink/tools/make_dlp_child.sh 'AD_ARG=wild; if [ "${DLP_AD:-wild}" = file ]' "the reference child takes the descriptor of makerom unless a file is asked for"
+# The reference child is the oracle of the composer. makerom puts the files into the RomFS in the order the file system lists the folder (it does not sort), the composer writes one
+# order (3dslink.cia, AzaharLink.3gx, manifest.txt): on the ext4 of the development PC the listing happened to come out so, on a clean clone built on tmpfs it did not (2026-12-11).
+# So makerom reads a copy of the stage made where the order can be had, and the listing is read back first.
+need ../DlpLink/tools/make_dlp_child.sh 'ROMFS_ORDER="3dslink.cia AzaharLink.3gx manifest.txt"' "the order that the reference child must have is the composer's (dlpc.c writes 3dslink.cia, AzaharLink.3gx, manifest.txt)"
+need ../DlpLink/tools/make_dlp_child.sh '-DCHILD_ROMFS="$ROMFS_DIR"' "makerom reads the files from the folder whose listing order was checked (it keeps the order of the file system), not from the stage"
+need ../DlpLink/tools/make_dlp_child.sh 'for base in /dev/shm "${TMPDIR:-/tmp}" "$OUT"; do' "the folder is made in tmpfs first (it lists in creation order or the reverse, never by hash), then in the other places"
+need ../DlpLink/tools/make_dlp_child.sh '[ -n "$ROMFS_DIR" ] || { echo "ERROR: no folder lists' "a disk that cannot give the order stops the build at once, not later in the composer's test"
+! grep -q -F -- '-DCHILD_ROMFS="$STAGE"' ../DlpLink/tools/make_dlp_child.sh || fail "make_dlp_child.sh gives makerom the stage folder itself: the order of the RomFS would be the file system's"
 need ../DlpLink/tools/make_child_model.sh 'AD_ARG=wild; if [ "${DLP_AD:-wild}" = file ]' "the model of the child takes the descriptor of makerom unless a file is asked for"
 need ../DlpLink/tools/finalize_child.py 'struct.pack_into("<Q", ad, 0x200, 0x00040001FFFFFFFF)' "the descriptor of makerom gets the wildcard programId"
 # The Plugin Loader: the commands were checked against Luma3DS's sysmodules/rosalina/source/plugin/plgloader.c (the server), plgldr.c (its
@@ -1343,14 +1380,86 @@ if ! VENDOR_OUT=$(bash Tests/titleshare_vendor_check.sh 2>&1); then
   echo "$VENDOR_OUT"
   fail "the copy of the delivery module in ConfigApp/titleshare is not the original plus its documented patches (Tests/titleshare_vendor_check.sh)"
 fi
-need Tests/titleshare_vendor_check.sh 'ALLOWED="common/proto.c common/proto.h common/sdcrypt.c source/catalog.c source/ctx.c source/log.c source/log.h source/main.c source/net.h source/power.c source/receiver.c source/receiver.h source/sender.c source/sender.h"' "only these fourteen files of the module may be patched (the last six on the user's requests, 2026-10-16 and 2026-10-17)"
+need Tests/titleshare_vendor_check.sh 'ALLOWED="common/ciastream.c common/proto.c common/proto.h common/sched.c common/sched.h common/sdcrypt.c common/store.c common/store.h source/catalog.c source/ctx.c source/log.c source/log.h source/main.c source/net.h source/power.c source/receiver.c source/receiver.h source/sender.c source/sender.h"' "only these nineteen files of the module may be patched (six on the user's requests, 2026-10-16 and 2026-10-17; ciastream.c for the certificates and the scheduler, the store, proto, the sender and the receiver for the Old 3DS rules, 2026-12-06)"
 need Tests/titleshare_vendor_check.sh "patch --binary -R -p1" "the proof applies the patch backwards to the copy and compares the md5 of the originals"
 need Tests/titleshare_vendor_check.sh 'cmp -s "$TMP/$f" "$DIR/$f"' "where the originals are, original plus patch is compared with the copy byte for byte"
-need ConfigApp/titleshare/PATCHES.md "the thirteen patches" "the patches are documented"
+need ConfigApp/titleshare/PATCHES.md "the fifteen patches" "the patches are documented"
 need_line ConfigApp/Makefile $'TS_COMMON\t:=\taes catcache cia_front ciastream contentpath flow ncchname pace proto room runcache sched sdcrypt seed sha256 store win' "the module files the app builds, by name (all of common/)"
 need_line ConfigApp/Makefile $'TS_SOURCE\t:=\tamsink catalog ctx log power receiver sender' "the module files the app builds, by name (all of source/ but main.c: the module's own text screens are not built)"
-need_line ConfigApp/Makefile $'TS_HOST\t\t:=\tdelivery hostcfg logrot builtin_keys' "the bridge to the module (the one file that includes its headers for the app), with what the app tells the module, the log's rotation and the two built-in values (builtin_keys)"
+need_line ConfigApp/Makefile $'TS_HOST\t\t:=\tdelivery hostcfg logrot builtin_keys radio certsdb' "the bridge to the module (the one file that includes its headers for the app), with what the app tells the module, the log's rotation, the two built-in values (builtin_keys) and the local wireless (radio)"
 need_line ConfigApp/Makefile $'SOURCES\t\t:=\tsource ../Sources/azl ../Sources/enet' "TitleShare's folders are not scanned for sources: its files are built from the list only"
+
+# The chain of certificates of a virtual CIA (2026-12-06): certs.db is a DIFF container whose blocks exist in two copies (the maps say which one is valid). The old search of the
+# file's bytes found nothing on an Old 3DS (a certificate half in each copy) and demanded a development certificate (CA00000004). The reader of the container
+# (titleshare_host/certsdb.c, tested by Tests/certsdb_test.c) takes the three certificates by name through the maps and accepts only the retail chain (SHA-256).
+need ConfigApp/titleshare/common/ciastream.c "certsdb_retail_chain(certsDb, certsDbSize, cpName, certs, NULL)" "the chain of a virtual CIA is read from certs.db as the DIFF container it is"
+! grep -q 'cia_find_certs(' ConfigApp/titleshare/common/ciastream.c || fail "ciastream.c searches the bytes of certs.db again (cia_find_certs): not the DIFF container"
+need ConfigApp/titleshare_host/certsdb.c "static const uint8_t kRetailChainSha[32] = {0xc7, 0x2e, 0x1c, 0xa5, 0x61, 0xdc, 0x9b, 0xc8," "the retail chain's SHA-256 is the one a CIA carries"
+need ConfigApp/titleshare_host/certsdb.c 'retail ? kRetailChainSha : NULL' "the CP0000000b chain must be the retail one, never a chain of other bytes"
+! grep -q 'CA00000004' ConfigApp/titleshare_host/certsdb.c || fail "certsdb.c names CA00000004 again: the chain does not stand on a development certificate"
+need ConfigApp/titleshare_host/delivery.c 'send check: %016llX refused: %s' "a title that cannot be sent says why in the log of Titles Delivery"
+need ConfigApp/titleshare_host/delivery.c 'int dl_certs_report(char* out, size_t out_size) {' "the log can say what the virtual CIAs stand on"
+need ConfigApp/source/dlp_guest.cpp 'source.route_k_why()' "the log of the guests says why route K failed"
+need ConfigApp/source/dlp_guest.cpp 'dl_certs_report(report, sizeof(report))' "and what certs.db said"
+need Tests/run.sh '"$OUT/certsdb_test" "$OUT/certsdb_fixtures"' "the reader of certs.db is tested on every run"
+# (2026-12-08, F2 of the merge for 1.1.5, the user's decision: diagnostics only) The log of a room of Titles Delivery says what certs.db says and the last refused check:
+# the page checks the titles before the module's sender opens the room's log, so the bridge says both at the room's first tick with its log open, once (tested on the
+# very delivery.c by Tests/delivery_log_test.c). Nothing else changes: the ticks, the answers and the texts of the screens.
+need_after ConfigApp/titleshare_host/delivery.c 'static int send_adapter(void* arg, const ts_sender_stats* st) {' '    log_room_open(); //' "certslog: the room's first tick with its log open says what certs.db says and the refusal kept"
+need_line ConfigApp/titleshare_host/delivery.c "    gCertsLogged = 0; // (F2) the room has a log of its own: what certs.db says is said in it, at the room's first tick (log_room_open)" "certslog: what certs.db says is said once per room, not once in all"
+need_stmt ConfigApp/titleshare_host/delivery.c 'log_refusal(gCat->items[item].tid, why);' "certslog: a refused check is said at once with the log open, else kept for the room"
+need_stmt ConfigApp/titleshare_host/delivery.c 'gRefusedKept = 1;' "certslog: a refusal found with the log closed is kept"
+need_stmt ConfigApp/titleshare_host/delivery.c 'log_refusal(gRefusedTid, why);' "certslog: the refusal kept is said in the room's log (from a copy: log_refusal is never given the text it keeps)"
+need_line Tests/run.sh '  "$OUT/delivery_log_test"' "certslog: the log of a room is tested on every run (the line that runs it: the line that builds it has the name too)"
+# The receive round of an Old 3DS (2026-12-06, plan R1 of analysis/titledelivery-old3ds-2026-11-30): bounded at 64 frames or 20 ms, for a console the system SAID is not a New one,
+# and the next round starts at once; any other console runs the loop as it always did (titleshare_host/rx_batch.h, tested by Tests/rx_batch_test.c).
+need ConfigApp/titleshare_host/rx_batch.h '#define TS_RX_BATCH 64u' "an Old's round takes 64 frames at most"
+need ConfigApp/titleshare_host/rx_batch.h '#define TS_RX_MS 20u' "and 20 ms at most"
+need ConfigApp/titleshare_host/rx_batch.h 'return ok && !isNew;' "an Old is a console the system said is not a New one (a failed call is not)"
+need ConfigApp/titleshare/source/receiver.c 'if(rx_batch_leave(1, batch, elapsed)) {' "the receive loop leaves at the limit"
+need ConfigApp/titleshare/source/receiver.c 'nt.rxLimit = oldKnown; // (2026-12-06) the receive round is bounded on an Old 3DS only (rx_batch.h)' "the limit is on only for an Old the system recognised"
+need ConfigApp/titleshare/source/receiver.c 'if(n->rxLimit && batch > 0) {' "and never on another console"
+need_line Tests/run.sh '  "$OUT/rx_batch_test"' "the bound of the receive round is tested on every run (the line that runs it: the line that builds it has the name too)"
+
+# Old 3DS rules R2 and S1 (2026-12-06, decided 2026-12-01 in analysis/titledelivery-old3ds-2026-11-30/piano-titlesdelivery.md): on a console APT_CheckNew3DS SAID is not New (one recognition, oldKnown):
+# R2 the parking never writes over a running AM operation and the blocks of other titles are dropped meanwhile (store.c); S1 the READY declares the class and the sender serves the slow
+# console first, with no limit to the cost for the others (sched.c, proto.c, sender.c). Nothing changes on a New console: the proofs are Tests/ts_old_rules.sh and Tests/wp_slow_check.sh.
+need ConfigApp/titleshare/source/receiver.c 'oldKnown = rx_is_old(R_SUCCEEDED(newRc), isNewNow);' "the Old is recognised once, by the successful answer 'not New' (never !isNew)"
+need ConfigApp/titleshare/source/receiver.c 'store_set_slow_sd(store, oldKnown);' "R2 is switched on in the store only on a recognised Old"
+need ConfigApp/titleshare/source/receiver.c 'nt.cls = oldKnown ? TS_CLASS_SLOW : 0;' "S1: only a recognised Old declares itself slow in its READY"
+[ "$(grep -c -F 'if(pk->slowSd && gate == TS_GATE_VALVE) {' ConfigApp/titleshare/source/receiver.c)" = "2" ] || fail "R2: on an Old the valve does not let the parker write over AM, at its first look and after its wait (two places in receiver.c)"
+need ConfigApp/titleshare/source/receiver.c 'return (wt->slowSd || firstWrite) ? TS_AM_STUCK_FIRST_MS : TS_AM_STUCK_MS;' "R2: an AM operation on an Old keeps the parker still for 60 s, not 20"
+need ConfigApp/titleshare/common/store.c 'if(s->slowSd && s->active >= 0 && ti != s->active && !s->starved) {' "R2: another title's block is dropped while the installer works (never when it is dry)"
+need ConfigApp/titleshare/common/proto.c 'size_t tail = cls != 0 ? 1 : 0; // classe 0 (New): gli stessi byte di prima' "S1: a New console's READY is the same bytes as before"
+need ConfigApp/titleshare/common/sched.h '#define TS_SLOW_RUN 15 ' "S1: at most fifteen picks of precedence in a row"
+need ConfigApp/titleshare/source/sender.c 'sched_set_class(sc, token, ts_unpack_ready_class(rx, actual));' "S1: the class of the READY reaches the scheduler"
+! grep -q 'S1_SIM' ConfigApp/Makefile Makefile 2>/dev/null || fail "S1_SIM (the simulator's switches, -DS1_SIM) is named in a Makefile: the app must run the constants"
+need Tests/run.sh 'bash Tests/ts_old_rules.sh "$OUT"' "R2 and S1 are tested on every run (cases, rule off, mutants, neutrality against the original module)"
+need Tests/run.sh 'bash Tests/wp_slow_check.sh "$OUT"' "the parker and the writer of R2 are tested on the real receiver.c code"
+need Tests/ts_old_rules.sh 'PIN_STORE=7a8f6849be3e90f1' "the neutral answers of the store with no Old declared"
+need Tests/ts_old_rules.sh 'PIN_SCHED=1549b40852aca1c7' "the neutral sequence of the scheduler with no slow console declared"
+
+# A wireless the system takes away (the wireless switch above all; 1.1.5): one module opens and closes it and brings it back for every service of the app
+# (titleshare_host/radio.c, tested on a PC by Tests/radio_test.c). A stopped service (status 11, 0xC9411002) comes back only closed and opened again; a refused
+# bind leaves its slot taken in libctru.
+w=$(grep -rlE '\buds(Init|Exit)\(' ConfigApp/source ConfigApp/titleshare_host ConfigApp/dlph ConfigApp/titleshare/common ConfigApp/titleshare/source | grep -v '/titleshare/source/main\.c$' | tr '\n' ' ')
+[ "$w" = "ConfigApp/titleshare_host/radio.c " ] || fail "udsInit / udsExit are called outside ConfigApp/titleshare_host/radio.c ($w): a second owner of the wireless breaks the recovery"
+need ConfigApp/titleshare_host/radio.c "const Result r = udsInit(shared_mem, NULL);" "the wireless is opened as the module opened it"
+need_after ConfigApp/titleshare_host/radio.c 'radio_log(who, "servizio fermo: lo chiudo (udsExit)");' "udsExit();" "a stopped service is closed (which also gives up the exclusive state of NDM) before it is opened again"
+need ConfigApp/titleshare_host/radio.c "if(ctx->BindNodeID != 0) {" "a bind slot is given back only by a context that holds one"
+need ConfigApp/titleshare_host/radio_logic.h "return rc >= 0 && status == RL_STATUS_CLIENT && total_nodes >= 2;" "the room we joined is there only when the status says client: a stopped service keeps the old count of the nodes"
+need ConfigApp/titleshare_host/radio_logic.h "return rc >= 0 && status == RL_STATUS_HOST && (node_bitmask & 1) != 0;" "our room is there only when the status says host and our bit is up"
+[ "$(grep -c 'if(rl_client_up((int32_t) lr, cs.status, cs.total_nodes)) {' ConfigApp/titleshare/source/receiver.c)" = "2" ] || fail "the receiver looks at its link with rl_client_up, before the start and during the transfer"
+need ConfigApp/titleshare/source/sender.c "if(rl_host_up((int32_t) nr, ncs.status, ncs.node_bitmask)) {" "the sender notices that its room is gone"
+need_after ConfigApp/titleshare/source/sender.c "static Result make_room(udsBindContext* bind, const ts_appdata* ad) {" "udsGenerateDefaultNetworkStruct(&ns, TS_WLANCOMM_ID, 0, TS_NET_NODES);" "the room made again is the room of the start"
+need ConfigApp/titleshare/source/sender.c "radio_link_start(&roomLink);" "the room is made again on a thread of its own: the screen and B stay alive"
+need ConfigApp/titleshare/source/receiver.c "radio_link_start(&preLink);" "before the start the search for the sender runs on a thread of its own: the screen and B stay alive"
+need ConfigApp/titleshare/source/receiver.c "radio_link_cancel(&preLink);" "no recovery thread outlives the receiving"
+[ "$(grep -c -F 'radio_link_cancel(&roomLink);' ConfigApp/titleshare/source/sender.c)" = "2" ] || fail "no recovery thread outlives the room: it is cancelled at the end of the sending and at its cleanup (two places in sender.c)"
+need ConfigApp/titleshare_host/delivery.c 'if(!radio_ready("ricerca delle stanze")) {' "the search for rooms brings a stopped wireless back too"
+need ConfigApp/source/pages_dlp.cpp "cfg.radio_ready = OnRadioReady;" "3DS Link Delivery gives the Download Play library the recovery of the wireless"
+need ConfigApp/dlph/dlph.c "if (G.bind.BindNodeID) udsUnbind(&G.bind);" "a room that cannot be made gives its bind slot back (fifteen taken and no room can be made any more)"
+need ConfigApp/dlph/dlph.c "bool ready = G.cfg.radio_ready(G.cfg.user, G.create_rc);" "the library asks whether the wireless is ready before it makes a room that is gone again"
 
 # 3DS Link Delivery: this console as a Download Play host (pages_dlp.cpp, over the library in ConfigApp/dlph, which is DlpLink/host unchanged:
 # Tests/dlph_vendor_check.sh proves it against ConfigApp/dlph/MANIFEST.md5). What the entry promises is pinned here, because a slip in any of it
@@ -1407,7 +1516,7 @@ fi
 need ConfigApp/titleshare_host/delivery.c "return sender_run(gCtx, &gMan, send_adapter, NULL);" "sending is the module's own sender_run"
 need ConfigApp/titleshare_host/delivery.c "return receiver_run(gCtx, &gPicked, recv_adapter, NULL);" "receiving is the module's own receiver_run, in the room that was picked"
 need ConfigApp/titleshare_host/delivery.c "sender_check_title(gCtx, gCat->items[item].tid, &t, why, sizeof(why))" "a title is checked by the module before it is offered"
-need ConfigApp/titleshare_host/delivery.c "udsInit(TS_SHARED_MEM, NULL)" "the wireless is opened as the module opened it"
+need ConfigApp/titleshare_host/delivery.c "radio_open(TS_SHARED_MEM)" "the wireless is opened with the shared memory of the module, by the one file that owns the wireless (radio.c)"
 need ConfigApp/titleshare_host/delivery.c "return answer == DL_CANCEL && st->phase <= 1 ? TS_UI_CANCEL : TS_UI_NONE;" "the room can be closed in its first two phases only, as in the module"
 if grep -rn 'main_host\|titleshare_main\|titleshare_reset_state' ConfigApp/source ConfigApp/titleshare_host ConfigApp/Makefile; then
   fail "the module's own main() is run again (the app draws the Titles Delivery screens itself)"
@@ -1450,7 +1559,7 @@ need ConfigApp/source/ui.cpp 'gfx::TextWidth("1023.9 MB", 0.42f)' "the size of a
 need ConfigApp/titleshare/source/sender.c "static void note_node(uint16_t token, uint16_t node) {" "the sender knows which node each receiver is, to say its name"
 need ConfigApp/titleshare/source/sender.c "joinHoldUntil = now + 500;" "a console that joins a room that is sending stops the blocks for half a second..."
 need ConfigApp/titleshare/source/sender.c "holdCooldownUntil = now + 2000;" "...at most once every two seconds (consoles that join one after the other do not stall the room)"
-need ConfigApp/titleshare/source/sender.c "joinBoostUntil = now + 1000;" "...and gets the manifest five times in a second (the second starts again for every new node)"
+need_after ConfigApp/titleshare/source/sender.c "if(nodes > prevNodes) {" "joinBoostUntil = now + 1000;" "...and gets the manifest five times in a second (the second starts again for every new node)"
 need ConfigApp/titleshare/source/sender.c "now - lastManifest >= (now < joinBoostUntil ? 200u : 1000u)" "...every 200 ms while the boost lasts"
 need ConfigApp/titleshare/source/sender.c "if(r != (Result) 0xC86113F0) {" "a control frame (the manifest, the state, the roster) is sent again while the radio queue is full"
 # The second hardware test (2026-10-17): the name of a receiver's console stays (by token), two new states, a failed title leaves nothing, the messages, the channel
@@ -1467,7 +1576,7 @@ need ConfigApp/titleshare/source/receiver.c "ackFlags |= TS_F_ERR; // (the sende
 need ConfigApp/titleshare/source/receiver.c "Result rt = AM_DeleteTitle(dest, tid);" "what a failed title leaves is deleted: that title and its ticket only"
 need ConfigApp/titleshare/source/receiver.c 'snprintf(st.msg, sizeof(st.msg), "tutto scaricato: installo");' "a console that has everything and only installs does not say that the sender serves others"
 need ConfigApp/titleshare/source/receiver.c "n->reconnects++; // (only the ones that worked)" "the number of reconnections counts the ones that worked, not the attempts"
-need ConfigApp/titleshare/source/receiver.c "n->reconnFull = maxRoom > 0 && inRoom >= maxRoom;" "the room is said to be full only when its beacon says so"
+need ConfigApp/titleshare/source/receiver.c "j->full = maxRoom > 0 && inRoom >= maxRoom;" "the room is said to be full only when its beacon says so"
 need ConfigApp/titleshare/source/receiver.c 'ts_log("fine ricezione: risultato %d (%s)' "the log says why a receiving ended"
 need ConfigApp/titleshare_host/delivery.c '"The room is full (%d/%d), still trying (%u s)"' "the screen says the room is full, with how many are in it, and that it tries again"
 need ConfigApp/titleshare/source/power.c "static void power_thread(void* arg) {" "the shell state and the periodic system line are asked in a thread of their own, not in the interface's loop"
@@ -1600,6 +1709,16 @@ need Sources/azl/log_files.cpp "if (debug_file_ || g_debug_level <= 0 || !DebugR
 need Sources/azl/log_files.cpp "if (crumb_file_ || g_debug_level <= 0) {" "the trail of a sleep (AzaharLink.sleep.log) is never opened with the log off"
 # (the capture, the main log, and the trail's file: opened and, for the trail, reopened after the old one is removed)
 [ "$(grep -c 'OpenAppend(' Sources/azl/log_files.cpp)" = "4" ] || fail "Sources/azl/log_files.cpp opens a file in a place that is not behind the level check"
+# A main log that could not be opened (at the start, or after a rotation) is tried again by the writer's Flush, through OpenLogLocked (its level
+# check), once every 10 s at the most (the card is the game's too: a full or failing card is not asked at every pass), never by FlushWithin
+# and never once the launch is ending (2026-12-04, Tests/log_files_test.cpp: TestMainLogIsReopened)
+need Includes/azl/log_files.hpp "static constexpr u32 kLogReopenEveryMs = 10000;" "a main log without a file is tried again every 10 s, not more often"
+need Sources/azl/log_files.cpp "log_retry_at_ms_ = now + log_reopen_every_ms_;" "a failed open of the main log sets the time of the next try"
+need_after Sources/azl/log_files.cpp "        if (may_reopen && log_retry_at_ms_ != 0 && __atomic_load_n(&shutdown_deadline_ms_, __ATOMIC_RELAXED) == 0) {" "            if (now >= log_retry_at_ms_) {" "the main log is tried again after a failed open, not before its time and not once the launch is ending"
+tr -d '\r' < Sources/azl/log_files.cpp | grep -F -A5 "            if (now >= log_retry_at_ms_) {" | grep -F -q "OpenLogLocked();" || fail "Sources/azl/log_files.cpp: the new try at the main log does not go through OpenLogLocked (its level check)"
+need Sources/azl/log_files.cpp "    WriteMainLocked(text, true);" "the writer's Flush tries the main log again"
+need Sources/azl/log_files.cpp "    WriteMainLocked(text, false); // (no new try at a main log without a file: the end of a launch has no time for it)" "FlushWithin never tries the main log again"
+[ "$(grep -c 'WriteMainLocked(text, ' Sources/azl/log_files.cpp)" = "2" ] || fail "Sources/azl/log_files.cpp writes the main log from more or fewer than its two places (Flush, which may try the file again, and FlushWithin, which may not)"
 [ "$(tr -d '\r' < Sources/ctr/plugin.cpp | grep -o 'File::Open(' | wc -l)" = "13" ] || fail "Sources/ctr/plugin.cpp opens a file besides the log layer, the exit guard's own file (AppendLumaLine, on the plugin's thread), the ini read, the ini write, the memory record (read and write), the startup-occupancy warning (CheckStartupOccupancy, the one debug-0 write), the line of the link to Luma3DS's plugin loader (CheckPluginLoaderLink, debug-independent too), the three read-only openings of the comparison of this game's plugin with 3DS Link's (ReadPluginHead, PluginFilesAreEqual), the read-only one of the in-game menu's lists (ReadDataFile) and the read-only one of a prepared child's block (ServeDownloadPlayClient, 1.1.4 G1: the Download Play application only, the plugin's thread)"
 need_after Sources/ctr/plugin.cpp "void Plugin::CompareMemoryWithLastLaunch() {" "if (g_debug_level <= 0) {" "the memory record is read and written with the log on only (debug=0 leaves the card alone)"
 need Sources/ctr/plugin.cpp "mem against the last launch of this title:" "two launches of a title are compared (2026-10-20: the proof that an exit leaves nothing)"
@@ -2089,7 +2208,7 @@ need Sources/ctr/plugin.cpp "| plugin total %lu.%lu (CPU) = " "the CPU line star
 need Sources/ctr/plugin.cpp "poll %lu.%lu (waiting)," "... and gives the idle poll as 'poll N (waiting)'"
 # (2026-11-10: every call is timed on its own - the write and the flush apart, the capture and the main log apart - with its count, its sum, its longest and its bytes,
 # and the writer says them in a line of its own, "stats: card:", after the capture's: until then nobody could say whether the seconds of a pass were in the write or in the flush)
-[ "$(grep -c 'CardCall card(this, kCard' Sources/azl/log_files.cpp)" = "6" ] || fail "Sources/azl/log_files.cpp: the main log's write and flush, the capture's write and flush and the two rotations must each time their call into the file layer"
+[ "$(grep -c 'CardCall card(this, kCard' Sources/azl/log_files.cpp)" = "7" ] || fail "Sources/azl/log_files.cpp: the main log's write and flush, the capture's write and flush, the two rotations and the new try at a main log without a file (2026-12-04) must each time their call into the file layer"
 need_after Sources/azl/log_files.cpp "        CardCall card(this, kCardMainWrite, text.size());" "        files_->Write(log_file_, text.data(), text.size());" "the main log's write is timed"
 need_after Sources/azl/log_files.cpp "        CardCall card(this, kCardMainFlush, 0);" "        files_->Flush(log_file_);" "the main log's flush is timed apart"
 need_after Sources/azl/log_files.cpp "        CardCall card(this, kCardCaptureWrite, text.size());" "        files_->Write(debug_file_, text.data(), text.size());" "the capture's write is timed"
@@ -2457,13 +2576,13 @@ hit=$(grep -rn 'SetTitleBlock(' Sources Includes --include=*.cpp --include=*.hpp
 #   something was read, and gives it to the adapter once
 need_line $TBP '#include "azl/dlp_title_block.hpp"' "the plugin reads the title through the pure header"
 need_line $TBP '    if (dlp_real_ && dlp_hub_ && dlp_real::AnnouncesTitle(game_id_)) {' "the title is read only for a game of the list that has its hub"
-need_after $TBP '    if (dlp_real_ && dlp_hub_ && dlp_real::AnnouncesTitle(game_id_)) {' '        GiveAnnouncementItsTitle(dlp_real_.get(), game_id_, language_);' "... by the one function that reads it"
+need_after $TBP '    if (dlp_real_ && dlp_hub_ && dlp_real::AnnouncesTitle(game_id_)) {' '        GiveAnnouncementItsTitle(dlp_real_.get(), child_feed_.get(), game_id_, language_);' "... by the one function that reads it (1.1.5: with the feed of the child, to which it gives the source)"
 [ "$(tr -d '\r' < $TBP | grep -F -x -A2 '    ResolveIdentity();' | tr '\n' '|')" = "    ResolveIdentity();|    ResolveGameName();|    if (dlp_real_ && dlp_hub_ && dlp_real::AnnouncesTitle(game_id_)) {|" ] || fail "$TBP: the title of the announcement is no longer read in LateInit right after the console's language and the game's name (the plugin's own thread, before the room's thread exists)"
 [ "$(tr -d '\r' < $TBP | sed 's://.*$::' | grep -c 'GiveAnnouncementItsTitle(')" = "2" ] || fail "$TBP: GiveAnnouncementItsTitle is defined once and called once (LateInit)"
 [ "$(tr -d '\r' < $TBP | sed 's://.*$::' | grep -c 'AnnouncesTitle(')" = "1" ] || fail "$TBP: which games announce their title is asked in one place (LateInit)"
-need_order $TBP 'void GiveAnnouncementItsTitle(RealDlpNet* real, u64 game_id, u8 language) {' '// >>> game-thread code (Tests/policy_check.sh)' "the function that reads the title is not game-thread code"
-need_line $TBP '__attribute__((noinline)) void GiveAnnouncementItsTitle(RealDlpNet* real, u64 game_id, u8 language) {' "the function that reads the title is out of line: LateInit, which every game runs, keeps its frame"
-TB_GIVE=$(tr -d '\r' < $TBP | awk -v a='void GiveAnnouncementItsTitle(RealDlpNet* real, u64 game_id, u8 language) {' '!on && index($0, a) { on = 1 } on { print } on && $0 == "}" { exit }' | sed 's://.*$::')
+need_order $TBP 'void GiveAnnouncementItsTitle(RealDlpNet* real, dlp_real::ChildFeed* feed, u64 game_id, u8 language) {' '// >>> game-thread code (Tests/policy_check.sh)' "the function that reads the title is not game-thread code"
+need_line $TBP '__attribute__((noinline)) void GiveAnnouncementItsTitle(RealDlpNet* real, dlp_real::ChildFeed* feed, u64 game_id, u8 language) {' "the function that reads the title is out of line: LateInit, which every game runs, keeps its frame"
+TB_GIVE=$(tr -d '\r' < $TBP | awk -v a='void GiveAnnouncementItsTitle(RealDlpNet* real, dlp_real::ChildFeed* feed, u64 game_id, u8 language) {' '!on && index($0, a) { on = 1 } on { print } on && $0 == "}" { exit }' | sed 's://.*$::')
 [ -n "$TB_GIVE" ] || fail "$TBP: GiveAnnouncementItsTitle is not there"
 hit=$(printf '%s\n' "$TB_GIVE" | grep -n -E 'FS_OPEN_WRITE|FS_OPEN_CREATE|FSUSER_(Delete|Create|Rename)|FSFILE_(Write|SetSize)|File::|PostNotification|startup_issue_|active_|svcGetThreadList|\bgoto\b|\b(for|while)[[:space:]]*\(.*;;' | head -3)
 [ -z "$hit" ] || fail "$TBP: GiveAnnouncementItsTitle writes a file, tells the screen or the game something, or loops without a bound (it only reads, and a failure changes nothing): $hit"
@@ -2628,6 +2747,7 @@ need Tests/dlp_net_stack_check.sh '|EnsureLobbyLocked|BeginHostingDlp|ConnectBeg
 # lobby hears a START_ACK / GO_ACK only for the answers that earn them, that the first passphrase is the one sent, and that it gives the engine back whole.
 game_thread_file Includes/azl/dlp_real_net.hpp 1
 game_thread_file Sources/azl/dlp_real_net.cpp 1
+game_thread_file Includes/azl/dlp_child_feed.hpp 1
 need Includes/azl/dlp_real_net.hpp 'static_assert(sizeof(RealDlpNet) <= 2048,' "the adapter of the real Download Play stays under 2 KB (one frame buffer and some words)"
 for c in 'kAnnounceMs = 500;' 'kAuthResendMs = 300;' 'kDistResendMs = 400;' 'kFinishResendMs = 200;' 'kNoticeMs = 100;' 'kFinalResendMs = 500;' 'kFinalTries = 4;' 'kPumpMs = 10;' 'kPullsPerPump = 4;'; do
   need Includes/azl/dlp_real_net.hpp "static constexpr u32 $c" "the host's timers and bounds are the design's (4.5): $c"
@@ -2643,7 +2763,7 @@ echo "$r" | grep -q -E 'SendTo|SendDialogue|PullPacket' && fail "RealDlpNet::Rec
 [ "$(grep -c 'peer.flags |= kOweGoAck;' Sources/azl/dlp_real_net.cpp)" = "1" ] || fail "Sources/azl/dlp_real_net.cpp: the lobby's GO_ACK is earned in one place (A9)"
 need Sources/azl/dlp_real_net.cpp '} else if (p.kind == dlp_real::Kind::FinishAck && peer.st == kFinWait && !p.needs_content) {' "START_ACK only for the Finish's answer of a client that needs no content"
 need Sources/azl/dlp_real_net.cpp '} else if (p.kind == dlp_real::Kind::NoticeAck && peer.st == kGoWait) {' "GO_ACK only for a notice's answer after the final"
-need_after Sources/azl/dlp_real_net.cpp '        if (p.needs_content) {' '            engine_->EjectClient(node);' "a client that asks for the content (a download) is ejected: this mode carries none"
+need_after Sources/azl/dlp_real_net.cpp '        if (p.needs_content) {' '            engine_->EjectClient(node);' "a client that asks for the content (a download) the host cannot send is ejected (1.1.5: no feed, or a condition of the feed false)"
 # - the announcement: only while the host accepts and a spectator is in, ONE frame per Pump (the network thread holds the hub's mutex the game threads wait for)
 need Sources/azl/dlp_real_net.cpp 'const u32 specs = accepting_ ? engine_->SpectatorCount() : 0;' "the announcement only while the host accepts and a spectator is connected (design 4.3)"
 r=$(tr -d '\r' < Sources/azl/dlp_real_net.cpp | awk -v a='void RealDlpNet::Announce(u32 now) {' '!on && index($0, a) { on = 1 } on { print } on && $0 == "}" { exit }' | sed 's://.*$::')
@@ -2718,10 +2838,28 @@ need Tests/run.sh 'Tests/dlp_real_client_test.cpp Sources/azl/dlp_real_net.cpp S
 need_stmt Tests/run.sh 'timeout 1200 "$OUT/dlp_real_client_test"' "the suite runs the searcher's test of the real Download Play"
 need Tests/dlp_real_client_test.cpp 'return "halt_on_error=1:print_stacktrace=1";' "the searcher's test of the real Download Play stops at the first undefined behaviour"
 need Tests/dlp_real_client_test.cpp '#include "azahar_dlp_host.hpp"' "the searcher is tested against the model of Azahar's host"
-for s in 'R2_Sequence(1, false);' 'R2_Sequence(2, false);' 'R2_Sequence(3, true);' 'R5b_Losses(false);' 'R5b_Losses(true);' 'R5c_ProbeLosses(false);' 'R5c_ProbeLosses(true);' 'R6f_Full();' 'R6_Three();' 'R9c_R12c();' 'R3a_Ours();' 'Rel_Paths();'; do
+for s in 'R2_Sequence(1, false);' 'R2_Sequence(2, false);' 'R2_Sequence(3, true);' 'R5b_Losses(false);' 'R5b_Losses(true);' 'R5c_ProbeLosses(false);' 'R5c_ProbeLosses(true);' 'R6f_Full();' 'R6_Three();' 'R6m_SixHosts();' 'R6x_MixedRoom();' 'R9c_R12c();' 'R3a_Ours();' 'Rel_Paths();'; do
   need_stmt Tests/dlp_real_client_test.cpp "$s" "the scenario $s of the searcher's test of the real Download Play runs in main()"
 done
 need Tests/dlp_real_client_test.cpp 'return after == std::vector<u32>({5, 6, 9});' "R2: the statuses of our lobby after the join are 5, 6, 9 (NETCODE point 1: never 7)"
+# - six hosts or more (verification of 2026-12-03): a full cache of probes never evicts a verified host the lobby still lists (each probe would make room for the
+#   next one for ever, and listed hosts would leave the game's list); R6m of the test holds it with six Azahar hosts
+need Sources/azl/dlp_real_net.cpp '                if (heard_[k].st == kHeardVerified && Elapsed(now, heard_[k].t_ms) < DlpLobby::kGroupTtlMs + DlpLobby::kPollMs) {' "a full cache of probes keeps a verified host still listed (design R19 with six hosts or more: four are seen, no probe for ever)"
+#   ... and "still listed" is the LOBBY's word, not the adapter's (round two): ScanRead reports the verified hosts of every game, full ones too; only the
+#   lobby knows its game. Its ScanAbsorb tells the network which hosts it takes (LobbyNet::ScanWanted, appended after ChildrenAwaited: contract C8), and
+#   only that stamps an entry of the cache (else four hosts of another game would hold the cache and a host of the game would never be probed: R6x)
+need_order Includes/azl/dlp_lobby.hpp '    virtual u8 ChildrenAwaited() const { return 0; }' '    virtual void ScanWanted(const Mac& host) { (void)host; }' "C8: ScanWanted is appended after ChildrenAwaited (the slots of the vtable stay where they are)"
+need_line Includes/azl/dlp_lobby.hpp '        net_->ScanWanted(hg.host);  // (a host of the game: the adapter of the real Download Play keeps it in its cache of probes)' "the searcher tells the network the hosts of its game that accept"
+need_order Includes/azl/dlp_lobby.hpp '        if (a.accepting == 0) {  // a host that no longer accepts cannot be chosen: absent' '        net_->ScanWanted(hg.host);' "... after the title filter and the full host ..."
+need_order Includes/azl/dlp_lobby.hpp '        net_->ScanWanted(hg.host);' '                return;  // no room: ignored, and the same way every round' "... and before the room of its list (a host of the game the list has no room for is kept too: no probe for ever among them)"
+need_line Includes/azl/dlp_real_net.hpp '    void ScanWanted(const Mac& host) override;  // (1.1.5: the lobby keeps it - a verified host stays in the cache while its game wants it)' "the adapter of the real Download Play hears which hosts the lobby wants"
+need_after Sources/azl/dlp_real_net.cpp 'void RealDlpNet::ScanWanted(const Mac& host) {' '    if (h != nullptr && h->st == kHeardVerified) {' "... and stamps a verified entry only"
+body=$(tr -d '\r' < Sources/azl/dlp_real_net.cpp | awk '!on && index($0, "bool RealDlpNet::ScanRead(u32 index, HeardGroup* out) {") { on = 1 } on { sub(/\/\/.*$/, ""); print } on && $0 == "}" { exit }')
+[ -n "$body" ] || fail "Sources/azl/dlp_real_net.cpp: no RealDlpNet::ScanRead (renamed? the check of its stamp would be empty)"
+case "$body" in *t_ms*) fail "Sources/azl/dlp_real_net.cpp: ScanRead stamps an entry of the cache (it reports every game's hosts: only ScanWanted keeps one, R6x)";; esac
+[ "$(tr -d '\r' < Sources/azl/dlp_real_net.cpp | grep -c 'h->t_ms = Now();')" = "1" ] || fail "Sources/azl/dlp_real_net.cpp: an entry of the cache is stamped by the clock somewhere else than in ScanWanted"
+need Tests/chain_sim/chain_sim.py "LOBBYNET_SLOTS += ('ScanWanted',)" "the spy network has the slot of ScanWanted after the wait's (LOBBYNET_SLOTS, in the order of the vtable)"
+need Tests/dlp_chain_report.py "WANTED_METHODS = ('ScanWanted',)" "the chain tool takes the searcher's ScanWanted for the stamp it is (LobbyNet's default does nothing; nothing of the network)"
 # 1.1.3, phase F5: the real Download Play IN THE PLUGIN (design 6.1, D1-D10; Tests/plugin_dlp_test.cpp runs the decision of EarlyInit for every row of the table,
 # Tests/dlp_real_hub_test.cpp the hub with the adapter in both directions and in both modes). What must not change by accident: that only a RealDlp row gets
 # the adapter (and the Lobby rows exactly what they had), that the hub keeps no member for it and pumps / asks it only when it is not its own adapter,
@@ -2783,7 +2921,7 @@ need Tests/dlp_stack_probe.cpp 'static_assert(sizeof(RealDlpNet) <= 2048,' "the 
 need Tests/dlp_stack_probe.cpp 'static_assert(sizeof(DlpHub) <= 536,' "the hub keeps its 536 bytes with a backend (no member for it; 408 while the lobby's tables held four players)"
 need Tests/dlp_net_stack_check.sh 'FRAME_REAL=288 ' "no function of the real Download Play's adapter and codec has a frame over 288 bytes on ARM32"
 need Tests/dlp_net_stack_check.sh 'FRAME_REAL_GAME=80 ' "what a game thread runs of that adapter has a frame of 80 bytes at most"
-need Tests/dlp_net_stack_check.sh "REAL_GAME_FUNCTIONS='NowMs|NowTicks|Holds|HostClose|Disconnect|ScanClose|Release|ClearHost|ClearClient|ChildrenAwaited|ClntBook'" "the functions of the adapter a game thread runs (the hub's RunHere, the clock; 1.1.4: the book of dlp:CLNT, which the Download Play application's thread asks for, and H5's ChildrenAwaited, written once with it - contract K6)"
+need Tests/dlp_net_stack_check.sh "REAL_GAME_FUNCTIONS='NowMs|NowTicks|Holds|HostClose|Disconnect|ScanClose|Release|ClearHost|ClearClient|ChildrenAwaited|ClntBook|Downloading|Line|LeaveLine'" "the functions of the adapter a game thread runs (the hub's RunHere, the clock; 1.1.4: the book of dlp:CLNT, which the Download Play application's thread asks for, and H5's ChildrenAwaited, written once with it - contract K6; 1.1.5: the lobby's Downloading in its state 6 and the line of the child it reads, and the stop of a send when a game thread's Members or Kick lets a client go)"
 need Tests/dlp_net_stack_check.sh '-c Sources/azl/dlp_real_net.cpp -o "$W/real_net.o"' "the check compiles the adapter of the real Download Play strictly"
 need Tests/dlp_net_stack_check.sh '-c Sources/azl/dlp_real_wire.cpp -o "$W/real_wire.o"' "... and its codec"
 need Tests/dlp_net_stack_check.sh 'for o in real_net real_wire; do' "the two units of the real Download Play keep no static storage"
@@ -2895,6 +3033,14 @@ need Tests/test_main.cpp "    TestEnetThrottleAndPause();" "the ENet test runs"
 # the scan says what it is doing, the caches and the copies cost what they must and no more.
 need ConfigApp/titleshare/source/receiver.c "wt->err[cur] = 0xC8604C03; // (fermata prima della fine: la pagina del risultato lo dice con queste parole)" "a title stopped half way is an error the result page explains"
 need ConfigApp/source/pages_delivery.cpp 'if (s.result[i] == DL_RES_ERROR && s.err[i] == 0xC8604C03u) {' "the result page says in words that a title was stopped before the end"
+# (2026-12-03) ...and it gets that error: the installing thread writes it when it is stopped, after the last look of `finish`, so the interface is
+# called once more after that thread is joined (with the results copied again), while its watchdog is still there; not when the system asked to close
+UI_AFTER_JOIN='        ui(uiArg, &st); // (the phase is already done or error: the answer cannot cancel anything)'
+need_stmt ConfigApp/titleshare/source/receiver.c "${UI_AFTER_JOIN#        }" "the interface gets the final results once the installing thread has stopped"
+need_order ConfigApp/titleshare/source/receiver.c '        threadJoin(th, U64_MAX);' "$UI_AFTER_JOIN" "...after the installing thread is joined (it writes the stopped title's error when it stops)"
+need_order ConfigApp/titleshare/source/receiver.c "$UI_AFTER_JOIN" '    ts_wd_remove(wdUi);' "...while the interface's watchdog is still there"
+need_after ConfigApp/titleshare/source/receiver.c '    if(started && !sysQuit) {' 'st.result[i] = wt.result[i];' "...only after a start, not when the system asked to close, and with the results copied again first"
+[ "$(grep -c 'sysQuit = 1;' ConfigApp/titleshare/source/receiver.c)" = "2" ] || fail "ConfigApp/titleshare/source/receiver.c: both places where the system asks to close must say so (sysQuit = 1;), or the result page is drawn while the app goes away"
 need ConfigApp/titleshare/source/catalog.c "if(R_FAILED(AM_GetTitleInfo(MEDIATYPE_SD, 1, &c->titleIds[i], &infos[i]))) {" "the module asks the versions title by title when the list is refused (one broken title must not cost every icon at every start)"
 need ConfigApp/titleshare/source/catalog.c "int verOk = haveVer && !verBad[i];" "a title AM cannot describe stays out of the names cache"
 need ConfigApp/source/titles.cpp "if (R_FAILED(AM_GetTitleInfo(MEDIATYPE_SD, 1, &tid, &infos[i]))) {" "the app asks the versions title by title when the list is refused, and names the broken ones"
@@ -2915,6 +3061,9 @@ need ConfigApp/source/titles.cpp "impl->phase.store(1);" "the scan reports its s
 ! grep -q "TitlesProgressText" ConfigApp/source/*.cpp ConfigApp/source/*.hpp || fail "the old progress text (one count over the two steps of the scan) is back"
 need ConfigApp/source/settings.cpp "entry.password = stored.password; // (... and its password: a caller that knows only the address must not wipe it)" "a room used again by its address keeps its password"
 need ConfigApp/source/pages_test.cpp "tested.password = g.cfg.password; // (the test used it: the room in the list keeps it)" "the connection test hands the room its password"
+need ConfigApp/source/pages_test.cpp "if (g.servers.UseTested(tested, public_room)) {" "the connection test of a public room the user never kept leaves the saved rooms as they are (it never gives up the oldest one)"
+need ConfigApp/source/pages_test.cpp "const bool public_room = !g.public_room_key.empty() && key == g.public_room_key;" "the connection test knows the public room in use"
+need ConfigApp/source/settings.cpp "if (public_room && Find(server) < 0) {" "a public room that was never kept does not go into the saved rooms by a test"
 need ConfigApp/source/main.cpp "if (!g.save_ok && g.settings_loaded != setup::LoadResult::Unreadable) {" "the retry of a failed save on the way out never writes over a file that could not be read"
 need ConfigApp/source/games.cpp "ok = ok && fstat(fileno(f), &st) == 0 && static_cast<u64>(st.st_size) == sizeof(header) + static_cast<u64>(count) * kCacheRecordBytes;" "the games cache is measured before memory is asked for it"
 need ConfigApp/source/games.cpp "const bool same_size = FileSize(GamePluginPath(tid), &have) && have == want; // (another size is stale without reading a byte of either)" "a copy of another size is brought up to date without reading it"
@@ -3330,7 +3479,7 @@ need ConfigApp/source/pages_dlp.cpp 'if (dl_screens_off() != 0) {' "the guide ne
 # choice for each room, so the thread that makes the room asks the wireless service for it (when the room is new, and once a second while it is not known) and the page only reads the number: a
 # call made by the screen would wait while a room is being made.
 need ConfigApp/titleshare_host/delivery.h 'int dl_wifi_channel(void);' "the delivery module can say the channel of the room"
-need ConfigApp/titleshare_host/delivery.c 'if(!gUdsOk || R_FAILED(udsGetChannel(&channel))) {' "no network, no channel (0: the top screen draws nothing)"
+need ConfigApp/titleshare_host/delivery.c 'if(!radio_up() || R_FAILED(udsGetChannel(&channel))) {' "no network, no channel (0: the top screen draws nothing)"
 need ConfigApp/source/pages_dlp.cpp 'std::atomic<int> channel{0};' "the channel is a number the thread writes and the page reads"
 need ConfigApp/source/pages_dlp.cpp 'if (!s.remaking && (s.remade != seen_remade || (radio->channel.load() == 0 && ++retry >= 100))) {' "the channel is read when the room is new and once a second while unknown, never in the middle of a re-make"
 need ConfigApp/source/pages_dlp.cpp 'DrawTitleBarStatus(gfx::kTopW, "3DS Link Delivery", failed_ || radio_ == nullptr ? 0 : radio_->channel.load());' "the top screen of the room shows its channel"
@@ -3493,6 +3642,17 @@ if [ -d ../DlpLink ]; then
   ! grep -q -F -- 'version.py" guard' ../DlpLink/tools/make_dlp_child.sh || fail "../DlpLink/tools/make_dlp_child.sh has 'version.py\" guard' (the reference child is not a deliverable: it has no guard (check_chain.sh has it))"
   need ../DlpLink/tests/run_checks.sh 'bash "$PKG/tests/ship_check.sh" || rc=1' "the model that ships is proven at every build: it composes a child that verify_cia.py accepts, and is the child without its RomFS whatever app is in it"
   need ../DlpLink/tests/run_checks.sh 'bash "$PKG/tests/dlpc_check.sh" || rc=1' "the composer is proven against the reference child at every build"
+  # ctrtool's opinion (step 4 of run_checks.sh, the one checker that is not ours) fails the build: only the signatures a home-made CIA cannot have may say FAIL/ERROR,
+  # every hash it checks must say GOOD, and the check refuses broken copies of both CIAs at every build (verification of 2026-12-03: before, step 4 only printed)
+  need ../DlpLink/tests/run_checks.sh 'python3 "$PKG/tests/ctrtool_check.py" "$CTRTOOL" "$OUT/$f" --kind "$k" || rc=1' "ctrtool's opinion on the app and the reference child fails the build"
+  need ../DlpLink/tests/run_checks.sh 'python3 "$PKG/tests/ctrtool_check.py" "$CTRTOOL" "$OUT/$f" --kind "$k" --selftest || rc=1' "the ctrtool check is tried against broken copies at every build (a check that cannot say NO checks nothing)"
+  need ../DlpLink/tests/ctrtool_check.py '            bad.append(f"stdout [{sec}]: {text}")' "a (FAIL) of ctrtool that is not an expected signature is a failure"
+  need ../DlpLink/tests/ctrtool_check.py '            bad.append(f"stderr: {line[:90]}")' "an error of ctrtool that is not an expected signature is a failure"
+  need ../DlpLink/tests/ctrtool_check.py '            bad.append(f"missing GOOD: {sec} {label}")' "a hash that ctrtool did not say GOOD (a ctrtool that stopped reading the file) is a failure"
+  need ../DlpLink/tests/ctrtool_check.py '        bad.append(f"ctrtool exit {r.returncode}")' "a non-zero exit of ctrtool is a failure"
+  need ../DlpLink/tests/ctrtool_check.py '            bad.append(f"stdout: {line.strip()[:90]}")' "an ERROR or FAIL of ctrtool on stdout outside a status line (e.g. [ntd::n3ds::IvfcStream ERROR]) is a failure"
+  need ../DlpLink/tests/ctrtool_check.py '        if sig_fail[(sec, label)] != sig_err[err]:' "an expected signature says FAIL on stdout and ERROR on stderr together, or neither"
+  need ../DlpLink/tests/run_checks.sh 'python3 "$PKG/tests/ctrtool_check.py" "$CTRTOOL" "$FIX" --kind child || rc=1' "a signature that ctrtool finds GOOD is no fault: the fixture with the AccessDescriptor of Nintendo (as DLP_AD=file) passes the ctrtool check at every build"
   need ../DlpLink/tests/ship_check.sh 'same_bytes "$W/m2.bin" "$MODEL" "the model of the child of the OTHER app is the shipped model too: it does not depend on the app"' "the model is the same bytes whatever app is in the child"
   need ../DlpLink/tests/ship_check.sh 'same_bytes "$W/m1.bin" "$MODEL" "the model of the composed child is the shipped model (real variant)"' "the child composed with the shipped model gives the shipped model back"
   need ../DlpLink/tests/run_checks.sh '/tmp/dlplink_child_logic/child_logic_test "${CL_ARGS[@]}" | tail -3 || rc=1' "the installer's decisions (the notice, the keys, the copy) are tested against real CIAs at every build"
@@ -4247,6 +4407,11 @@ need_line Sources/azl/uds_engine.cpp "        quiet_removals_ = false;" "... and
 need_line Includes/azl/uds_engine.hpp "    static constexpr u32 kLeftTable = 15; // (2026-11-15, D5: the clients of a network of 16; it was 4, and six guests of a network of 8 that said goodbye twice lost the guard)" "the table of who left holds the clients of a network of 16"
 need_line Sources/azl/uds_engine.cpp '    } else if (dlp_net_ && !node.spec && !AdmissionBlocked() && connection_status_.status == static_cast<u32>(NetworkStatus::ConnectedAsHost)) {' "in the real Download Play's network the host tells the clients that remain of a CLIENT that left, while it still admits clients (never of a spectator, never in a game's own network, never from StartDistribution on: at the final seven departures made 21 Logoffs)"
 tr -d '\r' < Sources/azl/uds_engine.cpp | awk '/^    } else if \(dlp_net_ && !node.spec && / { on = 1 } on && /^        RefreshClientsLocked\(\);$/ { ok = 1 } on && /^    return true;$/ { exit } END { exit !ok }' || fail "Sources/azl/uds_engine.cpp: the branch of the real Download Play's network in RemoveNodeLocked no longer tells the clients that remain"
+# (2026-12-04, proposal P05 of the review of 2026-12-03) a spectator (node id 0) that leaves is no node's departure: RemoveNodeLocked returns for it after the search
+#  (which finds a FREE slot) and before the count, the slot's reset and the telling - the event stays as Azahar's host gives it (true while a slot is free).
+#  Tests/dlp_real_engine_test.cpp (D12) holds that node_removed does not move when a spectator says goodbye, leaves the room or is ejected.
+tr -d '\r' < Sources/azl/uds_engine.cpp | awk '/^bool UdsEngine::RemoveNodeLocked\(/ { on = 1 } on && /^    if \(node_it == node_info_.end\(\)\) \{$/ { found = 1 } on && found && !counted && /^    if \(node.spec\) \{$/ { spec = 1 } on && spec && !counted && /^        return true;$/ { ok = 1 } on && /^    \+\+g_stats.node_removed\[cause\];$/ { counted = 1 } on && /^}$/ { exit } END { exit !(ok && counted) }' || fail "Sources/azl/uds_engine.cpp: RemoveNodeLocked counts (or forgets the event of) a spectator that leaves - its node id 0 finds a free slot, not its own (P05)"
+need_line Sources/azl/uds_engine.cpp '            Log("uds: a spectator sent a Deauthentication: gone");' "a spectator's goodbye is not logged as the departure of node 0 (P05)"
 need Sources/azl/uds_engine.cpp 'if (slot.used && static_cast<u32>(stamp - slot.rx_ms) > kBeaconKeepMs) {' "a lobby silent for longer than the engine keeps a beacon is forgotten (unsigned age: no ghost after 24.8 days)"
 need Sources/azl/uds_engine.cpp 'return; // (no lobby is in use: a game' "a game that uses no lobby does not parse a beacon for one"
 need Sources/azl/uds_engine.cpp 'lobby_.reset(new (std::nothrow) LobbyState());' "what a lobby keeps is allocated the first time one is used, and a failure to allocate is an answer, not an abort"
@@ -4342,6 +4507,23 @@ PATCHERS=$(grep -rn --include='*.cpp' --include='*.hpp' --include='*.h' --includ
 region Sources/ctr/hook.cpp 'ExitGuardStats InstallExitGuard(void (*guard)(), u32 stack_top) {' '}' | code_of | grep -q 'Process::Patch(addr, jump)' || fail "the exit guard's words are written somewhere else than in InstallExitGuard"
 [ "$(tr -d '\r' < Sources/ctr/plugin.cpp | code_of | grep -c 'InstallExitGuard(')" = "1" ] || fail "InstallExitGuard is called more than once (it is the installation, before the game runs)"
 need_order Sources/ctr/plugin.cpp '            hook_stats_ = InstallSvcHooks(hle_.get(), !swap_console_ && luma_alias_);' '                g_exit_stats = InstallExitGuard([]() { RunExitGuard(); },' "the exit guard is installed right after the hooks, in EarlyInit, before the game runs"
+# (2026-12-04, P03 of the verifica di solidita') the guard reads the text no more: InstallSvcHooks notes its svc 0x03 words and Thumb svc 3 halfwords in its own
+# two passes; the guard has two loops (the trampoline's copy, the words it writes: the noted ones, or the whole text once when the list is full) and no Thumb pass.
+# The passes are FindTextSites, in two copies (a template on the bool): the noting one on a New 3DS with Luma3DS only, so that an Old 3DS and Azahar, where there
+# is no guard, run the loops as before (P03's first fix tested the bool at every word: +20 instructions a word there, the verifica of 2026-12-04).
+# Tests/chain_sim/chain_sim.py (scenario_exit_guard) runs the compiled pair, counts the reads of the text and the instructions, with and without the guard.
+region Sources/ctr/hook.cpp 'HookStats InstallSvcHooks(UdsHle* hle, bool reserve_exit_tramp) {' '}' | code_of | grep -qF 'const u32 found = reserve_exit_tramp ? FindTextSites<true>(first, end, &stats) : FindTextSites<false>(first, end, &stats);' || fail "P03: the hooks' passes are no longer two copies, the noting one for a New 3DS only (an Old 3DS and Azahar would pay for the exit guard's words)"
+region Sources/ctr/hook.cpp '__attribute__((noinline)) u32 FindTextSites(u32 first, u32 end, HookStats* stats) {' '}' | code_of | grep -qF '} else if (kExitWords && word == kSvcExitProcess) {' || fail "P03: the hooks no longer note the exit guard's svc 0x03 words in their pass over the text"
+region Sources/ctr/hook.cpp '__attribute__((noinline)) u32 FindTextSites(u32 first, u32 end, HookStats* stats) {' '}' | code_of | grep -qF '} else if (kExitWords && half == 0xDF03) {' || fail "P03: the hooks no longer count the Thumb svc 3 halfwords for the exit guard's line"
+region Sources/ctr/hook.cpp '__attribute__((noinline)) u32 FindTextSites(u32 first, u32 end, HookStats* stats) {' '}' | code_of | grep -qF 'if (kExitWords && (half & 0xFF00) != 0xDF00) {' || fail "P03: the noting Thumb pass no longer skips at once the halfwords that are no svc (its cost on a New 3DS)"
+! region Sources/ctr/hook.cpp '__attribute__((noinline)) u32 FindTextSites(u32 first, u32 end, HookStats* stats) {' '}' | code_of | grep -qE 'reserve_exit_tramp|g_exit_noted' || fail "P03: the hooks' passes test at run time whether the exit guard comes (a test at every word, on an Old 3DS and in Azahar too)"
+[ "$(region Sources/ctr/hook.cpp 'ExitGuardStats InstallExitGuard(void (*guard)(), u32 stack_top) {' '}' | code_of | grep -cE '\bfor \(')" = "2" ] && \
+  region Sources/ctr/hook.cpp 'ExitGuardStats InstallExitGuard(void (*guard)(), u32 stack_top) {' '}' | code_of | grep -qF 'const u32 addr = listed ? g_exit_sites[i] : text + 4 * i;' && \
+  ! region Sources/ctr/hook.cpp 'ExitGuardStats InstallExitGuard(void (*guard)(), u32 stack_top) {' '}' | code_of | grep -qE '0xDF03|addr \+= ' || fail "P03: the exit guard makes passes of its own over the game's text again (~14 ms per MiB at every launch on a New 3DS)"
+need_line Tests/chain_sim/chain_sim.py "        scenario_exit_guard(elf, level)" "P03: the whole-chain test runs the exit guard's installation after the hooks"
+need Tests/chain_sim/chain_sim.py "        check(guard_reads <= limit, 'exit guard, %s: the guard read the text %d times" "P03: ... and holds the reads of the text the guard makes"
+need Tests/chain_sim/chain_sim.py "        check(old_hooks <= budget, 'exit guard, %s, an Old 3DS or Azahar: the hooks ran %d instructions" "P03: ... the instructions of the hooks where there is no guard (no more than before P03)"
+need Tests/chain_sim/chain_sim.py "        check(extra + guard_work <= total_limit, 'exit guard, %s: hooks and guard ran %d instructions more" "P03: ... and the instructions of the hooks and the guard on a New 3DS"
 [ "$(region Sources/ctr/hook.cpp 'struct GateTextMemory {' '};' | code_of | grep -c 'Process::Patch(')" = "1" ] || fail "Sources/ctr/hook.cpp: GateTextMemory (what WriteGate writes the sites through) no longer has the one Process::Patch"
 [ "$(region Sources/ctr/hook.cpp 'u32 RewriteStubbedGspWrappers() {' '}' | code_of | grep -c 'Process::Patch(')" = "1" ] || fail "Sources/ctr/hook.cpp: RewriteStubbedGspWrappers no longer has the other Process::Patch"
 [ "$(cat Sources/ctr/*.cpp Includes/azl/*.hpp Includes/ctr/*.hpp | tr -d '\r' | code_of | grep -c 'GateTextMemory memory{')" = "1" ] && \
@@ -4390,7 +4572,8 @@ done
 #    search wants them as its pattern has them and aborts at the game's start without them (the class of LEGO Batman 2 and Balloon Fight). The tested functions of
 #    azl/gsp_wrapper.hpp (Tests/gsp_wrapper_test.cpp, TestFrameworkSites) find them before the scan and keep them out of it.
 need Sources/ctr/hook.cpp '    g_framework_site_count = FindFrameworkSites(ReadGameWord, nullptr, first, end, g_framework_sites, kMaxFrameworkSites);' "the framework's own sites are found in the whole text"
-need_order Sources/ctr/hook.cpp '    g_framework_site_count = FindFrameworkSites(ReadGameWord, nullptr, first, end, g_framework_sites, kMaxFrameworkSites);' '        if (!IsHookSite(word, addr, g_framework_sites, g_framework_site_count, &framework_site)) {' "... before the scan of the sites, which keeps them out"
+need_order Sources/ctr/hook.cpp '    g_framework_site_count = FindFrameworkSites(ReadGameWord, nullptr, first, end, g_framework_sites, kMaxFrameworkSites);' '    const u32 found = reserve_exit_tramp ? FindTextSites<true>(first, end, &stats) : FindTextSites<false>(first, end, &stats);' "... before the scan of the sites, which keeps them out"
+region Sources/ctr/hook.cpp '__attribute__((noinline)) u32 FindTextSites(u32 first, u32 end, HookStats* stats) {' '}' | code_of | grep -qF '        if (!IsHookSite(word, addr, g_framework_sites, g_framework_site_count, &framework_site)) {' || fail "Sources/ctr/hook.cpp: the scan of the sites (FindTextSites, both copies) no longer keeps the framework's sites out"
 region Sources/ctr/hook.cpp '        if (!IsHookSite(word, addr, g_framework_sites, g_framework_site_count, &framework_site)) {' '        }' | code_of | tail -2 | head -1 | grep -q -x '            continue;' || fail "Sources/ctr/hook.cpp: a word that is not a site of the hook (the framework's svc among them) is not skipped by the scan"
 [ "$(region Includes/azl/gsp_wrapper.hpp 'inline bool IsHookSite(' '}' | code_of | grep -c -x -F '    if (word == kSvcSendSyncRequestWord) {')" = "1" ] && \
   need_after Includes/azl/gsp_wrapper.hpp '            if (framework[i] == address) {' '                return false;' "a framework's svc 0x32 is not a site of the hook" || fail "Includes/azl/gsp_wrapper.hpp: IsHookSite no longer looks for the framework's svc 0x32 among the sites"
@@ -4469,6 +4652,10 @@ need_line Includes/azl/soc_plan.hpp "    return title_rules::AppRulesFor(title_i
 need_order Sources/ctr/soc.cpp '    if (g_guest) {' '    const Result rc = socExit();' "a guest leaves before socExit (its ShutdownSockets would end the game's sockets)"
 need Sources/ctr/soc.cpp '    d.name = "soc";' "the guest's device is named soc (libctru's sendto and the others check the name)"
 need Sources/ctr/soc.cpp '    azl_enet_rcvbuf_bytes = azl_rcvbuf_limit(azl_enet_rcvbuf_bytes, kGuestPoolBytes);' "a guest's receive ring fits the game's smallest pool"
+# (2026-12-04, P06 of the review of 2026-12-03) a guest's socket block serves nothing: it is measured with debug=1 and never freed (no console has shown it safe)
+need Sources/ctr/soc.cpp 'Log("soc: guest: the %lu KB block at 0x%08lx stays reserved and unused (state %lu perm %lu; commit %lu of %lu KB)",' "a guest says the state of the socket block it does not use and the game's commit"
+need_after Sources/ctr/soc.cpp '        static_cast<unsigned long>(session), azl_enet_rcvbuf_bytes / 1024);' '    if (g_debug_level > 0) {' "the guest's measure of the block is written with debug=1 only"
+[ "$(tr -d '\r' < Sources/ctr/soc.cpp | sed 's://.*$::' | grep -c 'MEMOP_FREE')" = "2" ] || fail "Sources/ctr/soc.cpp frees memory in another number of places than the two where a block at another address is given back (the socket block is never freed, a guest's included)"
 # Old 3DS: Rosalina's wait for the answer raised to 15 s in the plugin's own header, only from the exact 10 s Luma3DS writes
 need Sources/ctr/plugin.cpp '    if (*wait_ns != kRosalinaReplyWaitNs) {' "Rosalina's wait is raised only from the 10 s Luma3DS writes"
 need Sources/ctr/plugin.cpp 'constexpr u64 kRosalinaReplyWaitRaisedNs = 15000000000ull;  // Old 3DS: 15 s' "Rosalina's wait raised to 15 s"
@@ -4758,6 +4945,14 @@ need Sources/ctr/plugin.cpp 'CloseSwapGate(kSwapGateTimeoutMs);' "SWAP_ENTER clo
 need Sources/ctr/plugin.cpp 'OpenSwapGate();' "SWAP_EXIT opens it"
 need Sources/ctr/plugin.cpp 'OpenSwapGate(); // (a thread stopped at the gate could never be joined)' "the shutdown opens it"
 need Sources/ctr/plugin.cpp 'InitSwapGate(); // (before the threads that use it)' "the gate is set up on an Old 3DS before the threads start"
+# (2026-12-04, analysis/verifica-solidita-2026-12-03 section 4: the race of InitSwapGate and CloseSwapGate) In EarlyInit, before main(), the hooks and any thread of the plugin:
+# the framework's keep-alive thread fetches no process event until it has started main(), so the first SWAP_ENTER finds the gate on and closes it. Set up in LateInit, a
+# HOME pressed at the start could be served while LateInit ran: the close found the gate off, then it came on open, and the log's writer started next.
+SG_EARLY=$(region Sources/ctr/plugin.cpp 'void Plugin::EarlyInit() {' '}' | code_of)
+SG_AT=$(printf '%s\n' "$SG_EARLY" | grep -n -m1 -E '^[[:space:]]*InitSwapGate\(\);' | cut -d: -f1)
+SG_HOOKS=$(printf '%s\n' "$SG_EARLY" | grep -n -m1 -F 'InstallSvcHooks(' | cut -d: -f1)
+{ [ -n "$SG_AT" ] && [ -n "$SG_HOOKS" ] && [ "$SG_AT" -lt "$SG_HOOKS" ]; } || fail "Sources/ctr/plugin.cpp: InitSwapGate is no longer called in EarlyInit before the hooks (the gate of the plugin's threads must be on before main(): a SWAP_ENTER served while LateInit sets it up finds it off, and it comes on open)"
+region Sources/ctr/plugin.cpp 'void Plugin::LateInit() {' '}' | code_of | grep -q -F 'InitSwapGate' && fail "Sources/ctr/plugin.cpp: LateInit sets the gate of the plugin's threads up again (once, in EarlyInit: a second set-up opens a closed gate and leaks its event)"
 # (2026-11-11: with its context. Since 2026-11-10 the statement is in the file twice - the loop and the writer's last flush, pinned with the flush - and a plain search was satisfied by the second alone.)
 need_after Sources/ctr/plugin.cpp "                    const SwapGateScope gate(kGateWriter);" "                    const u64 woke = platform::NowTicks();" "a pass of the log's writer is inside the gate (the scope is taken in the loop, right after the wait)"
 need Sources/ctr/plugin.cpp 'const SwapGateScope gate(kGateTrail);' "the lines of the sleep's trail are inside the gate"
@@ -5011,10 +5206,10 @@ need_after Sources/azl/dlp_real_net.cpp '    if (!hosting_ || capacity < 2) {' '
 [ "$(grep -c 'kMaxClients' Sources/azl/dlp_real_net.cpp)" = "0" ] || fail "Sources/azl/dlp_real_net.cpp sizes a loop on the lobby's kMaxClients: its table has kRealClients places and its title players_"
 [ "$(grep -c 'kMaxPlayers' Sources/azl/dlp_real_net.cpp)" = "1" ] || fail "Sources/azl/dlp_real_net.cpp names the lobby's kMaxPlayers outside the array of Members() (the interface's): its own bound is the title's players_"
 [ "$(grep -c 's < kRealClients; ++s' Sources/azl/dlp_real_net.cpp)" = "1" ] || fail "Sources/azl/dlp_real_net.cpp: only ClearHost walks the whole table (kRealClients)"
-[ "$(grep -c 'kRealClients' Sources/azl/dlp_real_net.cpp)" = "4" ] || fail "Sources/azl/dlp_real_net.cpp: the size of the table (kRealClients) is named by ClearHost and by the three loops over the dialogues of the title, and nowhere else"
+[ "$(grep -c 'kRealClients' Sources/azl/dlp_real_net.cpp)" = "5" ] || fail "Sources/azl/dlp_real_net.cpp: the size of the table (kRealClients) is named by ClearHost and by the four loops over the dialogues of the title (1.1.5: Line, the child's), and nowhere else"
 [ "$(grep -c 'kRealPlayers' Sources/azl/dlp_real_net.cpp)" = "0" ] || fail "Sources/azl/dlp_real_net.cpp bounds a node by the capacity of the table (kRealPlayers): a title of four would get the dialogues and the network of eight"
-[ "$(grep -c 's + 1 < players_' Sources/azl/dlp_real_net.cpp)" = "3" ] || fail "Sources/azl/dlp_real_net.cpp: three loops walk the dialogues of the title (ForgetGone, Receive, PumpHost)"
-[ "$(grep -c 'players_' Sources/azl/dlp_real_net.cpp)" = "8" ] || fail "Sources/azl/dlp_real_net.cpp: the ceiling of the title is read in eight places (HostOpen, Kick, ForgetGone, Members, Send, Receive, PumpHost, TakePackets)"
+[ "$(grep -c 's + 1 < players_' Sources/azl/dlp_real_net.cpp)" = "4" ] || fail "Sources/azl/dlp_real_net.cpp: four loops walk the dialogues of the title (ForgetGone, Receive, Line - 1.1.5, the line of the child - and PumpHost)"
+[ "$(grep -c 'players_' Sources/azl/dlp_real_net.cpp)" = "9" ] || fail "Sources/azl/dlp_real_net.cpp: the ceiling of the title is read in nine places (HostOpen, Kick, ForgetGone, Members, Send, Receive, Line, PumpHost, TakePackets)"
 [ "$(grep -r -c 'SetPlayers(' Sources | awk -F: '{ n += $2 } END { print n + 0 }')" = "2" ] || fail "the adapter of the real Download Play is told its ceiling in two places (MakeRealDlpHub, the row's; MakeClntHub, the tables' eight - 1.1.4 G1)"
 [ "$(tr -d '\r' < Sources/ctr/plugin.cpp | sed -n '/^std::unique_ptr<DlpHub> MakeRealDlpHub(/,/^}/p' | grep -c -x '    real->SetPlayers(config.max_players);')" = "1" ] || fail "Sources/ctr/plugin.cpp: MakeRealDlpHub gives the adapter the ceiling it gives the lobby (the row's: eight for Mario Kart 7)"
 # - the plugin: the row's fourth value, its default, and the two hubs that take it to the lobby (twins: each has its mutant)
@@ -5262,7 +5457,7 @@ need_line $M7 '        CHECK_EQ(watcher.engine->ConnectBeginDlp(h.mac(), 6, Conn
 echo "$M7_AFTER" | grep -q -x '        CHECK(announced > 0);  // (the spectator was there, looking, the whole time)' || fail "$M7: D no longer holds that the spectator of Luigi's host was looking while the client left (the announcement went on)"
 echo "$M7_AFTER" | grep -q -x '        CHECK_EQ(h.e().SpectatorCount(), 1u);' || fail "$M7: D no longer holds that the spectator of Luigi's host was still in after the client left"
 # - the loops of the adapter over its dialogues say the size of the table too (an index past peers_ is inside the object: no sanitizer sees it)
-[ "$(grep -c 's < kRealClients && s + 1 < players_' Sources/azl/dlp_real_net.cpp)" = "3" ] || fail "Sources/azl/dlp_real_net.cpp: the three loops over the dialogues (ForgetGone, Receive, PumpHost) no longer stop at the size of the table whatever the ceiling says"
+[ "$(grep -c 's < kRealClients && s + 1 < players_' Sources/azl/dlp_real_net.cpp)" = "4" ] || fail "Sources/azl/dlp_real_net.cpp: the four loops over the dialogues (ForgetGone, Receive, Line, PumpHost) no longer stop at the size of the table whatever the ceiling says"
 # - the switch of the title: the Logoff of an admission to the members one by one also in the GAME's own network. Off for every game; the plugin turns it on in one place, for the
 #   rows of the real Download Play that say more than four players (Mario Kart 7's five); the engine reads it in one place and no Shutdown turns it off
 need_line Includes/azl/uds_engine.hpp '    bool admission_to_members_ = false; ///< SetAdmissionToMembers: the title'\''s, kept across Shutdown' "the switch of the title is off unless the plugin turns it on"
@@ -5619,7 +5814,7 @@ need_nth "$ITT, the confirmation" "$IT_CONFIRM" 3 '        CHECK_EQ(g.AcceptClie
 need_nth "$ITT, the confirmation" "$IT_CONFIRM" 4 '    }' "... and nothing after the accepts"
 need_nth "$ITT, the confirmation" "$IT_CONFIRM" 5 '    CHECK_EQ(g.StartDistribution().res(), 0u);' "... but StartDistribution, in the same frame of the game"
 need_nth "$ITT, the confirmation" "$IT_CONFIRM" 6 '}' "... and nothing after it"
-[ "$(tr -d '\r' < $ITT | grep -c -x ' *Confirm(g, waiting);')" = "5" ] || fail "$ITT: the part that hosts, the part of the client that asks for the content, two of the limits (the refused passphrase, the game's closeDistribute) and the wait for the children (1.1.4, H5) all confirm as the game does (the line five times)"
+[ "$(tr -d '\r' < $ITT | grep -c -x ' *Confirm(g, waiting);')" = "6" ] || fail "$ITT: the part that hosts, the part of the client that asks for the content, the part where the host sends it (1.1.5), two of the limits (the refused passphrase, the game's closeDistribute) and the wait for the children (1.1.4, H5) all confirm as the game does (the line six times)"
 # - what the test holds (each line is one of its claims; taken away, the claim is not made any more)
 need_line $ITT '#include "dlp_real_island_golden.inc"' "the test of Mario Party: Island Tour is held to the capture of two Azahar"
 need_line $ITT 'static constexpr u32 kIslandClients = 3;                    // what the game asks of Initialize' "the test's game asks for THREE clients, as the game's code does"
@@ -6058,7 +6253,7 @@ need_line $DC '    if (slot == nullptr || slot == &kNoBlockTag) {' "a Ready row 
 need_line $DC '        return slot == nullptr ? Verdict::Unknown : Verdict::NotPrepared; // (not read yet: never Ready before the sizes are known)' "... not read yet: Unknown; no block: NotPrepared - both refused"
 need_line $DC '    return b == &kNoBlockTag ? nullptr : b;' "BlockOf never hands out the mark of a missing block"
 need_line $DC '    return PutBlock(t, row, &kNoBlockTag);' "a missing block is marked once, in the same slot"
-need_after $DC 'constexpr bool MayJoin(Verdict v) {' '    return v == Verdict::Ready;' "only a Ready child joins: anything else would download (and the child never travels through the room)"
+need_after $DC 'constexpr bool MayJoin(Verdict v) {' '    return v == Verdict::Ready;' "only a Ready child joins: anything else would download (and a console never receives a game through the room: D10)"
 need_line $DC 'inline constexpr MarkStyle kMarkStyle = MarkStyle::Text;' "the marks are OK/NO until a real system font shows the two glyphs (G2.0: not readable on the PC)"
 [ "$(grep -r -F 'kMarkStyle =' Sources Includes ConfigApp/source | wc -l)" = "1" ] || fail "the style of the marks is set somewhere else than its constant (no ini, no switch)"
 need_line $DC '    const u32 budget = kNameUnits - 1 - mark_units;' "the NAME is shortened, never the mark: the name keeps ten units less the space and the mark"
@@ -6249,7 +6444,8 @@ need_nth "$P, EarlyConnect" "$ec" 8 "    const bool started = Connect();" "... a
 
 # 1.1.4, H5 and H3 (analysis/piano-1.1.4-2026-11-15/specifiche/3-G2.md part H5, contract K6/C8, the user's caps of REGOLE-IMPLEMENTAZIONE.md): a game that hosts the real
 # Download Play waits in its state 9 for the guests of the system's Download Play application that went to start their child, and names on its screen a guest it
-# ejected because it asked for the content. Nothing of the child travels through the room; no MAC on the screen or in the log.
+# ejected because it asked for the content (1.1.5: and was not sent it - the child's feed below). A console never receives a game through the room; no MAC on the
+# screen or in the log.
 CW=Includes/azl/dlp_child_wait.hpp
 game_thread_file Includes/azl/dlp_child_wait.hpp 1
 need_line $CW '    static constexpr u32 kLeaveMs = 5000;         // still in the room this long after the end: an emulator, it does not hold [estimate]' "H5: a guest still in the room 5 s after the end holds nothing (an Azahar)"
@@ -6283,8 +6479,8 @@ need_line $RN '    } else if (scanning_) {' "H5: the wait alone probes nothing"
 body=$(region $RN 'void RealDlpNet::PumpChildWait(u32 now) {' '}' | code_of)
 case "$body" in *"engine_->InRoom(m)"*) ;; *) fail "$RN: the wait reads the room's presence (InRoom)";; esac
 case "$body" in *Send*|*Bind*|*Shutdown*|*Eject*) fail "$RN: PumpChildWait sends or touches the network: the wait only reads the presence";; esac
-need_after $RN '        if (p.needs_content) {  // (a download: this mode carries none; the lobby sees the node go and expels it)' '            NoteContentGuest(node);' "H3: the guest that asks for the content is given to the plugin's thread before the ejection"
-[ "$(tr -d '\r' < $RN | grep -c 'NoteContentGuest(')" = "2" ] || fail "$RN: NoteContentGuest is defined once and called once (the content's ejection)"
+need_after $RN '        if (p.needs_content) {  // (a download the host cannot send: today'"'"'s ejection; the lobby sees the node go and expels it)' '            NoteContentGuest(node);' "H3: the guest that asks for the content the host cannot send (1.1.5) is given to the plugin's thread before the ejection"
+[ "$(tr -d '\r' < $RN | grep -c 'NoteContentGuest(')" = "3" ] || fail "$RN: NoteContentGuest is defined once and called twice (the content's ejection at A4, and 1.1.5's EjectContentGuest when the open of the child failed)"
 need_line $RN '    if (static_cast<u8>(in - content_out_.load(std::memory_order_acquire)) >= kContentQueue) {' "H3: a full ring drops the guest (never over the one the plugin reads)"
 LB=Includes/azl/dlp_lobby.hpp
 need_order $LB '    virtual DlpClntBook* ClntBook() { return nullptr; }' '    virtual u8 ChildrenAwaited() const { return 0; }' "C8: ChildrenAwaited is appended after ClntBook (the slots of the vtable stay where they are)"
@@ -6337,6 +6533,261 @@ need_line $RP '    CHECK_EQ(h.Total(), 1u);  // state 9: the guest of the Downlo
 
 need Tests/dlp_chain_report.py "AWAITED_METHODS = ('ChildrenAwaited',)" "H5: the chain tool takes the lobby's question of state 9 for the getter it is (no call below it, nothing of the network)"
 need Tests/dlp_chain_report.py "            return Edge(caller, 'awaited', [], loc, ident, text)" "... an edge with no call below it"
+
+# ---- 1.1.5: the child sent from the host console to an Azahar that asks for it (analysis/dlp-invio-figlio-2026-12-04/PROGETTO.md, steps 4-7). The feed of
+# the child (Includes/azl/dlp_child_feed.hpp, header only: which games send, the window, the probes, the ring the plugin's thread fills), the adapter's states
+# of the child (kSendWait, kSending: Sources/azl/dlp_real_net.cpp) and the lobby that holds its state 6 while a child travels. Tests: Tests/dlp_real_net_test.cpp
+# (FEED, T2, T4, T5, T6, T8), Tests/dlp_lobby_test.cpp (T3: TestDownloading), Tests/dlp_real_island_test.cpp (part D); T9 (a console never receives) is the
+# codec's test of Data. Step 8, the plugin (Sources/ctr/plugin.cpp: the source in GiveAnnouncementItsTitle, SetChildFeed in EarlyInit, ServeChildFeed
+# from NoteRealDlpHost with its notices and its log; Tests/plugin_dlp_test.cpp, Tests/dlp_content_notice_test.cpp), and step 9, the capture's diet of the
+# child's fragments (Sources/azl/log.cpp; Tests/capture_test.cpp), are at the end of this block.
+CF=Includes/azl/dlp_child_feed.hpp
+RN=Sources/azl/dlp_real_net.cpp
+RH=Includes/azl/dlp_real_net.hpp
+LB=Includes/azl/dlp_lobby.hpp
+need_line $CF 'inline constexpr bool kSendChild = true;' "D7: the host sends its child to an Azahar that asks for it (one constant: off is today's ejection for everybody)"
+need_after $CF 'constexpr bool SendsChildIf(bool on, u64 game_tid) {' '    return on && title_rules::DlpOf(game_tid).mode == DlpGameMode::RealDlp;' "D2/D3: a game sends its child when its Download Play column says RealDlp (no other list), while the switch is on"
+need_after $CF 'constexpr bool SendsChild(u64 game_tid) {' '    return SendsChildIf(kSendChild, game_tid);' "... the switch is kSendChild"
+need_line $CF 'static_assert(EverySends(), "every game of the real Download Play sends its child (D2/D3), in every region");' "every id of the games of the real Download Play sends (all the regions of a game)"
+need_line $CF '        if (!SendsChildIf(true, game)) {  // (what the table says, whatever kSendChild is: the switch off must not stop the build)' "12/12: the table check does not read the switch: kSendChild = false builds (a real switch, and nobody sends)"
+need_line Tests/dlp_real_net_test.cpp '        CHECK_EQ(real_ids, sizeof(dlp_real::kSendingToday) / sizeof(dlp_real::kSendingToday[0]));' "12/12: every id of every RealDlp row of the table is one of the ids that send (a row put in alone is seen by the test)"
+need_line Tests/dlp_real_net_test.cpp '                CHECK(dlp_real::SendsChild(tid));' "... and every one of them sends"
+need_line Tests/dlp_real_net_test.cpp '                CHECK(listed);' "... and every one of them is in kSendingToday (a duplicated id and a missing one would keep the count)"
+need_line $CF 'static_assert(!SendsChild(0x000400000010C000ULL), "Kirby Triple Deluxe speaks the dialect (Lobby): it never sends");' "a game of the dialect never sends"
+need_line $CF 'static_assert(!SendsChild(0x00040000001C2100ULL), "Kirby Battle Royale only answers the wireless check (ProbeOnly): it never sends");' "a game that only answers the wireless check never sends"
+need_line $CF 'static_assert(!SendsChildIf(false, 0x00040000001D1A00ULL), "kSendChild off: nobody sends");' "the switch off: nobody sends"
+need_line $CF '        if (!SendsChild(src_.game_tid)) {' "the feed offers the child of a game that sends only"
+need_line $CF '        if (src_.transfer == 0 || src_.transfer != announced) {' "... and only with the size the announcement carried (the client counts from it)"
+need_line $CF 'constexpr u32 kSendWindow = 16;         // fragments sent and not confirmed, at most' "the window: 16 fragments in flight at most (the room's queue)"
+need_line $CF 'constexpr u32 kProbeEvery = 8;          // a probe after every 8th fragment of a block (and after its 182nd, and after the last)' "a probe after every 8th fragment"
+need_line $CF 'constexpr u32 kSendPerPump = 4;         // fragments per Pump of the network thread' "4 fragments per Pump of the network thread"
+need_line $CF 'constexpr u32 kLastProbeMs = 90000;     // ... on the last probe (Azahar installs the CIA before it answers)' "the last probe waits for the installation (T5: an answer after 60 s stops nothing)"
+need_after $CF 'constexpr u32 FragmentLength(u32 f, u32 transfer) {' '    return f < FragmentsFor(transfer) ? (transfer - f * kFragmentBytes < kFragmentBytes ? transfer - f * kFragmentBytes : kFragmentBytes) : 0u;' "never a fragment past ceil(transfer/1440); 1440 bytes, the last one what is left"
+need_after $CF 'constexpr bool ProbeAfter(u32 sent, u32 total) {' '    return sent == total || (sent % kBlockFragments) % kProbeEvery == 0;' "a probe after every 8th fragment of a block, at a block's end, after the last"
+need_after $CF 'constexpr bool MaySend(u32 f, u32 confirmed, u32 total) {' '    return f < total && f - confirmed < kSendWindow && (f % kBlockFragments != 0 || f == confirmed);' "a fragment of the count, inside the window, and the first of a block only once the block before is confirmed whole (the barrier)"
+need_after $CF 'constexpr bool AnswerFits(u32 u, u32 total, bool finished, bool needs, u32 seq_ack) {' '    return u == total ? !needs : (needs && finished == (u % kBlockFragments == 0) && seq_ack == u / kBlockFragments);' "an answer fits a client that has every fragment sent before its probe (otherwise one was lost: D6)"
+need_line $CF '        total_ = FragmentsFor(src_.transfer);' "the client's count is ceil(transfer_size/1440) (not the CIA's length)"
+need_line $CF '        if (node == 0 || node_ != 0 || phase_.load(std::memory_order_acquire) != kIdle || !published_.load(std::memory_order_acquire)) {' "D5: one send at a time, begun only from Idle (the ring of the last one given back) and with a source"
+need_line $CF '            !MaySend(sent_, confirmed_, total_)) {' "the next fragment goes only when MaySend says so"
+need_line $CF '        *bytes = static_cast<u16>(FragmentLength(sent_, src_.transfer));' "... with the length FragmentLength says"
+need_line $CF '        ++sent_;' "a fragment that went is counted (never sent twice)"
+[ "$(tr -d '\r' < $CF | code_of | grep -c '++sent_')" = "1" ] || fail "$CF: the fragments sent are counted in one place (Went)"
+need_line $CF '            if (!p.live || p.label != label) {' "an answer is taken for the probe whose label it echoes only"
+need_after $CF '            if (!AnswerFits(p.u, total_, finished, needs, seq_ack)) {' '                return Answered::Lost;' "D6: an answer that does not fit its probe is a lost fragment"
+need_after $CF '    void Free(const File& f) {' '            f.release_ring(f.ctx, ring_);' "the ring is given back by Free"
+[ "$(tr -d '\r' < $CF | code_of | grep -c 'f\.release_ring(')" = "1" ] || fail "$CF: the ring is given back in one place (Free)"
+[ "$(tr -d '\r' < $CF | code_of | grep -c 'Free(f);')" = "2" ] || fail "$CF: Free runs on the plugin's thread only, in Serve once the send is let go and in Drop"
+need_after $CF '    void Drop(const File& f) {' '        Free(f);' "... Drop"
+need_after $CF '        if (ph == kDone) {' '            Free(f);' "... Serve, once the network's side let the send go"
+hit=$(grep -rn -E 'FSFILE_|FSUSER_' Sources/azl $CF | sed 's://.*$::' | grep -E 'FSFILE_|FSUSER_' | head -2)
+[ -z "$hit" ] || fail "no file call in Sources/azl or in the feed: the plugin's thread reads the child through the feed's File ($hit)"
+need $RH '#include "azl/dlp_child_feed.hpp"' "the adapter takes the feed of the child (the plugin's, given by SetChildFeed)"
+need_line $RH '    static constexpr u8 kSendWait = 9;  // 1.1.5: A4 asked for the content and the feed offers it: in line for the child (nothing is sent)' "the states of the child: in line ..."
+need_line $RH '    static constexpr u8 kSending = 10;  // the child goes to it (fragments and probes); its last answer is the A6 of kFinWait' "... and sent"
+need_after $RH '    u8 Downloading() const override {' '        return Line(nullptr);' "the lobby's question of its state 6: the clients in line for the child or being sent it"
+need_line $RN 'static_assert(dlp_real::kSendWindow * (19 + kLlcHeaderSize + kSecureDataHeaderSize + dlp_real::kDataHeaderBytes + dlp_real::kFragmentBytes) + 4096 <=' "the window of the child's fragments fits the room's queue of expendable frames, with room to spare"
+need_line $RN '                  TxQueue::Limits{}.max_bytes,' "... the TxQueue's own limit"
+need_line $RN '    if (p.kind == dlp_real::Kind::FinishAck && peer.st == kSending && !SendAnswer(node, p, now)) {' "the answers to the probes are the feed's while the child goes (the last one goes on as the A6 of kFinWait)"
+need $RN '        if (p.needs_content && QueueChild(node, now)) {  // (1.1.5: a download the feed offers' "an A4 that asks for the content: in line for the child when the feed offers it ..."
+need_order $RN '        if (p.needs_content && QueueChild(node, now)) {' '            NoteContentGuest(node);  // (H3:' "... before today's ejection, which stays for every other case (T8)"
+need_line $RN '    const u32 announced = title != nullptr && title->child_tid_low == static_cast<u32>(child_tid_) ? title->transfer_size : 0u;' "the size offered is the transfer_size the announcement carries (the client counts from it), not the CIA's length"
+need_line $RN '    const dlp_real::ChildFeed::Cause why = (session_flags_ & kUntitledSeen) != 0 ? dlp_real::ChildFeed::Cause::Untitled' "T6: after a group of the announcement without the title nobody is sent the child (a client may count from it)"
+need $RN '        session_flags_ = static_cast<u8>(session_flags_ | kUntitledSeen);' "... a group without the title is noted by Announce"
+need_order $RN '    if (!group_titled_) {' '    const std::size_t len = dlp_real::AnnounceFrame(buf_, frame_, child_tid_, max_nodes_, dlp_real::kTxSeed, title);' "... for every frame of it, before the frame goes"
+need $RN '    session_flags_ = static_cast<u8>(session_flags_ & ~kUntitledSeen);' "... and forgotten by a new hosting (ClearHost)"
+need_line $RN '            dlp_real::Data(buf_, dlp_real::kTxSeed, frag / dlp_real::kBlockFragments, static_cast<u16>(frag % dlp_real::kBlockFragments), src, bytes);' "a fragment: its block and its place IN the block (Azahar's counts), the length the feed says"
+need_after $RN '        if (len == 0) {' '            StopSending(node, dlp_real::ChildFeed::Cause::Read);' "never a packet without its fragment"
+need_after $RN '        SendDialogue(node, len);' '        if (feed_->Went(now)) {' "a fragment goes to its client alone and is counted, its probe after it"
+[ "$(tr -d '\r' < $RN | code_of | grep -c 'feed_->Went(')" = "1" ] || fail "$RN: a fragment is counted in one place (StepSend)"
+need_line $RN '    for (u32 k = 0; k < dlp_real::kSendPerPump; ++k) {' "kSendPerPump fragments per Pump at most"
+need_line $RN '    SendDialogue(node, dlp_real::Finish(buf_, dlp_real::kTxSeed, label, p.rid, feed_->sent() / dlp_real::kBlockFragments));' "a probe: a Finish with the feed's label and the block of the fragments sent"
+[ "$(tr -d '\r' < $RN | code_of | grep -c 'dlp_real::StartDist(')" = "2" ] || fail "$RN: the A3 goes in kAuthed and again in kDistWait only, never in the child's states (the client's counts would start again)"
+need_after $RN '    case kSendWait:  // (1.1.5: no A3 again in the child' '        StepQueue(node, now);' "the child's states have their own steps: the line ..."
+need_after $RN '    case kSending:' '        StepSend(node, now);' "... and the send"
+need_line $RN '        if (first == node && feed_->phase() == dlp_real::ChildFeed::kIdle && engine_->NodeMac(node, &mac)) {' "T4: one at a time, the oldest in line first, when the feed is free"
+need_after $RN '    } else if (feed_->OpenFailed(now, &why)) {' '        EjectContentGuest(node);' "T8: an open that failed is today's ejection (with H3's notice)"
+need_line $RN '    const dlp_real::ChildFeed::Answered a = feed_->Answer(p.seq, p.finished, p.needs_content, p.seq_ack, now);' "an answer is judged by the feed: its label (+0x0D), finished, needs and its block"
+need $RN '        StopSending(node, dlp_real::ChildFeed::Cause::Lost);' "D6: a lost fragment stops the send and ejects the client"
+need_line $RN '            LeaveLine(static_cast<u8>(s + kFirstClientNode), dlp_real::ChildFeed::Cause::Gone);' "a client that left stops its send (ForgetGone)"
+need_line $RN '        LeaveLine(node, dlp_real::ChildFeed::Cause::Kicked);' "... and one the lobby kicked"
+need $RN '        feed_->Stop(dlp_real::ChildFeed::Cause::Closed);  // (1.1.5: the send under way' "... and the end of the hosting (ClearHost, Release): the plugin's thread frees what it held"
+need_after $RN 'void RealDlpNet::LeaveLine(u8 node, dlp_real::ChildFeed::Cause why) {' '    if (feed_ != nullptr && feed_->node() == node) {' "only the send of THAT client stops"
+need_line $RN '        if (p.st != kSendWait && p.st != kSending) {' "the line is the clients in the child's states"
+need Tests/dlp_net_stack_check.sh "|ChildrenAwaited|ClntBook|Downloading|Line|LeaveLine'" "the functions of the child a game thread runs are held to the game's budget"
+need_order $LB '    virtual void ScanWanted(const Mac& host) { (void)host; }' '    virtual u8 Downloading() const { return 0; }' "C8: Downloading is appended after ScanWanted (the slots of the vtable stay where they are)"
+need_after $LB '            if (net_->Downloading() != 0) {' '                t0_ = now;  // (1.1.5: a child travels' "T3: no grace for a client that downloads its child: it starts again from the last poll that saw one"
+need_order $LB '            if (net_->Downloading() != 0) {' '            if (Elapsed(now, t0_) >= kStartGraceMs && (flags2_ & kF2Stalled) == 0) {' "... before the grace is judged"
+[ "$(tr -d '\r' < $LB | code_of | grep -c 'net_->Downloading()')" = "1" ] || fail "$LB: the lobby asks Downloading in its state 6 only, for the grace (never to go on to 8)"
+need Tests/chain_sim/chain_sim.py "LOBBYNET_SLOTS += ('Downloading',)" "C8: the spy network has the slot of Downloading ..."
+need_order Tests/chain_sim/chain_sim.py "LOBBYNET_SLOTS += ('ScanWanted',)" "LOBBYNET_SLOTS += ('Downloading',)" "... after ScanWanted's"
+need Tests/dlp_chain_report.py "DOWNLOADING_METHODS = ('Downloading',)" "the chain tool takes the lobby's question of state 6 for the getter it is"
+need Tests/dlp_chain_report.py "            return Edge(caller, 'downloading', [], loc, ident, text)" "... an edge with no call below it"
+need_line Sources/azl/dlp_real_wire.cpp 'constexpr u8 kTypeAnnounce = 1, kTypeAuth = 2, kTypeStartDist = 3, kTypeFinish = 5, kTypeBegin = 6;' "T9: the codec knows no type 4 - the child's fragment is written (Data) and never read: a console never receives a game"
+for parser in 'Packet ParseFromHost(const u8* p, std::size_t len) {' 'Packet ParseFromClient(const u8* p, std::size_t len) {'; do
+  [ "$(region Sources/azl/dlp_real_wire.cpp "$parser" '}' | code_of | grep -c -E '^ *case ')" = "4" ] || fail "T9: '$parser' takes the Auth, the StartDist, the Finish and the Begin only (a console never takes a fragment of a child)"
+done
+need_line Tests/dlp_real_wire_test.cpp '                    CHECK(h.kind == Kind::None && h.why == Why::Type);' "T9: the codec's test gives the fragments it writes to the console's parser and sees them refused"
+need_line Tests/dlp_real_net_test.cpp '    FEED_Alone();' "the adapter's test runs the feed alone (the plugin's side, the times, the notes)"
+need_line Tests/dlp_real_net_test.cpp '    T2_Sends();' "... T2 (the child sent, byte for byte, to an Azahar that asks for it)"
+need_line Tests/dlp_real_net_test.cpp '    for (u32 transfer : {1000u, 180u * 1440u + 224u, 182u * 1440u, 182u * 1440u + 1u, 364u * 1440u, 364u * 1440u + 700u, 5u * 1024u * 1024u, 32401664u}) {' "... with 1, 181, 182, 183, 364 and 365 fragments, 5 MB and about 32 MB"
+need_line Tests/dlp_real_net_test.cpp '    CHECK_EQ(w.a3_after_data, 0u);  // (no StartDistribution after the first fragment: the client'"'"'s counts would start again)' "... no A3 after the first fragment"
+need_line Tests/dlp_real_net_test.cpp '    T4_Queue();' "... T4 (two Azahar: one at a time)"
+need_line Tests/dlp_real_net_test.cpp '    T5_Faults();' "... T5 (the faults)"
+need Tests/dlp_real_net_test.cpp '-1, false, 0, -1, 3, Cause::Kicked},' "... the game that disconnects the client it sends to (the lobby's Kick stops the send)"
+need_line Tests/dlp_real_net_test.cpp '    T6_Untitled();' "... T6 (a group without the title)"
+need_line Tests/dlp_real_net_test.cpp '    T8_Fallbacks();' "... T8 (today's ejection whenever the child is not sent)"
+need_line Tests/dlp_lobby_test.cpp '    TestDownloading();' "the lobby's test holds a client that downloads in state 6 (T3)"
+need_line Tests/dlp_real_island_test.cpp '    const bool feed_on = rtt >= 100;' "T7: part H hosts with the child's feed published in two of its runs: the capture's bytes all the same"
+need_line Tests/dlp_real_mk7_test.cpp '    h.net.SetChildFeed(&feed);' "T7: part A of Mario Kart 7 hosts with the child's feed published: every frame still of the capture's form"
+need_line Tests/dlp_real_island_test.cpp '    D_Downloads();' "the test of Island Tour runs its part D (one client downloads, two have the child: one StartDistribution, one passphrase)"
+# - step 8, the plugin (Sources/ctr/plugin.cpp). The feed is made in EarlyInit with the hub, for a game that sends only, and given to the adapter at once (no
+#   memory: no feed, today's ejection, D4); LateInit's GiveAnnouncementItsTitle publishes the source - the package it read, on its media - before the announcement
+#   carries the size; the plugin's thread serves it from Tick (NoteRealDlpHost, first) through a File whose every call to the file system is inside the gate of
+#   the plugin's threads (Old 3DS: none under way when the memory goes at HOME), read only, the ring from the plugin's heap only while a child travels; the screen
+#   names the player (D9: the room's name), the log says the node, never a MAC or a name.
+need_line $P '                child_feed_.reset(new (std::nothrow) dlp_real::ChildFeed());' "SEND plugin: the feed of the child is made in EarlyInit, with the hub, without an exception (no memory: no feed, today's ejection, D4)"
+need_after $P '                child_feed_.reset(new (std::nothrow) dlp_real::ChildFeed());' '                dlp_real_->SetChildFeed(child_feed_.get());' "SEND plugin: ... and given to the adapter at once, before the room starts"
+need_after $P '            if (dlp_real::SendsChild(game_id_)) {' '                child_feed_.reset(new (std::nothrow) dlp_real::ChildFeed());' "SEND plugin: ... only for a game that sends its child (every RealDlp row while kSendChild is on: D2/D3, D7)"
+[ "$(tr -d '\r' < $P | code_of | grep -c 'child_feed_.reset(')" = "1" ] || fail "$P: the feed of the child is made in one place (EarlyInit) and never replaced"
+[ "$(cat Sources/*.cpp Sources/ctr/*.cpp | tr -d '\r' | code_of | grep -c 'SetChildFeed(')" = "1" ] || fail "the feed of the child is given to an adapter in one place of the plugin (EarlyInit)"
+need_line $TBP '    if (feed != nullptr && sized_on >= 0) {' "SEND plugin: the source of the child is published only when its package was read (its sizes)"
+need_line $TBP '        feed->Publish(dlp_real::ChildFeed::Source{game_id, package.cia_at, block->transfer_size, block->child_tid_low, static_cast<u8>(sized_on)});' "SEND plugin: the source is the CIA where the package holds it, the transfer_size the announcement carries (the client counts from it), the child 0 and the media it was read from"
+[ "$(printf '%s\n' "$TB_GIVE" | grep -c 'feed->Publish(')" = "1" ] || fail "$TBP: GiveAnnouncementItsTitle publishes the source of the child once"
+need_order $TBP '        feed->Publish(dlp_real::ChildFeed::Source{' '    real->SetTitleBlock(block);  // (from here' "SEND plugin: the source is published before the announcement carries the size"
+[ "$(cat Sources/*.cpp Sources/ctr/*.cpp Sources/azl/*.cpp | tr -d '\r' | code_of | grep -c 'Publish(dlp_real::ChildFeed::Source{')" = "1" ] || fail "the source of the child is published in one place (GiveAnnouncementItsTitle, in LateInit)"
+for fn in 'bool OpenChildFile(void* ctx, const dlp_real::ChildFeed::Source& src, u64* size) {' 'bool ReadChildFile(void* ctx, u64 at, u8* out, u32 n) {' 'void CloseChildFile(void* ctx) {'; do
+  need_nth "$P, the child's file" "$(region $P "$fn" '}')" 2 '    const SwapGateScope gate(kGateWriter);' "SEND plugin: '$fn' calls the file system inside the gate of the plugin's threads, from its first statement (Old 3DS: none under way when the memory goes at HOME)"
+done
+cf=$(for fn in 'bool OpenChildFile(' 'bool ReadChildFile(' 'void CloseChildFile(' 'u8* AllocChildRing(' 'void ReleaseChildRing('; do region $P "$fn" '}'; done | code_of)
+[ "$(printf '%s\n' "$cf" | grep -c -E '^(bool|void|u8\*) [A-Za-z]+Child(File|Ring)\(')" = "5" ] || fail "$P: the File of the child's feed is five functions (open, read, close, the ring and back)"
+hit=$(printf '%s\n' "$cf" | grep -n -E 'FS_OPEN_WRITE|FS_OPEN_CREATE|FSUSER_(Delete|Create|Rename|OpenArchive)|FSFILE_(Write|SetSize)|File::|PostNotification|\bLog\(|svc[A-Z]' | head -2)
+[ -z "$hit" ] || fail "$P: the File of the child's feed writes, tells the screen or logs (it only reads the game's own file on the plugin's thread; the log is ServeChildFeed's): $hit"
+need_line $P '    f->failed = FSUSER_OpenFileDirectly(&handle, ARCHIVE_SAVEDATA_AND_CONTENT, archive, content, FS_OPEN_READ, 0);' "SEND plugin: the child's file is opened to read, in the content of the running title"
+need_line $P '    u32 content_words[5] = {0 /* NCCH data */, kDlpChildContent, 0 /* its RomFS */, 0, 0};' "SEND plugin: ... its content 2's RomFS, where the source was read"
+need_line $P '    u32 archive_words[4] = {static_cast<u32>(src.game_tid), static_cast<u32>(src.game_tid >> 32), static_cast<u32>(src.media), 0};' "SEND plugin: ... of the title and on the media the source says"
+need_line $P '    return R_SUCCEEDED(f->failed) && read == n;  // (fewer bytes than asked is a failure)' "SEND plugin: a read of the child that gives less than asked is a failure (the send stops: Cause::Read)"
+need_line $P '    fsExit();  // (a refused open cleans up itself: the feed closes only what opened)' "SEND plugin: an open that failed ends its own session of the file system"
+case "$(region $P 'void CloseChildFile(void* ctx) {' '}' | code_of | tr -d ' ' | tr '\n' '|')" in *"FSFILE_Close(f->handle);|f->handle=0;|fsExit();|"*) ;; *) fail "$P: CloseChildFile closes the child's file and its session of the file system";; esac
+need_after $P 'u8* AllocChildRing(void* ctx, u32 bytes) {' '    return new (std::nothrow) u8[bytes];' "SEND plugin: the ring is the plugin's heap, without an exception: no memory is a refusal (D4)"
+need_after $P 'void ReleaseChildRing(void* ctx, u8* ring) {' '    delete[] ring;' "SEND plugin: the ring goes back to the plugin's heap when the send ends"
+[ "$(tr -d '\r' < $P | grep -c 'ServeChildFeed()')" = "2" ] || fail "$P: ServeChildFeed is defined once and called once (NoteRealDlpHost)"
+case "$(region $P 'void Plugin::NoteRealDlpHost() {' '}' | sed -n '2,3p' | code_of | tr -d ' ' | tr '\n' '|')" in "if(child_feed_){|ServeChildFeed();|") ;; *) fail "$P: NoteRealDlpHost serves the feed of the child first, when there is one (a refusal's reason before H3's line)";; esac
+sf=$(region $P 'void Plugin::ServeChildFeed() {' '}' | code_of)
+case "$sf" in *"{&child_file_, &OpenChildFile, &ReadChildFile, &CloseChildFile, &AllocChildRing, &ReleaseChildRing}"*) ;; *) fail "$P: the feed's File is the plugin's child file and its five calls";; esac
+case "$sf" in *"child_feed_->Serve(io);"*) ;; *) fail "$P: ServeChildFeed serves the feed at every Tick (the open the adapter asked for, the reads ahead, the ring given back)";; esac
+case "$sf" in *"while (child_feed_->TakeNote(&n)) {"*) ;; *) fail "$P: ServeChildFeed takes every note of the feed";; esac
+case "$sf" in *"who = dlp_real::GuestName(room_members_, n.mac);"*) ;; *) fail "$P: a notice of the send names the player from the room's list (D9: never a MAC)";; esac
+case "$sf" in *"PostNotification(dlp_real::SendStartText(who));"*) ;; *) fail "$P: D9: the start of a send is on the host's screen";; esac
+case "$sf" in *"PostNotification(dlp_real::SendEndText(who));"*) ;; *) fail "$P: D9: the end of a send is on the host's screen";; esac
+case "$sf" in *"PostNotification(dlp_real::SendStopText(who, n.cause));"*) ;; *) fail "$P: D9: the stop of a send is on the host's screen";; esac
+[ "$(printf '%s\n' "$sf" | grep -c 'PostNotification(')" = "3" ] || fail "$P: ServeChildFeed posts three notices, the start, the end and the stop (a refusal is H3's, once per guest)"
+hit=$(printf '%s\n' "$sf" | grep -n -E '%02|n\.mac\[|n\.mac\.data|who\.c_str|who\.data|MacToString' | head -2)
+[ -z "$hit" ] || fail "$P: ServeChildFeed writes a MAC or a player's name in the log (the log is shared: the node, never the player): $hit"
+need_line Tests/plugin_dlp_test.cpp '            CHECK_EQ(p.child_feed_ != nullptr, want_feed);' "SEND plugin: the wiring's test holds the feed to every host of the real Download Play with the plugin active, and to nobody else"
+need_line Tests/plugin_dlp_test.cpp '    CHECK_EQ(feeds, real_hubs);  // 1.1.5: every host of the real Download Play sends its child (D2/D3), and nobody else' "SEND plugin: ... all of them"
+need_line Tests/dlp_content_notice_test.cpp '    N5_Send();' "D9: the notices of the send are tested (one ':', never a MAC, the name or 'a player', D1's condition)"
+need_line $CN '    return "3DS Link: the game reached " + NoticeWho(name) + " (Azahar installs it only with its system files)";' "D1: the end of a send says the condition of the installation (the host cannot know whether it was done: STUDIO 1.14)"
+need_line $CN '    return name.empty() ? std::string("a player") : name;' "D9: a player the room does not list is 'a player' on the screen, never a MAC"
+need_line ConfigApp/source/pages_main.cpp '                        (g.luma_too_old ? "" : " A console never receives a game through the room: 3DS Link never runs a program that came from the room.");' "D10: the main page's note says the rule of a console, in the user's words"
+hit=$(grep -rn -E 'no download through the room|carries no game data|never travels through the room' ConfigApp/source Sources/ctr $CN Includes/azl/dlp_real_net.hpp Includes/azl/dlp_children.hpp | head -2)
+[ -z "$hit" ] || fail "the words of the old rule are back (1.1.5: a host sends its child to an Azahar; D10: a console never receives one): $hit"
+# - step 9, the capture's diet (Sources/azl/log.cpp): a fragment of the child on the Download Play's network keeps its 28 bytes of header (type, size, block,
+#   place, length), in a study build too: the rest is the game's own file (about 33 MB for one Island Tour) and the log is shared.
+need_line Sources/azl/log.cpp 'constexpr u32 kChildFragmentHead = 0x1C;' "SEND diet: a fragment of the child keeps its 28 bytes of header in the capture"
+need_line Sources/azl/log.cpp '    if ((dir & kDirWhole) != 0 && rec.stored > kChildFragmentHead && payload[0] == 4 && payload[0x10] == 0x01 && payload[0x11] == 0x8A &&' "SEND diet: a frame of the Download Play's network of type 4 ..."
+need_line Sources/azl/log.cpp '        payload[0x12] == 0x4A && payload[0x13] == 0xE3) {' "SEND diet: ... with the constant of the dialogue at +0x10 is a fragment of the child"
+need_after Sources/azl/log.cpp '        payload[0x12] == 0x4A && payload[0x13] == 0xE3) {' '        rec.stored = static_cast<u16>(kChildFragmentHead);' "SEND diet: ... cut to its header, whatever g_debug_whole says"
+dfr=$(region Sources/azl/log.cpp 'void DebugFrame(u8 dir, u16 src, u16 dest, u8 channel, const u8* payload, u32 size) {' '}' | code_of | grep -n -F -e '    rec.stored = static_cast<u16>(payload ? std::min<u32>(size, keep) : 0);' -e '        rec.stored = static_cast<u16>(kChildFragmentHead);' -e '    DebugPush(rec, payload);' | cut -d: -f2- | tr '\n' '|')
+[ "$dfr" = "    rec.stored = static_cast<u16>(payload ? std::min<u32>(size, keep) : 0);|        rec.stored = static_cast<u16>(kChildFragmentHead);|    DebugPush(rec, payload);|" ] || fail "Sources/azl/log.cpp: DebugFrame cuts a fragment of the child after the frame's own diet and before the record is pushed ('$dfr')"
+need_line Tests/capture_test.cpp '    TestChildFragmentDiet();' "SEND diet: the capture's test holds the child's fragments cut to their header (sent and received, a study build too), and every other frame as it was"
+# - step 11, scene I6 (Tests/dlp_real_room_probe.cpp, over the real room of Tests/integration.sh): our host, its Pump in the room thread's tick as the
+#   plugin's hub has it, sends a synthetic child of 3 MB to the model of Azahar's client behind its own member: the bytes installed are the child's, the room
+#   client drops nothing (tx_cap_drops, tx_stale_drops), at most 16 fragments in flight, two datagrams a fragment; a far room (100 ms through a gate) and the
+#   network thread stopped 1.5 s (D6: the loss seen at the block's end, the client ejected). I6t, the build on the plugin's own ENet layer (Tests/enet3ds/build.sh)
+#   with a console's send faked under it, gives the times of the session's simulation (analysis/dlp-invio-figlio-2026-12-04/sim).
+I6P=Tests/dlp_real_room_probe.cpp
+need_line $I6P '    TestI6(host, port);' "SEND I6: main() plays the child's send over the real room"
+need_line $I6P "    RunI6(host, port, {\"base\", \"the room's own round trip\", 0, 0, 0, 0});" "SEND I6: the send at the room's own round trip"
+need_line $I6P '    RunI6(host, port, {"rtt100", "a round trip of 100 ms: the window holds the sender", 50, 0, 0, 0});' "SEND I6: the send over a far room (100 ms of round trip through the gate)"
+need_line $I6P "    RunI6(host, port, {\"stall\", \"the host's network thread stopped 1.5 s after 100 fragments\", 0, 100, 0, 0});" "SEND I6: the send with the host's network thread stopped 1.5 s (D6)"
+need_line $I6P "static constexpr u32 kStallMs = 1500;                     // the host's network thread stopped (the room client's queue keeps a frame 1000 ms)" "SEND I6: the stop is longer than the room client's queue keeps a frame"
+need_line $I6P '        con.room.SetTickCallback([this](u64 now_ms) { Tick(now_ms); });' "SEND I6: the host's Pump runs in the room thread's tick, as in the plugin (DlpHub::Tick after the engine's)"
+need_line $I6P '            net.Pump();' "SEND I6: ... the adapter's Pump, the one that sends the child"
+need_line $I6P '        CHECK(got.size() == transfer && std::equal(got.begin(), got.end(), child.begin()));' "SEND I6: the bytes the client installed are the child's"
+need_line $I6P '    CHECK(c.in_flight_max <= dlp_real::kSendWindow);' "SEND I6: at most 16 fragments in flight"
+need_line $I6P '        CHECK_EQ(c.in_flight_max, dlp_real::kSendWindow);  // (the round trip of a far room: the window holds the sender)' "SEND I6: over a far room the window is what holds the sender"
+need_line $I6P '    CHECK_EQ(broadcast, 0u);  // (unicast only: a fragment to everybody would reach every member of the room)' "SEND I6: the fragments go to the client only"
+need_after $I6P '        // the room client'"'"'s queue dropped nothing: neither for its caps (the ENet backlog over 64 KB) nor for age' '        CHECK_EQ(cap, 0u);' "SEND I6: tx_cap_drops +0 in a send"
+need_line $I6P '        CHECK_EQ(stale_drops, 0u);' "SEND I6: tx_stale_drops +0 in a send"
+need_line $I6P '        CHECK(big >= whole && big <= total + total / 20);  // (ENet'"'"'s resends: a few in a hundred with slow sends, whose time counts in the round trip)' "SEND I6: one big datagram a whole fragment (and ENet's own resends) ..."
+need_line $I6P '        CHECK(small >= total);' "SEND I6: ... and its small tail (two datagrams a fragment)"
+need_line $I6P '        CHECK_EQ(soc_big, host_big);  // (and the plugin'"'"'s layer counted them as the console counts them: the bridge sends no big one)' "SEND I6: the datagrams counted by the plugin's own ENet layer (enet_3ds.c)"
+need_line $I6P '        CHECK(h.stalled.load());' "SEND I6: the host's network thread did stop"
+need_line $I6P '        CHECK(notes.size() == 2 && notes[1].cause == Feed::Cause::Lost && notes[1].mac == m->mac());' "SEND I6 (D6): a stop of the network thread is a loss: the send stops"
+need_line $I6P '        CHECK_EQ(past_block, 0u);  // (seen at the block'"'"'s end: nothing of the next block went)' "SEND I6 (D6): ... seen at the block's end"
+need_line $I6P '        CHECK(stale_drops >= lost);  // (the room client'"'"'s queue threw them away: the stall was longer than it keeps a frame)' "SEND I6: the fragments lost are the ones the room client's queue threw away"
+need_line $I6P '    if (!t_host_net) {' "SEND I6t: only the host's network thread pays the console's send"
+need_line $I6P '        {"console", "the console'"'"'s sends (2.4 ms small, 9.8 ms big), a round trip of 100 ms", 50, 0, 2400, 9800},' "SEND I6t: the console's own costs of a send, for the simulation's check out of sample"
+need Tests/enet3ds/build.sh '"$OUT"/enet_*.o -Wl,--wrap=sendto -o "$OUT/dlp_real_room_probe_3ds"' "SEND I6t: the probe is built on the plugin's own ENet layer, its sendto wrapped"
+need_line Tests/integration.sh '      /tmp/azl_e3ds/dlp_real_room_probe_3ds $R1 24872 I6 I6t &&' "SEND I6: the integration run plays I6 and I6t on the plugin's own ENet layer"
+# ---- 1.1.5, the review of 2026-12-08 (R1, R2 with INV-1, F1: analysis/dlp-invio-figlio-2026-12-04/PROGETTO.md, section 12; the register's entry of the
+# review). R1: HOME on an Old 3DS host, nothing new on the way once the gate of the plugin's threads is closed (Tests/dlp_real_net_test.cpp, T10: the gate
+# closes in the middle of a Pump). R2: the line of a stop says the time and the reads of the child's file only for a send whose start the plugin's thread
+# saw (Tests/plugin_dlp_test.cpp, ChildFeedLogTest, on ServeChildFeed's own text). F1: the line for the child is oldest first (T4b, three Azahar) ----
+need_line $RN '#include "azl/swap_gate.hpp"' "SEND review R1: the adapter reads the gate of the plugin's threads"
+need_after $RN 'bool SwapComing() {' '    return g_swap_gate.on != 0 && __atomic_load_n(&g_swap_gate.closed, __ATOMIC_SEQ_CST) != 0;' "SEND review R1: the gate is closed (an Old 3DS at SWAP_ENTER); on a New 3DS it is never on"
+need_after $RN '    for (u32 k = 0; k < dlp_real::kSendPerPump; ++k) {' '        if (SwapComing()) {' "SEND review R1: no fragment once the gate is closed (asked before each one: the gate may close in the middle of a Pump)"
+need_after $RN 'void RealDlpNet::SendProbe(u8 node, u32 now) {' '    if (SwapComing()) {' "SEND review R1: no probe once the gate is closed"
+[ "$(tr -d '\r' < $RN | code_of | grep -c 'SwapComing()')" = "3" ] || fail "$RN: SwapComing is defined once and asked twice, before each fragment and before each probe (the review of 2026-12-08, R1)"
+need_line $RN '        if (p.st == kSendWait && (pick == 0 || static_cast<s32>(p.t_ms - since) < 0)) {' "SEND review F1: the line for the child is oldest first (the stamp of the A4 that put a client in it, never its node)"
+need_line Tests/dlp_real_net_test.cpp '    T10_HomeOnOld();' "SEND review R1: the adapter's test plays HOME on an Old 3DS host in the middle of a send"
+need_line Tests/dlp_real_net_test.cpp '    CHECK_EQ(home.fragments, kAt);           // (it, and nothing after it ...)' "SEND review R1: ... no fragment after the one on the wire as the gate closed"
+need_line Tests/dlp_real_net_test.cpp '    CHECK_EQ(home.probes, at_close.probes);  // (... not the probe due after it, none asked again)' "SEND review R1: ... and no probe"
+need_line Tests/dlp_real_net_test.cpp '    T4b_LineOfThree();' "SEND review F1: the adapter's test sends to three Azahar, two of them in line"
+need_line Tests/dlp_real_net_test.cpp '    CHECK_EQ(order, std::string("acb"));' "SEND review F1: ... in the order they got in line, not in that of their nodes"
+case "$sf" in *"const bool started = child_file_.node == n.node;"*) ;; *) fail "$P: the review of 2026-12-08, R2: a stop says the numbers of the child's file only for a send whose start ServeChildFeed saw";; esac
+case "$sf" in *'Log("dlp: the child did not reach node %u: stopped before its start (%lu of %lu fragments): %s%s; %s",'*) ;; *) fail "$P: the review of 2026-12-08, R2: a stop before the start says no time and no reads (they are another send's, or none)";; esac
+need Tests/plugin_dlp_extract.py "feed_start = text.index('void Plugin::ServeChildFeed() {" "SEND review R2: the extractor cuts ServeChildFeed out of plugin.cpp, as it is"
+need_line Tests/plugin_dlp_test.cpp '#include "plugin_dlp_feed.inc"' "SEND review R2: the plugin test compiles ServeChildFeed's own text"
+need_line Tests/plugin_dlp_test.cpp '    azl::ctr::ChildFeedLogTest();' "SEND review R2: the plugin test runs the log of a stop before and after the start"
+# ---- 1.1.5, issue 14 (Culdcept; the user's decision of 2026-12-07, the register's entry of that day): the rule of the HLE of ONE row of azl/title_rules.hpp.
+# Culdcept's status thread (priority 46) runs ahead of its main thread (48) and waits for nwm::UDS's status event; answered at once, its GetConnectionStatus
+# never gave the core up, the status thread read the end's flag before it was set and the join of the end never ended. The row gives GetConnectionStatus a
+# wait of 0.1 ms (status_yield_ns, the LAST field of Rules, 1 ms at the most), read in EarlyInit with rules_id_ (the prepared Download Play child with its
+# row of the index has it too) and given to UdsHle once, before the hooks; the wait is out of line (YieldBeforeStatus), not made while the gate closes, and
+# every other title has 0: the answer at once, as before. Tests: flow_relief_test (the table), plugin_dlp_test (StatusYieldTest, on EarlyInit's own
+# lines), ffe_replay_test (TestStatusYield, the HLE at 32 bits) ----
+need_line Includes/azl/title_rules.hpp '    {"Culdcept", {0x00039A00u}, WithStatusYield(100000)},' "issue 14: Culdcept's row (Japan, the one id of its family in the catalogue) waits 0.1 ms in GetConnectionStatus and turns nothing else on"
+[ "$(tr -d '\r' < Includes/azl/title_rules.hpp | sed -n '/^inline constexpr Row kRows\[\] = {$/,/^};$/p' | code_of | grep -c 'WithStatusYield(')" = "1" ] || fail "Includes/azl/title_rules.hpp: the wait of GetConnectionStatus is in another number of rows than one, Culdcept's (issue 14: the user's decision, one row)"
+need_line Includes/azl/title_rules.hpp '    u32 status_yield_ns = 0;     ///< 0 = GetConnectionStatus answers at once (1.1.5, issue 14). The LAST field: a rule added later goes above it' "issue 14: a title whose row does not say it answers GetConnectionStatus at once, as before"
+[ "$(tr -d '\r' < Includes/azl/title_rules.hpp | awk 'p { print; exit } index($0, "    u32 status_yield_ns = 0;") == 1 { p = 1 }')" = '};' ] || fail "Includes/azl/title_rules.hpp: status_yield_ns is not the last field of Rules (issue 14: the rows written by position must never reach it; a rule added later goes above it)"
+need_line Includes/azl/title_rules.hpp 'inline constexpr u32 kStatusYieldNsMax = 1000000;' "issue 14: the wait of GetConnectionStatus is 1 ms at the most (below the 20 ms a wait of a game's thread may take as the gate closes)"
+need_after Includes/azl/title_rules.hpp '        if (rules.status_yield_ns > kStatusYieldNsMax) {' '            return false; // (a wait of GetConnectionStatus beyond its bound)' "issue 14: the compiler holds the wait of a row to its bound (RowsAreSound)"
+need_line Includes/azl/title_rules.hpp '        if (rules.same_frame_ms == 0 && rules.hand_over_burst == 1 && rules.cap_drop_max == 0 && !rules.host_keeps_to_its_game && rules.status_yield_ns == 0 &&' "issue 14: a row with the wait and nothing else turns something on (RowsAreSound does not refuse Culdcept's)"
+need_line Includes/azl/title_rules.hpp 'static_assert(kNoRules.status_yield_ns == 0, "a game with no row has GetConnectionStatus answered at once (1.1.5, issue 14)");' "issue 14: a game with no row has no wait: an assertion"
+need_line Includes/azl/title_rules.hpp 'static_assert(offsetof(Rules, status_yield_ns) + sizeof(u32) == sizeof(Rules),' "issue 14: the wait is the last field of Rules, out of reach of the rows written by position: an assertion"
+[ "$(region Includes/azl/title_rules.hpp 'constexpr Rules WithStatusYield(u32 ns) {' '}' | code_of | tr -d ' \n')" = 'constexprRulesWithStatusYield(u32ns){Rulesrules=kNoRules;rules.status_yield_ns=ns;returnrules;}' ] || fail "Includes/azl/title_rules.hpp: WithStatusYield is no longer kNoRules with the wait and nothing else (issue 14)"
+need_after Includes/ctr/uds_hle.hpp '    void SetStatusYield(u32 ns) {' '        status_yield_ns_ = ns;' "issue 14: the plugin gives UdsHle the wait of the title's row"
+need_line Includes/ctr/uds_hle.hpp '    volatile u32 status_yield_ns_ = 0; // 1.1.5 (issue 14): SetStatusYield, once before the hooks' "issue 14: UdsHle waits in GetConnectionStatus only when it is told (every title but Culdcept: never)"
+need_after Sources/ctr/uds_hle.cpp '    case 0x0B: { // GetConnectionStatus' "        if (status_yield_ns_ != 0) { // (1.1.5, issue 14: the row's wait, Culdcept; 0 for every other title)" "issue 14: GetConnectionStatus waits first only with the wait of the row"
+need_after Sources/ctr/uds_hle.cpp '        if (status_yield_ns_ != 0) { // (1.1.5, issue 14: the row' '            YieldBeforeStatus();' "issue 14: ... out of line"
+need_after Sources/ctr/uds_hle.cpp '__attribute__((noinline)) void UdsHle::YieldBeforeStatus() {' "    if (!GateClosing()) { // (an Old 3DS's swap of the block waits for this thread to leave: no wait then)" "issue 14: the wait of GetConnectionStatus is not made while the gate closes"
+need_after Sources/ctr/uds_hle.cpp "    if (!GateClosing()) { // (an Old 3DS's swap of the block" '        svcSleepThread(static_cast<s64>(status_yield_ns_));' "issue 14: ... and it is the row's (Tests/callgraph_check.py lists it with its reason)"
+[ "$(tr -d '\r' < Sources/ctr/uds_hle.cpp | code_of | grep -c 'YieldBeforeStatus()')" = "2" ] || fail "Sources/ctr/uds_hle.cpp: YieldBeforeStatus is defined once and called once, in GetConnectionStatus (issue 14: no other command waits)"
+need_line Sources/ctr/plugin.cpp '    const u32 status_yield_ns = title_rules::RulesFor(rules_id_).status_yield_ns;' "issue 14: the wait is the row of rules_id_ (a prepared Download Play child with its row of the index has its game's: NotePreparedChild), not of game_id_"
+need_after Sources/ctr/plugin.cpp '    const u32 status_yield_ns = title_rules::RulesFor(rules_id_).status_yield_ns;' '    hle_->SetStatusYield(status_yield_ns);' "issue 14: ... given to UdsHle"
+need_order Sources/ctr/plugin.cpp '        NotePreparedChild();' '    const u32 status_yield_ns = title_rules::RulesFor(rules_id_).status_yield_ns;' "issue 14: the wait is read once rules_id_ is the prepared child's game"
+need_order Sources/ctr/plugin.cpp '    hle_->SetStatusYield(status_yield_ns);' 'hook_stats_ = InstallSvcHooks(' "issue 14: ... and given to UdsHle before the hooks (the game's threads read it without a lock)"
+[ "$(tr -d '\r' < Sources/ctr/plugin.cpp | code_of | grep -c 'SetStatusYield(')" = "1" ] || fail "Sources/ctr/plugin.cpp: UdsHle is given the wait of GetConnectionStatus in another number of places than one, EarlyInit before the hooks (issue 14)"
+need Tests/callgraph_check.py "    (r'^azl::ctr::UdsHle::YieldBeforeStatus\(', ('svcSleepThread',)," "issue 14: the call graph check knows the wait of GetConnectionStatus (and a wait it does not know still fails)"
+need_line Tests/stack_usage.sh 'budget uds_hle "azl::ctr::UdsHle::YieldBeforeStatus" 16' "issue 14: the frame of the wait of GetConnectionStatus is measured"
+need Tests/plugin_dlp_extract.py "yield_start = text.index('    const u32 status_yield_ns = title_rules::RulesFor(rules_id_).status_yield_ns;\n')" "issue 14: the extractor cuts EarlyInit's lines of the wait out of plugin.cpp, as they are"
+need_line Tests/plugin_dlp_test.cpp '#include "plugin_dlp_yield.inc"' "issue 14: the plugin test compiles EarlyInit's own lines of the wait"
+need_line Tests/plugin_dlp_test.cpp '    azl::ctr::StatusYieldTest();' "issue 14: the plugin test runs them for Culdcept, its children and every other title"
+need_line Tests/plugin_dlp_test.cpp '    CHECK_EQ(yielding, 3u);  // (Culdcept: the game, its Download Play child, its prepared child with its row)' "issue 14: ... three ids wait, Culdcept's, and no other"
+need_line Tests/flow_relief_test.cpp '        CHECK_EQ(yielding, std::size_t(1));' "issue 14: the test of the table holds the wait to one row, Culdcept's"
+need_line Tests/ffe_replay_test.cpp '    TestStatusYield();' "issue 14: the test of the HLE runs GetConnectionStatus with the wait and without it"
+need_line Tests/ffe_replay_test.cpp '        CHECK_EQ(g_test_sleep_calls.load(), static_cast<unsigned long long>(i + 1));' "issue 14: ... one wait for each GetConnectionStatus with the rule of the row"
 # ---- 1.1.4, APP-CORE: the Download Play child the app prepares with boot9.bin, the pure part (analysis/piano-1.1.4-2026-11-15/specifiche/6-APP-boot9.md
 # with its critic and K9 of 7-CONTRATTO.md): the composer, its AES, the built-in common KeyY 0, the test against the PC's P2a and P2n ----
 GL=ConfigApp/source/dlp_guest_logic.hpp
@@ -6353,13 +6804,13 @@ need_line Tests/settings_test/builtin_keys_test.cpp '    CHECK(Sha(y0, 16) == "0
 need_line Tests/settings_test/builtin_keys_test.cpp '    CHECK(sizeof(bk_blob) < 256);  // (bk_get refuses a blob of more than 256 bytes: three values are 146)' "the blob stays under the 256 bytes bk_get reads"
 # hidden, always: the console's build refuses a visible child; only the test's g++ line may ask for one (the P2a oracle)
 need_line $GC '#ifndef DLPGUEST_TEST_VISIBLE' "a visible child is refused outside the tests"
-need_after $GC '    if ((in.variant & kHide) == 0) {' '        return kErrCannotHide;  // the user'"'"'s decision: a prepared child is never installed visible (the plain P2a is made by Tests/ alone, for its md5)' "... with kErrCannotHide"
+need_after $GC '    if (in.variant != kMark) {' '        return kErrCannotHide;  // (DPAPP-visible) the decision of the user: a prepared child is the marked one and nothing else (the plain P2a and the hidden P2n are made by Tests/ alone, for their md5)' "... with kErrCannotHide: the marked child and nothing else (DPAPP-visible)"
 [ "$(grep -r -F 'DLPGUEST_TEST_VISIBLE' ConfigApp Includes Sources | wc -l)" = "1" ] || fail "DLPGUEST_TEST_VISIBLE is named in the app beyond the one guard (a build of the console may never define it)"
 [ "$(tr -d '\r' < Tests/run.sh | grep -c -F -- '-DDLPGUEST_TEST_VISIBLE')" = "1" ] || fail "Tests/run.sh lets more than the composer's own test make a visible child"
-need_line $GL 'constexpr u8 kDefaultVariant = kHide;' "the default variant is the hidden child (the user's decision)"
-need_line ConfigApp/source/dlp_guest_compose.hpp '    u8 variant = kDefaultVariant;     // kHide, always, on the console' "the composer's input is hidden unless a test says otherwise"
+need_line $GL 'constexpr u8 kDefaultVariant = kMark;' "the default variant is the marked child, listed in HOME (DPAPP-visible: the decision of the user)"
+need_line ConfigApp/source/dlp_guest_compose.hpp '    u8 variant = kDefaultVariant;     // kMark, always, on the console' "the input of the composer is the marked child unless a test says otherwise"
 [ "$(grep -r -h -w 'kVisible' ConfigApp/source | grep -v -E '^[[:space:]]*//' | wc -l)" = "1" ] || fail "kVisible is used in the app (only the test makes a visible child: the console passes kHide)"
-need_line $GC '    if ((in.variant & kFixCrr) != 0) {' "kFixCrr (P2c) is not made before the console's S1"
+need_line $GC '    if ((in.variant & kFixCrr) != 0 || ((in.variant & kHide) != 0 && (in.variant & kMark) != 0)) {' "kFixCrr (P2c) is not made before the console's S1, and a child is never both marked and hidden"
 # the two layers, as the PC's tools take them off (cia_apri.py, ncch_chiaro.py)
 need_line $GL '    StoreBe64(iv, t.tid);' "the IV of the title key is the title id (big-endian) and 8 zeros"
 need_line $GL '    StoreBe16(iv, index);' "the IV of a content is its index (big-endian) and 14 zeros"
@@ -6415,9 +6866,7 @@ need_line Tests/settings_test/dlp_guest_synth.hpp '    bool sci_sd = false;     
 need_line Tests/settings_test/dlp_guest_synth.hpp '    bool aci_sd = false;     // the ACI'"'"'s ARM9 says SdApplication already (with desc_sd false: an ACI above its descriptor, left as it is)' "DPAPP-2e rev: ... nor its ACI"
 need $GT '{0x108, 8}, {0x118, 8}, {0x3C8, 8}, {0x400, 8}, {0x800, 8}, {0x20D, 1}, {0x5F0, 4}, {0x160, 32}, {0x18B, 1}, {0x18F, 1}};' "DPAPP-2e: every other byte of the content is the source's"
 need_line $GL '    StoreLe32(word, before & ~1u);' "hidden: bit 0 of the icon's flags off"
-need_line $GL '    list->Add(icon_place.hash_at, h, 32);' "hidden: the icon's SHA-256 in the ExeFS header made again"
-need_line $GL '    list->Add(0x1C0, h, 32);' "hidden: the ExeFS's SHA-256 at 0x1C0 made again"
-need_line $GL '        StoreLe32(flags, LoadLe32(flags) & ~1u);' "hidden: the same bit in the meta block's SMDH"
+need_line $GL '            StoreLe32(flags, LoadLe32(flags) & ~1u);' "hidden: the same bit in the meta block's SMDH"
 need_line $GL '    StoreBe64(front + lay.ticket_at + tik.body + kTicketTidAt, am_title);' "the ticket's title id is the id of AM (DPAPP-2f)"
 need_line $GL '    StoreBe64(t + tmd.body + kTmdTidAt, am_title);' "the TMD's title id is the id of AM (DPAPP-2f)"
 need_line $GL '    StoreBe16(t + tmd.chunk_at + 6, static_cast<u16>(tmd.type & ~1u));' "the content's type has no title key any more"
@@ -6447,15 +6896,17 @@ fi
 need_line Tests/run.sh 'g++ $CXXFLAGS -DDLPGUEST_TEST_VISIBLE -IConfigApp/source Tests/settings_test/dlp_guest_test.cpp ConfigApp/source/aes_cbc.cpp ConfigApp/source/dlp_guest_compose.cpp "$OUT"/ts_aes.o "$OUT"/ts_sha256.o "$OUT"/ts_sdcrypt.o "$OUT"/ts_builtin_keys.o -o "$OUT/dlp_guest_test"' "the suite builds the composer's test with the app's own files"
 need_line Tests/run.sh '  "$OUT/dlp_guest_test"' "... and runs it"
 need_line $GT '    TestRealFiles();' "the test holds the composer to the PC's V2vis and V2 (P2a and P2n in the form makerom gives: DPAPP-2e) when the private files are there"
-need_line $GT '    const char* const kMd5[4] = {"a3774a9d6e22d4bc221afdfefef78a24", "50482992c22b89727dca37491a6c23c8", "9896d8d132208da5d63fb13ad62aa83f",' "... by their md5 (home-figlio-2026-11-18/varianti/IT-V2vis.cia, IT-V2.cia; the M3c1 of the build 2f)"
-need_line $GT '                                 "0709e310f52fe9e64c27ba521986f1f8"};' "DPAPP-2h: ... and M3a, the form made now (prova-2e-2026-11-19/prova-pc/varianti/IT-M3a.cia)"
-need_line $GT '    const char* const kOracles[4] = {"analysis/piano-1.1.4-2026-11-15/home-figlio-2026-11-18/varianti/IT-V2vis.cia",' "... read where they are"
+need_line $GT '    const char* const kMd5[6] = {"a3774a9d6e22d4bc221afdfefef78a24", "50482992c22b89727dca37491a6c23c8", "9896d8d132208da5d63fb13ad62aa83f",' "... by their md5 (home-figlio-2026-11-18/varianti/IT-V2vis.cia, IT-V2.cia; the M3c1 of the build 2f)"
+need_line $GT '                                 "0709e310f52fe9e64c27ba521986f1f8", "b29d3766653300d39677cc382c30b747", "64b31f42068f8fa9247a7d9aa4075fc3"};' "DPAPP-visible: ... M3a, the marked child of the composer 5 and the one of the composer 6 with the banner (read by leggi_figlio.py, which shares no code with the app; the banner also taken out with ctrtool)"
+need_line $GT '    const char* const kOracles[6] = {"analysis/piano-1.1.4-2026-11-15/home-figlio-2026-11-18/varianti/IT-V2vis.cia",' "... read where they are"
 need_line $GT '                                     "analysis/piano-1.1.4-2026-11-15/prova-2e-2026-11-19/prova-pc/varianti/IT-M3c1.cia",' "DPAPP-2f: the oracle of the form M3c1"
-need_line $GT '                                     "analysis/piano-1.1.4-2026-11-15/prova-2e-2026-11-19/prova-pc/varianti/IT-M3a.cia"};' "DPAPP-2h: the oracle of the system form M3a"
+need_line $GT '                                     "analysis/piano-1.1.4-2026-11-15/prova-2e-2026-11-19/prova-pc/varianti/IT-M3a.cia",' "DPAPP-2h: the oracle of the system form M3a"
+need_line $GT '                                     "analysis/figlio-visibile-2026-11-23/verifiche/IT-visibile.cia",' "DPAPP-visible: the oracle of the marked child (dump_figlio.cpp wrote it, leggi_figlio.py read it)"
+need_line $GT '                                     "analysis/figlio-visibile-2026-11-23/verifiche/IT-visibile-banner.cia"};' "DPAPP-visible-2: ... and the oracle of the child with 3DS Link's banner in its ExeFS (the same program, the same reader, ctrtool --verify)"
 need_line $GT '        const u64 am = v == 2 ? 0x000400010F8F8200ull : (v == 3 ? 0x000400100F8F8200ull : 0);' "DPAPP-2f: M3c1 is composed with the id of AM 000400010F8F8200; DPAPP-2h: M3a with 000400100F8F8200 ..."
 need_line $GT '        const u64 process = v == 3 ? azl::title_rules::PreparedSystemOf(prepared) : prepared;' "DPAPP-2h: ... and the same id for the process (the exheader)"
 need $GT 'TestRealFiles SKIPPED' "... and says so loudly when it cannot"
-need_line $GT '        const u8 variant = v == 0 ? kVisible : kHide;' "the visible child is made for the P2a oracle only, the hidden one for P2n"
+need_line $GT '        const u8 variant = v == 0 ? kVisible : (v >= 4 ? kMark : kHide);' "the visible child is made for the P2a oracle only, the hidden one for P2n, the marked one is the app's own"
 need_line $GT '    TestChain();' "the test runs the whole chain on made-up children"
 need_line $GT '    TestRefusals();' "... and the refusals"
 need_line $GT '        CHECK_EQ(r.sink.calls, 0);  // nothing reaches the AM sink' "a damaged content reaches no AM sink"
@@ -6507,14 +6958,14 @@ need_line $GS '    if (!always && setup::ReadTextFile(path, azl::dlp_children::k
 # the decisions (reconciliation): every branch is the test's
 need_after $GD '        if (!s.on) {' '            return Act::Remove; // no longer a game that can have a child (setup::IsGuestGame): its child goes' "a record whose game can no longer have a child loses it"
 need_line $GD "            return g->where == 'C' || s.still_listed ? Act::Nothing : Act::Remove;" "a game gone from the SD card loses its child; a card that is out, or a game the scan did not recognise (AM still lists it, APP-WORKER review), does not"
-need_line $GD '        if (!s.prepared_installed || s.prepared_version != g->child_version) {' "a title of ours that is gone (the Installation check) is prepared again, not an error"
+need_line $GD '        if (!s.prepared_installed || s.prepared_version != AmVersionOf(*g)) {' "a title of ours that is gone (the Installation check) is prepared again, not an error - AM's version is held against the one the record says AM lists (DPAPP-visible)"
 need_line $GD '        if (g->composer < kComposerVersion) {' "a child of an older composer is prepared again"
 need_line $GD "        const bool repair = (s.card ? 'C' : 'S') != g->where || !s.plugin_on || !s.block_ok || s.language != g->language || s.other_form_ours;" "the folder, the block, the language, SD or card: repaired (DPAPP-2f: and the other form's id of our child)"
 need_after $GD '        if (repair) {' '            return Act::Repair;' "... a Repair when nothing else is to do (DPAPP-2f-rev)"
 need_line $GD '        return Act::Probe; // a game never looked at (at these versions)' "a game never looked at is probed"
 need_line $GD '        return same && (!s.other_form_present || s.other_form_ours) ? Act::Adopt : Act::Refuse;' "an id taken: adopted when it is our child (product code and version), refused otherwise - never deleted (DPAPP-2f: on either id)"
 need_line $GD '        if (!s.keys) {' "without boot9.bin nothing new is made"
-need_line ConfigApp/source/dlp_guest_store.hpp 'constexpr u8 kComposerVersion = 4;' "the composer's version the records carry (DPAPP-2j: 4, the form M3c1 again - the children of 1-3, the 2i's fallbacks in HOME among them, are to update)"
+need_line ConfigApp/source/dlp_guest_store.hpp 'constexpr u8 kComposerVersion = 6;' "the composer's version the records carry (DPAPP-visible-2: 6, the application form listed in HOME with 3DS Link's banner and a short description - every child of 1-5, M3c1, the system form and the black fallbacks of the 2i, is to update)"
 need_line ConfigApp/source/dlp_guest_store.hpp '/// changes (kFixCrr after S1, a change to the hidden child...). The build 2e (2026-11-18, the form makerom gives an application of the SD card)' "DPAPP-2e rev: the composer's version says the exception of the build 2e (DPAPP-2f: and why it is 2 now)"
 # the games that may have a child: what Enable Titles may switch on, never the Download Play application, never a title with no prepared id
 need_line ConfigApp/source/games.cpp '    return IsEnableTitle(tid, name) && !IsDownloadPlayTid(tid) && azl::title_rules::PreparedOf(tid) != 0;' "a game with a child: one Enable Titles may switch on, not the system's application, never a homebrew of the band"
@@ -6571,8 +7022,8 @@ need_line $GST '    CHECK(s.temps == 2 && s.baks == 1 && s.restored == 1 && s.pa
 # ---- APP-STORE after its review (2026-11-16): a run that is undone, AM that does not answer, a title that is not ours any more, the slots, 16 children
 # a run undone at the start: THAT title's pending installation cancelled, and the record names the old child and is made again by the next look
 need_line $GS "            console.DeletePending(g.prepared, g.form); // (the new run's, cut before its Finish; Revert is of the same form only: prev_installed)" "a run undone at the start cancels what AM had begun of it (the installed child stays)"
-need_line $GS '            g.child_version = g.prev_version;' "a run undone names the child AM kept, not the one it was making (the index row)"
-need_after $GS '            g.child_version = g.prev_version;' '            g.composer = 0;' "a run undone is made again by the next look (its record held the new run's composer; DPAPP-2h-rev: Revert's own line, KeepNew has its own)"
+need $GS '            g.child_version = OwnVersionListed(g, g.prev_version);' "a run undone names the child AM kept, not the one it was making (the index row; the record's own child_version when it already says the version AM lists - a composer 0 at a raised version keeps its +1 apart)"
+need_after $GS '            SetAmVersion(g, g.prev_version);' '            g.composer = 0;' "a run undone is made again by the next look (its record held the new run's composer; DPAPP-2h-rev: Revert's own line, KeepNew has its own) and says the version AM lists"
 # a failure of AM is never 'the title is gone': only Absent is; a Broken title is deleted, a silent AM settles nothing
 need_line $GD '    if (at == Presence::Unknown) {' "the start settles nothing on a title AM said nothing about"
 need_line $GD '        return StartAct::Later;' "... it leaves the record as it is"
@@ -6625,6 +7076,9 @@ order_in() {
   b=$(printf '%s\n' "$2" | grep -F -n -m1 -- "$4" | cut -d: -f1)
   { [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]; } || fail "$1: '$3' does not come before '$4' ($5)"
 }
+HP=$(region $GL 'inline NcchWhy HidePatches(const u8 ncch_head[0x200]' '}')
+order_in "$GL HidePatches" "$HP" '    list->Add(icon_place.at + kSmdhFlagsAt, word, 4);' '    list->Add(icon_place.hash_at, h, 32);' "hidden: the icon's SHA-256 in the ExeFS header made again, after the flag (DPAPP-visible: the marked child has its own, below)"
+order_in "$GL HidePatches" "$HP" '    list->Add(icon_place.hash_at, h, 32);' '    list->Add(0x1C0, h, 32);' "hidden: the ExeFS's SHA-256 at 0x1C0 made again, after the icon's"
 # Prepare: the title is ours (its record, Preparing) before AM is asked anything; nothing is deleted before (AM keeps the old one until its Finish);
 # the work file goes on every way out; a run that fails before the Finish puts the record back as it was; never a title that is not ours
 # (DPAPP-2f) Prepare and the one composition and install it calls (ComposeAndInstall, once for the hidden form and once more for the fallback): the
@@ -6640,7 +7094,7 @@ need_after $GR '        std::memcpy(g.product, product, sizeof(g.product));' '  
 need $GR 'if (rc == 0 && g.product[0] == ' "... only for a record that has none (a run over our old child keeps the code it had)"
 order_in "$GR Prepare" "$PR" '    if (!Register(prepared, migrating ? before.form : form)) {' '    const RunResult begun = c.BeginInstall(prepared, form, ticket_there, title_there);' "... and the title is in the registry (DPAPP-2f-rev: in the form the console has until the new one is there)"
 order_in "$GR Prepare" "$PR" '    int rc = Compose(ci, &made);' '    const RunResult begun = c.BeginInstall(prepared, form, ticket_there, title_there);' "the child is composed (its SHA-256 checked) before AM is asked"
-order_in "$GR Prepare" "$PR" '    rc = Emit(made, &PartRead, file, &SinkCounted, &sent, &OnStep, &c, in.buf, in.buf_size);' '    RunResult finished = c.FinishInstall();' "AM is finished only after the whole CIA was given"
+order_in "$GR Prepare" "$PR" '    rc = Emit(made, &PartRead, file, &SinkCounted, &sent, &OnStep, &c, in.buf, in.buf_size);' '        finished = c.FinishInstall();' "AM is finished only after the whole CIA was given"
 # (DPAPP-2f) the record of the run (Preparing) is saved in Prepare - one line of its own, before ComposeAndInstall (the fallback's own save is another)
 [ "$(printf '%s\n' "$PO" | grep -c -x -F '    if (!SaveGuest(g)) {')" = 1 ] || fail "$GR: Prepare does not save the record (Preparing) before AM is asked"
 order_in "$GR Prepare" "$PO" '    if (!SaveGuest(g)) {' '    Took took = ComposeAndInstall(job, in, c, f, g, form, own, g.prev_installed && OursToDelete(fs, form, before), fs.version[form], smdh, product, &rc,' "DPAPP-2f: ... before the composition and the install"
@@ -6657,9 +7111,10 @@ need_line $GR '    if (saved && migrating && form != before.form && now == Prese
 [ "$(printf '%s\n' "$CI" | code_of | grep -c -F 'std::remove(part.c_str());')" = 4 ] || fail "$GR: the work file is not removed on each of the four ways out after it was made (the composer's failure, AM's begin, the write, the end)"
 ! printf '%s\n' "$CI" | code_of | grep -q -F 'Undo(' || fail "$GR: ComposeAndInstall puts a record back (the caller does: Prepare, on every way that did not end Done)"
 need_after $GR '    if (took != Took::Done) {' '        UndoLeft(undo, g, form, ticket_left);' "a run that fails before AM's Finish puts the record back (DPAPP-2f: every way out of ComposeAndInstall that is not Done; DPAPP-2h-sec: never forgetting a ticket it left)"
-{ [ "$(printf '%s\n' "$PO" | code_of | grep -c -F 'Undo(undo, prepared);')" = 4 ] && [ "$(printf '%s\n' "$PO" | code_of | grep -c -F 'UndoLeft(undo, g, form, ticket_left);')" = 4 ]; } || fail "$GR: Prepare does not put the record back on each of its eight ways out (the NAND after the Finish, the NAND not read with the title not on the SD card - DPAPP-2h-rev -, no fallback, the fallback's record, its open; DPAPP-2h-sec UndoLeft: a full card, an install not Done; DPAPP-2j-rev: the old guest of HOME kept)"
+{ [ "$(printf '%s\n' "$PO" | code_of | grep -c -F 'Undo(undo, prepared);')" = 2 ] && [ "$(printf '%s\n' "$PO" | code_of | grep -c -F 'UndoLeft(undo, g, form, ticket_left);')" = 2 ]; } || fail "$GR: Prepare does not put the record back on each of its four ways out (the NAND after the Finish, the NAND not read with the title not on the SD card - DPAPP-2h-rev -; DPAPP-2h-sec UndoLeft: a full card, an install not Done; DPAPP-visible: no fallback any more)"
 [ "$(printf '%s\n' "$CI" | code_of | grep -c -F 'c.CancelInstall(prepared, form);')" = 2 ] || fail "$GR: an install begun is not given up (THAT pending title) when the write or the Finish fails"
-need_line $GR '    ci.variant = kHide; // the user'"'"'s decision: never visible in HOME (Compose refuses anything else on the console)' "the worker asks for the hidden child"
+need_line $GR '    ci.variant = kMark; // (DPAPP-visible) the decision of the user: the child is listed in HOME as the child of its game, with the icon of the game and the band CHILD (Compose refuses anything else on the console)' "the worker asks for the marked child"
+need_line $GR '    ci.version_add = VersionAdd(kComposerVersion); // (HOME draws a title by its id AND version: a child that takes the place of a black one of the builds before is a new entry)' "DPAPP-visible: the title is made at a version of its own (the child's plus the raise of the composer): HOME keeps what it drew by id and version"
 need_line $GR '            return TakenError(t); // a title, a ticket, a process that is not ours: never installed over, never next to it (K9.1, R2-R5)' "a title at the id that is not ours is never installed over (DPAPP-2h: the guard of the ids, every form's id)"
 need_line $GR '        if (had && Listed(f.at[x]) && !(f.read[x] && OtherProduct(f.product[x], before.product))) {' "... (ours only with our record, and not another product code)"
 need_line $GR '    if (!am_said) {' "DPAPP-2h: Prepare acts on no title AM said nothing about (LookForms) ..."
@@ -6753,7 +7208,7 @@ fi
 sg=$(for f in ConfigApp/source/*.cpp ConfigApp/source/*.hpp; do tr -d '\r' < "$f" | code_of | grep -q -E 'TickBackground|ReadingLeft|ReadingRounds|AfterBackground|LookAtCardSlot|BuildQueue|\bg_bg\b|->background\b' && printf '%s ' "$f"; done)
 [ -z "$sg" ] || fail "the reading of the background is back in '$sg' (2026-11-17, the console test: Games blocked every ~8 s; it reads its games when it is opened, in the thread of the look and the worker, with its bar)"
 [ "$(tr -d '\r' < ConfigApp/source/main.cpp | code_of | grep -o -E 'dlpguest::[A-Za-z_]+' | LC_ALL=C sort -u | tr '\n' ' ')" = "dlpguest::AmTitleOf dlpguest::FormOf dlpguest::IsOwnedGuestTid dlpguest::Jumpable dlpguest::Shutdown " ] || fail "ConfigApp/source/main.cpp works on the Download Play children (only the app's end and the jump to a prepared child of ours: nothing every frame)"
-[ "$(tr -d '\r' < ConfigApp/source/pages_main.cpp | code_of | grep -o -E 'dlpguest::[A-Za-z_]+' | LC_ALL=C sort -u | tr '\n' ' ')" = "dlpguest::Guest dlpguest::GuestState dlpguest::IsOwnedGuestTid dlpguest::LoadGuests " ] || fail "ConfigApp/source/pages_main.cpp works on the Download Play children (only their records, to count the guests ready: nothing every frame)"
+[ "$(tr -d '\r' < ConfigApp/source/pages_main.cpp | code_of | grep -o -E 'dlpguest::[A-Za-z_]+' | LC_ALL=C sort -u | tr '\n' ' ')" = "dlpguest::LoadGuests dlpguest::ReadyGuests " ] || fail "ConfigApp/source/pages_main.cpp works on the Download Play children (only their records, to count the guests ready: nothing every frame)"
 ! tr -d '\r' < $GW | code_of | grep -q -E 'PushPage|ShowToast|NewConfirmPage|NewMessagePage' || fail "$GW pushes a page or says something: the look and the worker have no page and no question (the pages say it)"
 # the look of Games (and the quiet pass of the page Download Play) in a thread of its own: core -2 (never the Old 3DS's core 1), a little less important than
 # the screen, 128 KB of stack (L1), joined with a wait that never times out when it is taken and at the app's end; it starts only when no look nor run is under way
@@ -6994,7 +7449,7 @@ RPG=$(region $GP 'class RunPage : public Page {' '};')
 [ "$(printf '%s\n' "$RPG" | code_of | grep -c 'g\.module_holds')" = 0 ] || fail "$GP: a run holds only the scan's games (DPAPP-2h-sec: every run holds HOME and sleep off)"
 need_order ConfigApp/source/main.cpp '    dlpguest::Shutdown();' '    FinishCopies();' "the worker is stopped before the copies (it may wait on one)"
 # the source: route F first; route K only for the SD card, and without movable.sed (or before the scan) it says so
-need_order $GSRC 'f_rc_ = FSUSER_OpenFileDirectly(&file_, ARCHIVE_SAVEDATA_AND_CONTENT, archive, file, FS_OPEN_READ, 0);' 'k_rc_ = dl_cia_open(game, &size, why, sizeof(why));' "route F is tried first"
+need_order $GSRC 'f_rc_ = FSUSER_OpenFileDirectly(&file_, ARCHIVE_SAVEDATA_AND_CONTENT, archive, file, FS_OPEN_READ, 0);' 'k_rc_ = dl_cia_open(game, &size, why_, sizeof(why_));' "route F is tried first"
 need_line $GSRC '        return CardRouteFRefused(static_cast<u32>(f_rc_)); // (a card has no installed title to read with the keys; FS'"'"'s "not found" is no child)' "a card is read by route F only; FS's not found is no child (the final review of 1.1.4)"
 need_line $GL '    return ((fs_result >> 21) & 0x3F) == 4 && ((fs_result >> 10) & 0xFF) == 17 && (fs_result & 0x3FF) == 120 ? kErrNoChild : kErrNoSource;' "a card's route F: FS's not found (summary 4, module 17, description 120) is no child, anything else no source"
 need_line Tests/settings_test/dlp_guest_test.cpp '    CHECK_EQ(CardRouteFRefused(not_found), kErrNoChild);' "the test: FS's not found is no child"
@@ -7040,12 +7495,12 @@ need_line ConfigApp/source/dlp_guest_reconcile.hpp '        return true; // (AM 
 need_line $GST '    CHECK(Decide(s) == Act::Nothing); // (the review of APP-WORKER: the guest of a game the scan missed was removed with no question)' "the test holds it"
 need_line $GRT '    CHECK(p.quiet.empty() && p.heavy.empty() && p.said.empty());' "... and the reconciliation's test"
 # 2: AM refuses a lower version at the Finish: only then, over our child, the old title is deleted and the install made once more
-need_line $GR '    if (finished != 0 && over_ours && at_version > made.tmd.version) {' "the old child is deleted only when AM refused an older child over it (DPAPP-2f: our child of the same form)"
-order_in "$GR Prepare" "$PR" '    RunResult finished = c.FinishInstall();' '        finished = InstallOverHigher(c, in, g, form, made, file, f.pkg.required_size); // (AM refused the older child over ours)' "... after the Finish refused, never before"
-[ "$(tr -d '\r' < $GR | code_of | grep -c -F 'InstallOverHigher(')" = 2 ] || fail "$GR: InstallOverHigher is called somewhere else than after Prepare's Finish"
-IH=$(region $GR 'RunResult InstallOverHigher(WorkConsole& c, const RunIn& in, const Guest& g, u8 form, const Composed& made, FILE* file, u64 total) {' '}')
-order_in "$GR InstallOverHigher" "$IH" '    c.CancelInstall(g.prepared, form);' '    const RunResult deleted = DeleteGuarded(c, in, g, form, true, false, "install over a higher version: old child deleted");' "the refused install is given up before the old child is deleted (DPAPP-2h: behind the guard, the ticket kept)"
-order_in "$GR InstallOverHigher" "$IH" '    if (deleted != 0) {' '    const RunResult begun_again = c.BeginInstall(g.prepared, form, true, false); // (our old child is gone: no title expected at the id)' "nothing is installed again when the delete failed (the old child stays)"
+need_line $GR '        if (finished != 0 && over_ours && at_version > made.am_version) {' "the old child is deleted only when AM refused an older child over it (DPAPP-2f: our child of the same form; DPAPP-visible: against the version made)"
+order_in "$GR Prepare" "$PR" '        finished = c.FinishInstall();' '            finished = InstallOverHigher(c, in, g, form, made, file, made.lay.total, false, "install over a higher version: old child deleted"); // (AM refused the older child over ours)' "... after the Finish refused, never before"
+[ "$(tr -d '\r' < $GR | code_of | grep -c -F 'InstallOverHigher(')" = 3 ] || fail "$GR: InstallOverHigher is called somewhere else than after Prepare's Finish and after the first write AM refused over a title that is there"
+IH=$(region $GR 'RunResult InstallOverHigher(WorkConsole& c, const RunIn& in, const Guest& g, u8 form, const Composed& made, FILE* file, u64 total, bool drop_ticket,' '}')
+order_in "$GR InstallOverHigher" "$IH" '    c.CancelInstall(g.prepared, form);' '    const RunResult deleted = DeleteGuarded(c, in, g, form, true, ticket_goes, what);' "the refused install is given up before the old child is deleted (DPAPP-2h: behind the guard; DPAPP-visible-3: the ticket goes with it when the Update of a child that is there is refused, kept for the older version)"
+order_in "$GR InstallOverHigher" "$IH" '    if (deleted != 0) {' '    const RunResult begun_again = c.BeginInstall(g.prepared, form, !ticket_goes, false); // (our old child is gone: no title expected at the id, and no ticket when it went too)' "nothing is installed again when the delete failed (the old child stays)"
 need_line $GRT '        CHECK(b.con.calls.size() > 4 && b.con.calls[1] == "begin" && b.con.calls[2] == "finish" && b.con.calls[3] == "cancel 1" && b.con.calls[4] == "delete");' "the test holds the delete after the Finish"
 # 3/7: without boot9.bin the start says nothing (the game's sheet and the page of the children say it: 6-APP-boot9.md 6)
 [ "$(tr -d '\r' < $GP | code_of | grep -c 'ShowToast')" = 1 ] || fail "$GP: a toast more than the guide's (without boot9.bin the start says nothing)"
@@ -7078,10 +7533,8 @@ need $GP 'case dlpguest::Shown::On: return "Disable";' "... of a game that is on
 ! tr -d '\r' < $GP | code_of | grep -q -F 'return "Switch";' || fail "$GP: the A button of Enable games says Switch again"
 need_line $GP '        return Fmt("Enabled %d / %d", on, static_cast<int>(items_.size()));' "the bar of Enable games says how many are on of the games with a guest ..."
 need_line $GP '            on += Enabled(it) ? 1 : 0;' "... counting the games enabled (the review of 2026-11-18: the same count as the row Enable games)"
-need_line $GP '        return c.guest.state == dlpguest::GuestState::Installed && c.owned;' "... a game is enabled when its guest is made and ours ..."
-need_line $GP '        n += guest.state == dlpguest::GuestState::Installed && dlpguest::IsOwnedGuestTid(guest.prepared) ? 1 : 0;' "... which the row Enable games of the page Download Play counts the same way"
 ! tr -d '\r' < $GP | code_of | grep -q -E 'Mb\(total_\)|u64 total_' || fail "$GP: the bar of Enable games says the megabytes again"
-need_line $GP '        return "Download Play > Enable games";' "the page is named as its row"
+need_line $GP '        return kTitle; // (DPAPP-visible-3: "Download Play" alone - the name of the page is the bar of the touch screen'"'"'s, "Enable games")' "DPAPP-visible-3: the top screen says Download Play alone; the page's own name is the bar of the touch screen's"
 need_line $GP '        join.label = "Join lobby";' "the page Download Play has the row Join lobby ..."
 need_line $GP '        games.label = "Enable games";' "... and the row Enable games"
 JR=$(printf '%s\n' "$DP" | awk '$0 == "        Row join;" { on = 1 } on { print } on && $0 == "        rows.push_back(join);" { exit }')
@@ -7291,6 +7744,29 @@ need_line Tests/link_policy_test.cpp '        CHECK(step.alive && !step.connect 
 need_line Tests/link_policy_test.cpp '        CHECK(!s.At(launch + 8000, State::Idle, Error::RoomIsFull).alive);  // past the hold: fatal, as for every other title' "the test: a full room past the hold gives up"
 need $P "no host is joined: the join is the 3DS Link app's" "route B: the start-up line of the Download Play application says it never joins"
 ! grep -q 'only a child 3DS Link prepared is joined' $P || fail "$P: the start-up line of the Download Play application still describes G1's join (route B refuses every host)"
+# P10 (the solidity review of 2026-12-03): after a MacCollision the console is in the room with a MAC the room handed out; the attempts after a
+# loss ask the room for that same MAC again within the window of our own old link, or LossGuard (the same member only) could never keep the
+# game's session. Past the window none is asked, and a MacCollision on it past the window forgets it: never a reason to give up
+RMB='        } else if (error == RoomClient::Error::MacCollision && asked_room_mac_) {'
+need_line $LP "$RMB" "P10: a MacCollision on the room's MAC of before, past the window, forgets it"
+need_order $LP '        } else if (error == RoomClient::Error::MacCollision && prefer_real_mac_) {' "$RMB" "P10: ... after the first change of MAC"
+need_order $LP "$RMB" '        } else if (IsFatal(error)) {' "P10: ... and before the errors that give up"
+rmb=$(region $LP "$RMB" '        } else if (error == RoomClient::Error::NameCollision && in.nickname_automatic && !nickname_suffixed_) {' | code_of)
+case "$rmb" in *"room_mac_known_ = false;"*) ;; *) fail "$LP: a MacCollision on the room's MAC of before does not forget it (P10)";; esac
+case "$rmb" in *"last_attempt_ms_ = 0;"*) ;; *) fail "$LP: the MAC of before forgotten is not followed by an attempt at once (P10)";; esac
+case "$rmb" in *gave_up_*|*"step.alive = false"*|*prefer_real_mac_*=*) fail "$LP: a MacCollision on the room's MAC of before gives up or changes the MAC rule (P10: it only forgets that MAC)";; esac
+need_line $LP '        if (room_mac_known_ && lost_ms_ != 0 && now_ms - lost_ms_ < kOldLinkMs) {' "P10: the room's MAC of before is asked only within kOldLinkMs of a loss"
+need_line $LP '            asked_room_mac_ = true;' "P10: ... and the policy knows the attempt asked for it"
+need_line $LP '            room_mac_ = mac;' "P10: the join remembers the room-assigned MAC"
+need_line $LP '    Mac PreferredMac(u64 now_ms, const Mac& console_mac) {' "P10: the MAC of an attempt is the policy's"
+need $P 'rc.preferred_mac = rejoin_.PreferredMac(platform::NowMs(), console_mac_);' "P10: Plugin::Connect asks the room for the policy's MAC"
+! grep -q 'real_mac ? console_mac_ : kNoPreferredMac' $P || fail "$P: Plugin::Connect works out the MAC itself again (P10: the policy's PreferredMac remembers the room's)"
+need $P 'rejoin_.NoteJoined(room_->mac());' "P10: the join tells the policy the MAC the room gave"
+[ "$(grep -r -o 'rejoin_.NoteJoined(' Sources/ctr | wc -l)" = "1" ] || fail "P10: the plugin tells the policy of a join in one place (OnRoomJoined, with the room's MAC)"
+need_stmt Tests/link_policy_test.cpp 'TestRejoinRoomMac();' "P10: the PC test of the room's MAC of before runs"
+need_line Tests/link_policy_test.cpp '        CHECK(g.OnJoined(again, "Nick-000C", t + 300) == LossGuard::Outcome::Kept);  // the same member: the game'"'"'s session goes on' "P10 test: the rejoin with the room's MAC of before is Kept"
+need_line Tests/link_policy_test.cpp '        CHECK(step.alive && step.connect && step.note == RejoinPolicy::Note::MacTaken);  // the room MAC taken past the window: forgotten, not given up' "P10 test: past the window a MacCollision on it does not give up"
+need_line Tests/link_policy_test.cpp '        CHECK(s.policy.PreferredMac(t + RejoinPolicy::kOldLinkMs, kConsole) == kNoPreferredMac);  // the window'"'"'s end' "P10 test: none is asked past the window"
 # D-B10: did the room answer the polite leave
 RC=Sources/azl/room_client.cpp
 need_line Includes/azl/room_client.hpp '        return leave_ack_.load();' "LeaveAcknowledged says what the network thread wrote, nothing else"
@@ -7406,7 +7882,7 @@ need_line $JC '    const std::string path = std::string("sdmc:") + azl::dlp_chil
 need_line $JL '    if (whole.size() <= azl::dlp_children::kIndexMaxBytes) {' "... cut at the plugin's kIndexMaxBytes"
 need_line $JL '    t.index_found = index_text != nullptr && dc::ParseIndex(index_text, size, &t.index);' "BuildTable believes the FILE (the plugin's ParseIndex), not the records alone"
 need_line $JL '                g.game == row.game && g.child_version == row.version && dlpguest::IsOwnedGuestTid(row.prepared)) {' "a row is backed by an Installed record of ours with the same ids and version"
-need_line $JL '        return r >= 0 && x.match[r] != nullptr && (*x.present)(title_id, &version) == dlpguest::Presence::Present && version == x.index->rows[r].version;' "AM must say Present at the row's version (Unknown, Broken, Absent: not Ready)"
+need_line $JL '        return r >= 0 && x.match[r] != nullptr && (*x.present)(title_id, &version) == dlpguest::Presence::Present && version == dlpguest::AmVersionOf(*x.match[r]);' "AM must say Present at the version the record says AM lists (Unknown, Broken, Absent: not Ready; DPAPP-visible)"
 need_line $JL '    dc::JudgeAll(t.index, t.verdict, probe, dc::PresenceBy::Am);' "the verdicts are the plugin's JudgeAll, the titles asked of AM"
 # AskJoin: ClntStartSession's sequence, refused for anything but a Join row
 DJN=$(region $JC 'void Core::DoJoin(bool rescanned) {' '}')
@@ -7461,7 +7937,7 @@ need_line ConfigApp/source/pages.hpp 'ui::Page* NewDlpPage();' "the page Downloa
 need_line ConfigApp/source/pages.hpp 'ui::Page* NewDlpGamesPage();' "... and Download Play > Games"
 # the row of the main page: after Enable Titles, the installed app only, shut by an old Luma like its neighbours
 need $PMN 'join.label = "Download Play";' "the main page has the row Download Play (spec 9: the name of the system's app)"
-need $PMN '"Join a console or an Azahar emulator that hosts Download Play in your room. You need your own copy of the game, to join too: the "' "... which says that the own copy of the game is needed"
+need $PMN '"Join a console or an Azahar emulator that hosts Download Play in your room. You need your own copy of the game, to join too." +' "... which says that the own copy of the game is needed"
 need_after $PMN '        rows.push_back(enable);' '        // 1.1.4, route B and spec 9 (specifiche/8-INGRESSO-DA-3DSLINK.md, 9-DOWNLOAD-PLAY-APP.md): Download Play, its page with Join and Games. Only in the' "... right after Enable Titles"
 need_after $PMN '        if (!envIsHomebrew()) {' '            if (guests_ready_ < 0) {' "... only in the installed app (a .3dsx has no row: its way out is not the HOME Menu's)"
 need_order $PMN '            if (guests_ready_ < 0) {' '            join.label = "Download Play";' "... the row is made inside that test"
@@ -7483,7 +7959,7 @@ need ConfigApp/source/pages_dlpjoin.cpp '"Games without a Download Play guest on
 need ConfigApp/source/pages_dlpjoin.cpp '"The plugin is missing from its Download Play guest: disable the game and enable it again in Download Play > Enable games."' "... and the grey row 'no plugin'"
 # (2026-11-18, the console test) Join lobby: "Download Play" once, in the top bar; the bar of the touch screen says how the search goes; a host's row is
 # its game, and who hosts it (the console or the emulator), the room and the players are on the top screen
-need_line $JP 'constexpr const char* kTitle = "Download Play > Join lobby";' "the page is named as its row"
+need_line $JP 'constexpr const char* kTitle = "Download Play"; // (DPAPP-visible-3: the top bar says "Download Play" alone; the bar of the touch screen says how the search goes)' "DPAPP-visible-3: the top screen of the join page says Download Play alone (the search is the bar of the touch screen's)"
 ! tr -d '\r' < $JP | code_of | grep -q -x -F '        return kShortTitle;' || fail "$JP: the page's title is Download Play again"
 need_after $JP '    const char* BarTitle() const override {' '        return search_.c_str();' "the bar of the touch screen says how the search goes ..."
 need_line $JP '        search_ = "Looking for hosts...";' "... looking for hosts"
@@ -7651,7 +8127,7 @@ need_line Tests/settings_test/dlp_guest_run_test.cpp '        CHECK_EQ(b.con.hom
 # already and with an ACI above its descriptor, a Finish AM does not list reads no icon, the composer's version says its exception, the page's name
 # (Enable games) in the comments of the children, the line of HOME's icon says what it does not prove ----
 need_line ConfigApp/source/dlp_guest_logic.hpp '    bool lost = false; // an Add refused (the list full, a length out of 1..32): the changes are not all there and nothing may be made of them' "DPAPP-2e rev: the list remembers a change it refused"
-need_after ConfigApp/source/dlp_guest_logic.hpp '        if (n >= 16 || len == 0 || len > 32) {' '            lost = true;' "DPAPP-2e rev: ... at every refusal"
+need_after ConfigApp/source/dlp_guest_logic.hpp '        if (n >= 24 || len == 0 || len > 32) {' '            lost = true;' "DPAPP-2e rev: ... at every refusal"
 need_line ConfigApp/source/dlp_guest_logic.hpp '    return list->lost ? NcchWhy::Patches : NcchWhy::Ok; // (a change refused: the hashes above were made without it)' "DPAPP-2e rev: HeaderPatches says a change refused"
 need_line ConfigApp/source/dlp_guest_logic.hpp '    return list->lost ? NcchWhy::Patches : NcchWhy::Ok; // (the same: a hidden child without one of its changes does not hold)' "DPAPP-2e rev: HidePatches says it too"
 [ "$(printf '%s\n' "$HP" | code_of | grep -c -F 'return list->lost ? NcchWhy::Patches : NcchWhy::Ok;')" = 1 ] || fail "ConfigApp/source/dlp_guest_logic.hpp HeaderPatches: it does not end saying a change refused"
@@ -7659,8 +8135,8 @@ need_line Tests/settings_test/dlp_guest_test.cpp '        o.sci_sd = true;' "DPA
 need_line Tests/settings_test/dlp_guest_test.cpp '        CHECK(r.sink.bytes.size() == p.cia.size() && r.sink.bytes[at + 0x20D] == p.plain[0x20D] && L32(r.sink.bytes, at + 0x5F0) == L32(p.plain, 0x5F0));  // (the form already: no bit moves)' "DPAPP-2e rev: ... and sees no bit move"
 need_line Tests/settings_test/dlp_guest_test.cpp '        o.aci_sd = true;   // (above its descriptor)' "DPAPP-2e rev: the test makes an ACI above its descriptor"
 need_line Tests/settings_test/dlp_guest_test.cpp '        CHECK(r.sink.bytes.size() == p.cia.size() && (L32(r.sink.bytes, at + 0x5F0) & 0x100) != 0 && L32(r.sink.bytes, at + 0x5F0) == L32(p.plain, 0x5F0));  // (an ACI above its descriptor kept)' "DPAPP-2e rev: ... and sees it kept"
-need_line Tests/settings_test/dlp_guest_test.cpp '        CHECK(HeaderPatches(m.plain.data(), prepared, prepared, &full) == NcchWhy::Patches && full.lost && full.n == 16);  // (7 + 10: one refused, said)' "DPAPP-2e rev: the test fills the list past 16 in HeaderPatches"
-need_line Tests/settings_test/dlp_guest_test.cpp '            CHECK(why == (extra == 13 ? NcchWhy::Ok : NcchWhy::Patches));  // (13 + 3 fit, 14 + 3 do not)' "DPAPP-2e rev: ... and in HidePatches"
+need_line Tests/settings_test/dlp_guest_test.cpp '        CHECK(HeaderPatches(m.plain.data(), prepared, prepared, &full) == NcchWhy::Patches && full.lost && full.n == 24);  // (15 + 10: one refused, said)' "DPAPP-2e rev: the test fills the list past 24 in HeaderPatches"
+need_line Tests/settings_test/dlp_guest_test.cpp '            CHECK(why == (extra == 21 ? NcchWhy::Ok : NcchWhy::Patches));  // (21 + 3 fit, 22 + 3 do not)' "DPAPP-2e rev: ... and in HidePatches"
 need_line Tests/settings_test/dlp_guest_run_test.cpp '    bool finish_forgets = false; // AM takes the Finish but does not list the title after it' "DPAPP-2e rev: the fake AM can take a Finish and not list the title"
 need_after Tests/settings_test/dlp_guest_run_test.cpp '        if (!finish_forgets && !(hidden && hidden_not_listed)) {' '            titles[tmd.tid] = {lie_version != 0 ? lie_version : tmd.version, product};' "DPAPP-2e rev: ... and then does not list it"
 need_line Tests/settings_test/dlp_guest_run_test.cpp '        b.con.finish_forgets = true;' "DPAPP-2e rev: the test of a Finish AM does not list"
@@ -7715,7 +8191,7 @@ order_in "$GC Compose" "$CP" '        NcchDecrypt(plan, sec.rk, sec.rk2, off, in
 order_in "$GC Compose" "$CP" '            sha256_update(&code, in.buf + (ca - off), static_cast<std::size_t>(cb - ca));' '        ApplyPatches(patches, off, in.buf, n);' "DPAPP-2e slot25: ... before the changes"
 need_line $GC '        if (std::memcmp(code_hash, plan.code_hash, 32) != 0) {' "DPAPP-2e slot25: .code's SHA-256 holds or nothing is made"
 need_after $GC '        if (std::memcmp(code_hash, plan.code_hash, 32) != 0) {' '            return kErrChildCrypto;  // (method 1) the KeyX found does not open .code: the second confirmation fails, nothing is installed' "DPAPP-2e slot25: ... 308, step code hash"
-order_in "$GC Compose" "$CP" '        if (std::memcmp(code_hash, plan.code_hash, 32) != 0) {' '    if (!MakeFront(out->front, lay, out->tik, tmd, in.am_title != 0 ? in.am_title : in.prepared, out->new_hash)) {' "DPAPP-2e slot25: ... before the front is made"
+order_in "$GC Compose" "$CP" '        if (std::memcmp(code_hash, plan.code_hash, 32) != 0) {' '    if (!MakeFront(out->front, lay, out->tik, tmd, in.am_title != 0 ? in.am_title : in.prepared, out->new_hash, in.version_add, grown)) {' "DPAPP-2e slot25: ... before the front is made"
 # the keys of method 1 wiped: the secondary round keys on every way out of Compose, the KeyX and its normal key in SecondaryKey, boot.firm at the end of the run
 need_line $GC '        Wipe(rk2, sizeof(rk2));' "DPAPP-2e slot25: the secondary key's round keys are wiped on every way out of Compose"
 SK=$(region $GC 'int SecondaryKey(' '}')
@@ -7776,7 +8252,7 @@ need_line $GC '        return done(Slot25Step::RomfsLarge, kErrChildCrypto);  //
 need_line $GL '    case Slot25Step::RomfsLarge: return "romfs too large";  // (the superblock 0x1B8 names is larger than the room to check it: no candidate tried)' "DPAPP-2e slot25 rev: ... and its name"
 need_line $GL '            primary[n_primary++] = {plan->exefs_at + 0x200 + off, size};' "DPAPP-2e slot25 rev: icon and banner are known to ExefsKeys"
 need_line $GL '            if (x.at < y.at + y.size && y.at < x.at + x.size) {' "DPAPP-2e slot25 rev: ... and no span of the secondary key falls on them"
-order_in "$GC Compose" "$CP" '    std::memset(out, 0, sizeof(*out));  // (first, before any way out: the run'"'"'s line reads slot25 of THIS child, never one of before)' '        return kErrCannotHide;  // the user'"'"'s decision: a prepared child is never installed visible (the plain P2a is made by Tests/ alone, for its md5)' "DPAPP-2e slot25 rev: Composed is cleared before any way out of Compose"
+order_in "$GC Compose" "$CP" '    std::memset(out, 0, sizeof(*out));  // (first, before any way out: the run'"'"'s line reads slot25 of THIS child, never one of before)' '        return kErrCannotHide;  // (DPAPP-visible) the decision of the user: a prepared child is the marked one and nothing else (the plain P2a and the hidden P2n are made by Tests/ alone, for their md5)' "DPAPP-2e slot25 rev: Composed is cleared before any way out of Compose"
 [ "$(printf '%s\n' "$CP" | code_of | grep -c -F 'std::memset(out, 0, sizeof(*out));')" = 1 ] || fail "$GC Compose: Composed is not cleared once, first"
 [ "$(tr -d '\r' < $GW | code_of | grep -c -F 'Wipe(f->data.get(), static_cast<std::size_t>(n));')" = 2 ] || fail "$GW: a read of boot.firm that failed half way is not wiped before it is freed (it may hold the KeyX)"
 [ "$(region $GW 'bool LoadSdFirm(' '}' | code_of | grep -c -F 'std::fclose(file);')" = 2 ] || fail "$GW LoadSdFirm: the SD card's boot.firm is not closed on every way out"
@@ -7812,9 +8288,10 @@ need_line $GT '        CHECK(r.slot25 == Slot25Step::RomfsLarge && r.firm_asks =
 # knows). The index, the .guest, the .bin and /luma/plugins stay on the prepared id. The children of composer 1 are to update (D4); a system that
 # refuses the hidden form gets the old one (D2: kErrShownInHome, said on the sheet); the NAND is never named (D3: left to the user).
 GS2H=ConfigApp/source/dlp_guest_store.hpp
-need_line $GS2H 'constexpr u8 kPreparedForm = kFormDlpChild;' "DPAPP-2j: every child is prepared in the form M3c1 (the real AM refused the system form on the SD card, prova-2i; M3c1 it took, prova-2g)"
-need_line $GS2H 'constexpr bool kFallbackToApplicationForm = false;' "DPAPP-2j: no fallback to the old form - never a child in HOME without the user knowing it (kErrCannotHide)"
-need_line $GS2H '    kFormApplication = 0, ///< AM id = process id = the key (00040000): HOME shows it (a black icon with Luma'"'"'s region free); never installed again' "DPAPP-2f: the old form is 0 (a record without form= is of it)"
+need_line $GS2H 'constexpr u8 kPreparedForm = kFormApplication;' "DPAPP-visible: every child is prepared in the application form (ONE id, a normal application listed in HOME; M3c1 left a closed game in pm, prova-2g/2k; the system form was refused by the real AM, prova-2i)"
+[ "$(grep -rn -F 'kFallbackToApplicationForm' ConfigApp/source | wc -l)" = "0" ] || fail "DPAPP-visible: a fallback to another form is back (the child is made in ONE form; a refusal of AM is a refusal, with its Result in the log)"
+[ "$(grep -rn -F 'hidden_refused' ConfigApp/source | wc -l)" = "0" ] || fail "DPAPP-visible: the memo of the session of the refused form is back"
+need_line $GS2H '    kFormApplication = 0, ///< AM id = process id = the key (00040000): a normal application, listed in HOME as the child of its game; the form every child is made in' "DPAPP-f: the application form is 0 (a record without form= is of it), and the one made"
 need_line $GS 'std::atomic<u8> g_form[kRegistrySlots]; // (the build 2f) the form of the title of the same slot: AmTitleOf, the jump' "DPAPP-2f: the registry keeps each title's form"
 need_line $GS '            ok = ReadForm(v, &g.form);' "DPAPP-2f: a form this version does not know is a record refused ..."
 need_line $GS '    if (v != "app" && v != "dlp" && v != "sys") {' "DPAPP-2h: ... app, dlp, sys and nothing else"
@@ -7824,39 +8301,33 @@ need_line $GS '    t += std::string("form=") + FormWord(g.form) + "\n"; // (the 
 # the fallback (D2): only for a system that did not take the hidden form - never for a hidden child it took before -, said by a step, with the memo
 PO2=$(region $GR 'int Prepare(const Planned& job, const RunIn& in, WorkConsole& c, JobNote* note) {' '}')
 [ "$(tr -d '\r' < $GR | grep -c -x -F '        if (had && Listed(f.at[x]) && !(f.read[x] && OtherProduct(f.product[x], before.product))) {')" = 1 ] || fail "$GR: Prepare installs next to (or over) a title that is not ours on one of the ids (DPAPP-2f; DPAPP-2h: the three, InstallOwnership)"
-need_line $GR '    if (took == Took::Refused && form != kFormApplication && !HiddenTakenBefore(had, before)) {' "DPAPP-2f: the fallback only when AM refused a hidden form it never took for this title (DPAPP-2f-rev: the record says it, as for the memo)"
-order_in "$GR Prepare" "$PO2" '        c.Step("hidden form not taken", AmTitleFor(prepared, form), rc);' '        if (!kFallbackToApplicationForm) {' "DPAPP-2f: the refusal is a line of the log before anything else"
-order_in "$GR Prepare" "$PO2" '            in.hidden_refused->store(true);' '        g.form = form;' "DPAPP-2f: ... and the memo of the session"
-order_in "$GR Prepare" "$PO2" '        c.Step("hidden form not taken", AmTitleFor(prepared, form), rc);' '        c.Step("fallback: made again in the old form", AmTitleFor(prepared, form), 0);' "DPAPP-2f: the fallback says itself"
-need_line $GR '            return kErrCannotHide;' "DPAPP-2f: the fallback switched off leaves no child (kErrCannotHide)"
-need_line $GR '            kept.composer = kComposerVersion;' "DPAPP-2f: the old child kept by a fallback is not made again at every look"
-need_line $GR '    return fell_back ? kErrShownInHome : 0; // (the fallback: the child works, HOME shows it - the sheet of the game says so)' "DPAPP-2f: the fallback ends with kErrShownInHome"
-need_line $GR '        c.Step("hidden form skipped: refused earlier in this session", prepared, 0);' "DPAPP-2f: the memo is a line of the log"
-need_line $GR '    if (refused_before && form != kFormApplication && !HiddenTakenBefore(had, before)) {' "DPAPP-2f: the memo never turns a hidden child back into the old form"
-need_after $GR 'bool HiddenTakenBefore(bool had, const Guest& before) {' '    return had && before.form == kPreparedForm;' "DPAPP-2f-rev: one condition for the memo and the fallback: the record of the hidden form (DPAPP-2j: M3c1, the form made)"
+need_line $GR '    if (took == Took::Refused) {' "DPAPP-visible: a refusal of AM is a refusal - its own step and its Result in the log, no other form to fall to"
+order_in "$GR Prepare" "$PO2" '        c.Step("install refused", AmTitleFor(prepared, form), rc);' '        if (fs.at[form] == Presence::Absent) {' "DPAPP-visible: the refusal is a line of the log before anything else"
 need_after $GR '        if (sd == Presence::Absent) {' '            c.Step("not on the SD card: where AM put it is not looked at", AmTitleFor(prepared, form), -1);' "DPAPP-2f: a hidden form AM does not list on the SD card after its Finish is a refusal (the NAND is not looked at: D3)"
-need_line $GR '    g.composer = 0; // (nobody here saw how it was made: the next look prepares it again, in the system form)' "DPAPP-2f: an adopted child is made again by the next look (composer 0), in any form"
+need_after $GR '(nobody here saw how it was made' '    g.composer = 0;' "DPAPP-2f: an adopted child is made again by the next look (composer 0), in any form - but for a title at the raise of a composer that makes children visible"
+need $GR '        g.composer = static_cast<u8>(kVisibleSince - 1 + raise); // (VersionAdd of that composer is exactly `raise`)' "1.1.5: an adopted title at the raise is the new form: its composer is the one that raised it, never 'to update'"
+need $GR '    if (form == kFormApplication && raise >= 1 && raise <= 0xFFu - (kVisibleSince - 1)) {' "1.1.5: ... only in the application form, only for a raise of at least one"
 need_line $GR '    for (const u8 x : kForms) {' "DPAPP-2h: Adopt looks at the forms in kForms' order (the system one first)"
 need_line ConfigApp/source/dlp_guest_logic.hpp 'constexpr int kErrShownInHome = 324;' "DPAPP-2f: the result of the fallback"
 need_line ConfigApp/source/dlp_guest_logic.hpp 'constexpr int kErrFirst = kErrNoBoot9, kErrLast = kErrSdIo;' "DPAPP-2j: ... the last of the results (330, an error of the SD card)"
-need_line $GW 'std::atomic<bool> g_hidden_refused{false};' "DPAPP-2f: the memo of the session is the controller's"
-need_line $GW '    in.hidden_refused = &g_hidden_refused; // (the build 2f: the memo of the session)' "DPAPP-2f: ... handed to the run"
 need_line $GW '        u8 form = record != nullptr ? record->form : kPreparedForm;' "DPAPP-2h: LookAround asks AM by the record's form, without a record the first form AM lists (kForms: the system one first)"
 need_line $GW '        row.at = PresenceIn(listed ? &sd : nullptr, g.prepared, g.form, &version); // (the build 2f: by the record'"'"'s form)' "DPAPP-2f: the page's rows by the record's form"
 need $GW '"guest: delete %016llX (%s form): title rc=0x%08lX, user rc=0x%08lX, ticket %s0x%08lX, pending rc=0x%08lX, %s"' "DPAPP-2f: every Result of a removal is a line of the log (DPAPP-2h: the ticket skipped said)"
-need_line $GP '                note = it.old_form ? "HOME shows it as a black icon: an older 3DS Link made it."' "DPAPP-2f: the sheet of a game whose child is in the old form says so (DPAPP-2f-rev: made by an older 3DS Link)"
-need_line $GP '                                   : "HOME shows it as a black icon: the system refused the hidden guest.";' "DPAPP-2f: ... or refused (the fallback)"
-need_line $GP '                                : (it.old_form ? "Its guest shows in HOME as a black icon: update it to hide it." // (the build 2f: composer 1, the old form)' "DPAPP-2f: ... and 'to update' says why"
+need $GP 'Made by an older 3DS Link: update it, and HOME lists it as' "DPAPP-visible: the sheet of a game whose child an older 3DS Link made says so - and that HOME lists it as the child of its game once updated"
+need $GP 'HOME will list it as' "DPAPP-visible: the run page says how HOME lists the guest"
+need $GP 'which HOME lists as' "DPAPP-visible: the note of Enable games says how HOME lists the guest"
 need_line ConfigApp/source/main.cpp '                                                    static_cast<unsigned long long>(dlpguest::AmTitleOf(g.child_jump))));' "DPAPP-2f: the log of the jump names the id of AM"
 need_line ConfigApp/source/pages_dlpjoin.cpp '            g.child_jump = prepared;' "DPAPP-2f: the jump keeps the prepared id (the guards of main.cpp); main.cpp asks AmTitleOf"
 # the plugin is untouched: the exheader's ids, IsPreparedId and the index stay what they were (Sources/ and Includes/ are not part of this piece)
 need_line Includes/azl/title_rules.hpp '    return static_cast<u32>(tid >> 32) == kTitleHighApplication && (static_cast<u32>(tid) & kPreparedBandMask) == kPreparedBand;' "DPAPP-2f: the plugin knows a prepared child by 00040000 of the band, as before (its binary is unchanged)"
-# B2: who hosts a game's Download Play (dlp_text.hpp, read only from title_rules)
-DT=ConfigApp/source/dlp_text.hpp
-need_line $DT '    return azl::title_rules::DlpOf(game).mode == azl::DlpGameMode::RealDlp' "DPAPP-2f B2: a console with 3DS Link hosts only the RealDlp rows"
-need_line $GP '            note = std::string("Ready. ") + dlp::HostsNote(it.game); // (B2 of the build 2f: who can host it)' "DPAPP-2f B2: the sheet of a game that is on says who hosts it"
-need_line $GP '                hosts += "\n" + dlpguest::GameName(e.job.game) + " - " + dlp::HostsNote(e.job.game); // (B2: who can host it; " - ", the note starts with "Hosts:")' "DPAPP-2f B2: ... and the end of a preparation"
-need_line Tests/settings_test/dlp_text_test.cpp '    TestHostsNote();' "DPAPP-2f B2: the test runs"
+# B2, taken out on 2026-12-11: the sheets of Enable games do not say who can host a game's Download Play. The Download Play column of azl/title_rules.hpp tells how the
+# plugin serves a game's Download Play services in the room; it is not a permission, and "Azahar only" is not a thing (any console with 3DS Link can host).
+for HF in ConfigApp/source/dlp_text.hpp ConfigApp/source/pages_dlpguest.cpp Tests/settings_test/dlp_text_test.cpp; do
+  ! grep -q -F -- 'HostsNote' $HF || fail "$HF: the note about who hosts a game's Download Play is back (the Download Play column is how the plugin serves a game, not a permission)"
+  ! grep -q -F -- 'Hosts: ' $HF || fail "$HF: a 'Hosts: ...' note is back (the Download Play column is how the plugin serves a game, not a permission)"
+done
+need_line $GP '            note = "Ready.";' "DPAPP-2f B2: the sheet of a game that is on says only that it is ready, not who hosts it"
+need_line $GP '                text += " Stopped: enable the game again in Enable games when you like.";' "a guest that was stopped says it can be enabled again (the one sentence the end-of-preparation message keeps for it)"
 # B3: the line of the scans, in memory, written once when the session ends; never a MAC, a name, a passphrase; never a write in BuildRows
 JL=ConfigApp/source/dlp_join_logic.hpp
 SL=$(region $JL 'inline std::string ScanLine(const std::vector<Host>& all, const Children& t, std::size_t members_waiting) {' '}')
@@ -7882,8 +8353,8 @@ need_line Tests/dlp_join_test.cpp '    J13_ScanLine();' "DPAPP-2f B3: the test r
 need_line $GT '    TestTwoIds();' "DPAPP-2f: the composer's test of the two ids runs"
 need_line $GST '    TestForms();' "DPAPP-2f: the store's test of the forms runs"
 need_line $GRT '    TestForms();' "DPAPP-2f: the worker's test of the forms runs"
-need_line $GRT '        CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), way == 3 ? kErrInstallCheck : kErrCannotHide);' "DPAPP-2j: the test of a refusal with the fallback off"
-need_line $GRT '        CHECK(b.con.titles.count(kAm) == 1 && b.con.titles.count(kPrepared) == 0 && b.con.deleted_ids.size() == 1 && b.con.deleted_ids[0] == kPrepared);' "DPAPP-2f: the test of the migration"
+need_line $GRT '        CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), way == 3 ? kErrInstallCheck : kErrInstall);' "DPAPP-visible: the test of a refusal: kErrInstall, no other form"
+need_line $GRT '        CHECK(b.con.titles.count(kPrepared) == 1 && b.con.titles.count(kOld) == 0 && b.con.deleted_ids.size() == 1 && b.con.deleted_ids[0] == kOld);' "DPAPP-visible: the test of the migration from M3c1"
 
 # ---- DPAPP-2f-rev (2026-11-19): the two adversarial reviews of the build 2f, the plugin untouched ---------------------------------------------
 # a migration cut in the middle goes back to the child that worked (Guest::prev_other, StartAct::RevertOther); the begin is never a refusal of the
@@ -7914,30 +8385,22 @@ CB=$(region $GR 'Took ComposeAndInstall(const Planned& job, const RunIn& in, Wor
 BG=$(region $GR '    if (begun != 0) {' '    }')
 [ "$(printf '%s\n' "$BG" | code_of | grep -c -x -F '        return Took::Failed;')" = 1 ] || fail "$GR ComposeAndInstall: a begin that fails is taken for a refusal of the form (DPAPP-2f-rev: AM read nothing of the title)"
 [ "$(printf '%s\n' "$CB" | code_of | grep -c -F 'return Took::Refused')" = 0 ] || fail "$GR ComposeAndInstall: a plain Took::Refused (DPAPP-2f-rev: only a write of the sink or the Finish refuse, by their rc)"
-need_line $GR '        fell_back = true; // (the review of the build 2f: it ended with 0, "Ready", and HOME showed the black icon unsaid)' "DPAPP-2f-rev: the memo's child ends with kErrShownInHome"
-need_after $GR '        if (fs.at[form] == Presence::Absent) {' '            // (the review of the build 2f) no hidden title of this id was there: what AM may have kept of the refused one - its ticket, which' "DPAPP-2f-rev: the refused hidden id's ticket goes, only when no hidden title was there ..."
-need_line $GR '            const RunResult dropped = DeleteGuarded(c, in, g, form, true, true, "hidden form not taken: its ticket dropped");' "DPAPP-2h: ... behind the guard of the ids"
-order_in "$GR Prepare" "$PO" '        c.Step("hidden form not taken", AmTitleFor(prepared, form), rc);' '            const RunResult dropped = DeleteGuarded(c, in, g, form, true, true, "hidden form not taken: its ticket dropped");' "DPAPP-2f-rev: ... after the refusal, in the hidden form"
-need_line $GR '        if (migrating && before.form == kFormApplication && before.state == GuestState::Installed && fs.at[kFormApplication] == Presence::Present &&' "DPAPP-2f-rev: the old child kept by the fallback is of the fallback's form (DPAPP-2h: never a child of M3c1) ..."
-need_line $GR '            fs.version[kFormApplication] == before.child_version && SameChild(before, *in.composed)) {' "DPAPP-2f-rev: ... at the record's version, and this very child"
-need_line $GL '    case kErrShownInHome: return "It works. To try hiding it again: restart 3DS Link, disable and enable the game.";' "DPAPP-2f-rev: the advice says the memo goes with a restart"
-FN=$(region $GP '    void Finish() {' '    }')
-order_in "$GP Finish" "$FN" '                text += " Stopped: enable the game again in Enable games when you like."; // (before the hosts: never on the last game'"'"'s line)' '            text += hosts;' "DPAPP-2f-rev: 'Stopped' before the hosts' lines"
+need_after $GR '        if (fs.at[form] == Presence::Absent) {' '            // (the review of the build 2f) no title of this id was there: what AM may have kept of the refused one - its ticket, which' "DPAPP-2f-rev: the refused id's ticket goes, only when no title was there ..."
+need_line $GR '            const RunResult dropped = DeleteGuarded(c, in, g, form, true, true, "install refused: its ticket dropped");' "DPAPP-2h: ... behind the guard of the ids"
+order_in "$GR Prepare" "$PO" '        c.Step("install refused", AmTitleFor(prepared, form), rc);' '            const RunResult dropped = DeleteGuarded(c, in, g, form, true, true, "install refused: its ticket dropped");' "DPAPP-2f-rev: ... after the refusal"
+need_line $GL '    case kErrShownInHome: return "Update it again when you like.";' "DPAPP-visible: the code 324 is not made any more; its advice is the quiet one"
 need_line $JL '            lines.erase(lines.begin());' "DPAPP-2f-rev: the LAST lines of the scans are kept"
 need_line $JL '        lines.push_back(line + " (+" + std::to_string(now_ms - first_ms) + " ms)");' "DPAPP-2f-rev: each line has its time from the first scan"
 need_line Tests/dlp_join_test.cpp '    CHECK(taken[1] == "line 5 (+50 ms)" && taken.back() == "line 36 (+360 ms)"); // (the last ones: nearest the jump or the exit)' "DPAPP-2f-rev: the test of the last lines"
 need_line $GST '    CHECK(rm.reverted == 2 && rm.taken == 1 && rm.failed == 0);' "DPAPP-2f-rev: the test of a migration that was cut"
-need_line $GRT '        CHECK(b.con.prev_other_at_begin && b.con.form_of_at_begin == kFormApplication);' "DPAPP-2f-rev: the test of the record of a migration"
+need_line $GRT '        CHECK(b.con.prev_other_at_begin && b.con.form_of_at_begin == kFormDlpChild);' "DPAPP-2f-rev: the test of the record of a migration"
 need_line $GRT '        CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), kErrInstall);' "DPAPP-2f-rev: the tests of a begin that fails and of a hidden child whose title went"
 need_after $GS '        if (act == StartAct::TakeAway) {' '            console.DeletePending(g.prepared, g.form);' "DPAPP-2f-rev: TakeAway cancels THAT title's pending installation (the line is in RevertOther too)"
 need_line $GS '        if (g.state == GuestState::Preparing && g.prev_other) {' "DPAPP-2f-rev: the start asks of the old child of a migration only"
-need_line $GR '        g.prev_other = had && before.form != form && before.state == GuestState::Installed && fs.at[before.form] == Presence::Present;' "DPAPP-2h: the fallback's record says the old child of another form (M3c1's) still there: a cut goes back to it"
-need_line $GR 'bool SameChild(const Guest& g, const Composed& made) {' "DPAPP-2f-rev: the old child is kept only when it is this very child"
 need_line $GR '    g.prev_installed = had && before.state == GuestState::Installed && before.form == form && fs.at[form] == Presence::Present;' "DPAPP-2f-rev: prev_installed is of the same form"
-need_line $GR '        g.prev_installed = had && before.state == GuestState::Installed && before.form == form && fs.at[form] == Presence::Present;' "DPAPP-2f-rev: ... in the fallback too"
 need_after $GD '    if (s.other_form_present) {' '        return Act::Refuse; // (LookAround fills prepared_* with the form it found' "DPAPP-2f-rev: a title not ours at the other id: refused, never prepared next to"
 need_line $GW "            const bool mine = read_of[x] && ours[0] != '\\0' && !OtherProduct(product_of[x], ours) &&" "DPAPP-2f-rev: LookAround takes another form for ours only by its product code read"
-need_line $GW '                              (record != nullptr || (c != nullptr && c->has_child && version_of[x] == c->child_version));' "DPAPP-2f-rev: ... and, with no record, at the child's version"
+need $GW 'IsOwnOrRaised(c->child_version, version_of[x])' "DPAPP-2f-rev: ... and, with no record, at the child's version (its own, or the raise of the composer: DPAPP-visible)"
 need_after $JL '        any = false;' '        first_ms = 0;' "DPAPP-2f-rev: Take starts the clock of the scans again"
 
 # DPAPP-2g: after the reading Games gives its own hold back before the look again (CanLook wants module_holds == 0: it waited for itself and the
@@ -7963,8 +8426,8 @@ need_line $P '    std::snprintf(path, sizeof(path), "/luma/plugins/%016llX/Azaha
 order_in "$P ChildPluginPresent" "$(region $P 'bool ChildPluginPresent(void* /*ctx*/, u64 prepared) {' '}')" '    if (File::Exists(path) == 1) {' '    std::snprintf(path, sizeof(path), "/luma/plugins/%016llX/AzaharLink.3gx", static_cast<unsigned long long>(title_rules::PreparedSystemOf(prepared)));' "DPAPP-2h: ... after the key's (the fallback form, the builds before)"
 # the forms: the system form made, M3c1 never installed, the key the name of the files
 need_line $GS2H '    kFormSystem = 2,      ///< AM id = process id = 00040010|low (M3a, the build 2h): the real AM refuses it on the SD card; never installed again' "DPAPP-2h: the system form (DPAPP-2j: never installed again)"
-need_line $GS2H '    return form == kFormDlpChild || (form == kFormApplication && kFallbackToApplicationForm);' "DPAPP-2j: Installable: M3c1, the old form only for a fallback (off), never the system form"
-need_line $GS2H 'constexpr u8 kForms[kFormCount] = {kFormDlpChild, kFormApplication, kFormSystem};' "DPAPP-2j: the forms, the one made (M3c1) first"
+need_after $GS2H 'constexpr bool Installable(u8 form) {' '    return form == kFormApplication;' "DPAPP-visible: Installable: the application form only, never M3c1 or the system form"
+need_line $GS2H 'constexpr u8 kForms[kFormCount] = {kFormApplication, kFormDlpChild, kFormSystem};' "DPAPP-visible: the forms, the one made (the application one) first"
 need_line $GS '    if (g.prev_other && g.prev_other_form == g.form) {' "DPAPP-2h: a record whose old child is in the run's own form is refused"
 need_line $GS '            ok = v == "ours" || v == "other";' "DPAPP-2h: a ticket word this version does not know is a record refused (never taken for ours)"
 need_line $GS '    if (g.ticket_known) {' "DPAPP-2h: the ticket's word only when it is known (the records before stay 'unknown': TicketMayGo)"
@@ -8025,7 +8488,7 @@ miss=$(tr -d '\r' < $GR | code_of | awk '/c\.(CancelInstall|FinishInstall|BeginI
 need_line $GR '        const bool in_nand = (slot.mask[form] & (SrcBit(kSrcNand) | SrcBit(kSrcPendingNand))) != 0;' "DPAPP-2h: after the Finish, where AM put it: the NAND read (read only)"
 need_after $GR '        if (in_nand) {' '            Undo(undo, prepared);' "DPAPP-2h: the NAND: never deleted there, the record as it was ..."
 need_after $GR '            Undo(undo, prepared);' '            return kErrPutInNand;' "DPAPP-2h: ... and said (329), no fallback"
-order_in "$GR Prepare" "$PO" '        if (in_nand) {' '    if (took == Took::Refused && form != kFormApplication && !HiddenTakenBefore(had, before)) {' "DPAPP-2h: the NAND before any fallback"
+order_in "$GR Prepare" "$PO" '        if (in_nand) {' '    if (took == Took::Refused) {' "DPAPP-2h: the NAND before any refusal"
 [ "$(tr -d '\r' < $GR | code_of | grep -c -F '!SlotIsSound(prepared)')" = 2 ] || fail "$GR: DPAPP-2h R0: Prepare and Adopt do not hold the key to SlotIsSound"
 need_line $GR '    ci.prepared = ProcessIdFor(prepared, form); // (the build 2h: the exheader'"'"'s ids - the process'"'"'s; in the system form 00040010|low)' "DPAPP-2h: the composer gets the process's id of the form ..."
 need_line $GR '    const u64 am = AmTitleFor(prepared, form);' "DPAPP-2h: ... and AM's (in the system form the same)"
@@ -8114,13 +8577,12 @@ CI2=$(region $GR 'Took ComposeAndInstall(const Planned& job, const RunIn& in, Wo
 [ "$(printf '%s\n' "$CI2" | code_of | grep -c -F 'DropLeftTicket(c, in, g, form, "install')" = 2 ] || fail "$GR: DPAPP-2h-rev R1: an install given up does not drop the ticket it left"
 order_in "$GR ComposeAndInstall" "$CI2" '    rc = Emit(made, &PartRead, file, &SinkCounted, &sent, &OnStep, &c, in.buf, in.buf_size);' '        *ticket_left = ticket_there || !DropLeftTicket(c, in, g, form, "install given up: the ticket it left dropped"); // (the review of the build 2h, R1: B leaves nothing)' "DPAPP-2h-rev R1: B in the write"
 need_after $GR '    } else if (TicketWordHere(g) && g.ticket_ours) {' '        title_gone = DropLeftTicket(c, in, g, g.form, "remove: the ticket left with no title dropped");' "DPAPP-2h-rev R1: a removal with no title takes the ticket the record says is ours (or the record stays)"
-need_line $GR '        took = ComposeAndInstall(job, in, c, f, g, form, own, g.prev_installed && OursToDelete(fs, form, before), fs.version[form], smdh, product, &rc,' "DPAPP-2h-rev R3: the fallback's InstallOverHigher only over a title ours by R6"
 [ "$(tr -d '\r' < $GR | code_of | grep -c -F 'g.prev_installed, fs.version[form]')" = 0 ] || fail "$GR: DPAPP-2h-rev R3: InstallOverHigher may delete a title whose code does not read"
 need_line $GR '        const bool nand_read = after.src[kSrcNand].read; // (the review of the build 2h, R5: a NAND not read is never "absent")' "DPAPP-2h-rev R5: the NAND after the Finish read, or said not read"
 need_line $GR '        const Presence on_sd = nand_read ? Presence::Present : c.Installed(prepared, form, &sd_version);' "DPAPP-2h-rev R5: ..."
 need_after $GR '        if (on_sd == Presence::Absent || on_sd == Presence::Unknown) {' '            // (the review of the build 2h, R5) not on the SD card, and the NAND not read: where AM put it is not known - no fallback (it would' "DPAPP-2h-rev R5: no fallback when where AM put it is not known"
 PO2=$(region $GR 'int Prepare(const Planned& job, const RunIn& in, WorkConsole& c, JobNote* note) {' '}')
-order_in "$GR Prepare" "$PO2" '        if (on_sd == Presence::Absent || on_sd == Presence::Unknown) {' '    if (took == Took::Refused && form != kFormApplication && !HiddenTakenBefore(had, before)) {' "DPAPP-2h-rev R5: before any fallback"
+order_in "$GR Prepare" "$PO2" '        if (on_sd == Presence::Absent || on_sd == Presence::Unknown) {' '    if (took == Took::Refused) {' "DPAPP-2h-rev R5: before any refusal"
 order_in "$GR Prepare" "$PO2" '    const bool saved = SaveGuest(g);' '    if (saved && migrating && form != before.form && now == Presence::Present) {' "DPAPP-2h-rev R2: the record is the new child's (Installed) before the old form goes"
 order_in "$GR Prepare" "$PO2" '    g.state = GuestState::Installed;' '    const bool saved = SaveGuest(g);' "DPAPP-2h-rev R2: ... Installed"
 order_in "$GR Prepare" "$PO2" '    const bool saved = SaveGuest(g);' '    const bool folder = c.Folder(ProcessIdFor(prepared, form), job.game, true);' "DPAPP-2h-rev R2: ... and before the folders"
@@ -8132,7 +8594,7 @@ KN=$(region $GS '        if (act == StartAct::KeepNew) {' '        }')
 printf '%s\n' "$KN" | grep -F -x -q -- '            console.DeletePending(g.prepared, g.form);' || fail "$GS KeepNew: DPAPP-2h-rev R2: KeepNew does not cancel THAT title's pending part"
 ! printf '%s\n' "$KN" | code_of | grep -q -F 'DeleteTitle' || fail "$GS KeepNew: DPAPP-2h-rev R2: a title is deleted (the new child is kept, the old form is a Repair)"
 printf '%s\n' "$KN" | grep -F -x -q -- '            g.composer = 0;' || fail "$GS KeepNew: DPAPP-2h-rev R2: the kept child is not made again by the next look"
-need_line $GD "        if (!Installable(g.prev_other_form) && at == Presence::Present && product[0] != '\\0' && g.product[0] != '\\0' && !OtherProduct(product, g.product)) {" "DPAPP-2h-rev R2: KeepNew only for a migration from M3c1 whose new child is there and ours"
+need $GD 'if (Installable(g.form) && !Installable(g.prev_other_form) && at == Presence::Present' "DPAPP-2h-rev R2: KeepNew only for a migration from a form never installed again (M3c1, the system form) whose new child - in the form made now - is there and ours"
 # AM: the ticket alone, the Installation check behind the guard
 DPT=$(region $GA 'Result DeletePreparedTicket(u64 prepared, u8 form) {' '}')
 order_in "$GA DeletePreparedTicket" "$DPT" '    if (!PreparedBand(prepared) || !IsOwnedGuestTid(am)) {' '    const Result rc = AM_DeleteTicket(am);' "DPAPP-2h-rev R1: a title of ours only"
@@ -8188,13 +8650,54 @@ need_line $DLC '    return gRecvOwned != NULL && gRecvOwned(tid) ? DL_RECV_GUEST
 RA=$(region $DLC 'static int recv_adapter(void* arg, ts_recv_stats* st) {' '}')
 [ "$(printf '%s\n' "$RA" | code_of | grep -c -F 'recv_drop_refused(st->want, &st->m, st->m.count);')" = 2 ] || fail "$DLC: DPAPP-2h-sec F1: a refused title is not taken out of the choice before the screen and after it"
 order_in "$DLC recv_adapter" "$RA" '        memcpy(st->want, s.want, sizeof(st->want)); // (the choice is the screen'"'"'s)' '            recv_drop_refused(st->want, &st->m, st->m.count); // (DPAPP-2h-sec: and never a title refused here, whatever the screen did - the module' "DPAPP-2h-sec F1: the module takes the choice only after the filter"
-need_after $DLC 'static void recv_drop_refused(uint8_t* want, const ts_manifest* m, int count) {' '        if(recv_refusal(m->t[i].tid) != DL_RECV_OK) {' "DPAPP-2h-sec F1: the choice loses every refused title"
+need_after $DLC 'static void recv_drop_refused(uint8_t* want, const ts_manifest* m, int count) {' '        if(recv_entry_refusal(m, i) != DL_RECV_OK) {' "DPAPP-2h-sec F1: the choice loses every refused title"
+# (titleshare_manifesto) the offer's own entries: one of 0 blocks never finishes (the writer waits for it forever), a second entry with an earlier id deletes what
+# the first installed - never chosen, said "not here" (the module takes the manifest as it comes: the filter is the app's)
+need_after $RF 'static inline int dl_recv_entry_refusal(const uint64_t* tids, uint32_t blocks, int i) {' '    if(blocks == 0) {' "titleshare_manifesto: an entry of 0 blocks is never chosen"
+need_line $RF '        if(tids[j] == tids[i]) {' "titleshare_manifesto: ... nor the id of an earlier entry"
+need_line $DLC '    const int why = dl_recv_entry_refusal(tids, m->t[i].blocks, i);' "titleshare_manifesto: the receiver's adapter asks about the entry itself"
+need_line $DLC '    return why != DL_RECV_OK ? why : recv_refusal(m->t[i].tid);' "titleshare_manifesto: ... and then about its id"
+need_line $DLC '        s.refused[i] = (uint8_t) recv_entry_refusal(&st->m, i);' "titleshare_manifesto: the screen says such an entry 'not here'"
+need_line Tests/settings_test/dlp_guest_store_test.cpp '        CHECK(dl_recv_entry_refusal(twice, 3000, 2) == DL_RECV_NOT_TITLE && dl_recv_entry_refusal(twice, 3000, 3) == DL_RECV_NOT_TITLE);' "titleshare_manifesto: the entries' test"
 need_order ConfigApp/source/delivery_run.cpp '    dl_set_recv_owned([](uint64_t tid) { return dlpguest::IsOwnedGuestTid(tid) ? 1 : 0; });' '    const bool started = RunOnBigStack([&]() { rc = dl_recv_run(&ReceiveTick, &run); });' "DPAPP-2h-sec F1: the receiver knows this console's guests before it starts"
 need_line ConfigApp/source/delivery_run.cpp '        } else if (row.id >= 0 && row.id < s.count && s.refused[row.id] == DL_RECV_OK) {' "DPAPP-2h-sec F1: a refused title is never chosen on the screen"
 TSR=ConfigApp/titleshare/source/receiver.c
 need_line $TSR '            Result r = ts_title_dest(m->t[p].tid) == MEDIATYPE_SD ? ts_am_begin(m->t[p].tid, wt->exists[p], &h) : (Result) 0xC8604C04;' "DPAPP-2h-sec F1: the module never opens AM on a title of the NAND"
 [ "$(tr -d '\r' < $TSR | code_of | grep -c 'ts_am_begin(')" = 1 ] || fail "$TSR: DPAPP-2h-sec F1: ts_am_begin is called somewhere else than behind the guard of the SD card"
 need_after $TSR 'static void scrub_failed(writer_t* wt, u64 tid) {' '    if(dest != MEDIATYPE_SD) {' "DPAPP-2h-sec F1: the cleanup after an error never deletes in the NAND"
+# (P14, 2026-12-04) The CIA is the title that was announced: the first byte of a title goes to AM only once the CIA's own ticket and TMD name the
+# offer's id (titleshare_host/cia_tid.h, every guard above judges that id); a foreign CIA ends with nothing written and nothing deleted (the id it
+# names may be a title the user has); until the TMD's id is there the gathering is held as dry (the park may write). And the frames of the room are
+# the sender's only (the host, node 1): another receiver cannot end, restart or fill the receiving of everyone.
+CT=ConfigApp/titleshare_host/cia_tid.h
+need_line $CT '    return a == tid && b == tid ? CIA_TID_MATCH : CIA_TID_OTHER;' "P14: both the ticket's and the TMD's id must be the announced one"
+need_line $CT '    if(atTmd + 8 > len) {' "P14: no answer before the TMD's id is there"
+need_line $CT '    if(sigTik == 0 || sigTik + 0x9C + 8 > tikSize) {' "P14: a ticket that cannot hold its id is no CIA"
+need_line $TSR '#include "cia_tid.h"' "P14: the receiver reads the CIA's own ids"
+need_line $TSR '        if(nb > 0 && instOff == 0) {' "P14: the CIA's ids are read before the first write of a title"
+need_line $TSR '            int ck = cia_tid_check(stage, bytes, (size_t) TS_AM_AGG * TS_BLOCK, m->t[cur].tid, &tikTid, &tmdTid);' "P14: ... against the announced id, within the stage"
+need_order $TSR '            int ck = cia_tid_check(stage, bytes, (size_t) TS_AM_AGG * TS_BLOCK, m->t[cur].tid, &tikTid, &tmdTid);' '            Result r = ts_am_write(h, instOff, stage, (u32) bytes);' "P14: ... before any byte goes to AM"
+[ "$(tr -d '\r' < $TSR | code_of | grep -c 'ts_am_write(')" = 1 ] || fail "$TSR: P14: AM is written in another place than the one behind the check of the CIA's ids"
+CTH=$(region $TSR '            if(ck == CIA_TID_MORE && !rdErr && nb < TS_AM_AGG && !store_active_complete(S)) {' '            }')
+order_in "$TSR the held first write" "$CTH" '                heldNb = nb;' '                ts_amgate_end(&wt->gate, (uint32_t) ts_now_ms(), 0);' "P14: a held first write lets the park write (the gate off at once, as a dry gathering)"
+order_in "$TSR the held first write" "$CTH" '                waitAcc += slept;' '                continue;' "P14: ... and counts as dry"
+need_line $TSR '        size_t bytes = heldBytes;' "P14: the next gathering goes on from what was held (nothing is lost)"
+need_line $TSR '        int nb = heldNb, rdErr = 0;' "P14: ... blocks included"
+CTO=$(region $TSR '            if(ck != CIA_TID_MATCH) {' '            }')
+printf '%s\n' "$CTO" | grep -q -x -F '                ts_am_cancel(h);' || fail "$TSR: P14: a CIA that is not the announced title does not cancel the open install"
+printf '%s\n' "$CTO" | grep -q -F 'wt->err[cur] = (rdErr && ck == CIA_TID_MORE) ? 0xC8604C02 : 0xC8604C05;' || fail "$TSR: P14: a CIA that is not the announced title is not the error 0xC8604C05"
+! printf '%s\n' "$CTO" | code_of | grep -q -E 'scrub_failed\(|AM_Delete|ts_am_write\(|ts_am_finish\(' || fail "$TSR: P14: a CIA that is not the announced title deletes or writes something (the id it names may be a title the user has)"
+[ "$(tr -d '\r' < $TSR | code_of | grep -c 'scrub_failed(')" = 6 ] || fail "$TSR: P14: scrub_failed is called in another place than the five of a title that failed in AM"
+need_line ConfigApp/source/pages_delivery.cpp '                } else if (s.result[i] == DL_RES_ERROR && s.err[i] == 0xC8604C05u) {' "P14: the result page says in words that what was sent is not the title"
+need_line Tests/settings_test/dlp_guest_store_test.cpp '    TestCiaTid();' "P14: the test of the CIA's ids runs"
+need_line Tests/settings_test/dlp_guest_store_test.cpp '    CHECK(CiaCheck(t1, t1.size(), limit, game, &tk, &tm) == CIA_TID_OTHER && tk == azl::title_rules::kAppTid && tm == game);' "P14: ... and holds a ticket of another title"
+[ "$(tr -d '\r' < $TSR | code_of | grep -c -x -F '            if(src != UDS_HOST_NETWORKNODEID) {')" = 2 ] || fail "$TSR: P14: the two loops that read the room do not both drop a frame that is not the sender's"
+! tr -d '\r' < $TSR | code_of | grep -q -F '(void) src;' || fail "$TSR: P14: the node a frame came from is thrown away again"
+NTL=$(region $TSR '            Result pr = udsPullPacket(bind, rx, UDS_DATAFRAME_MAXSIZE, &actual, &src);' '            if(!ts_parse_hdr(rx, actual, &type, &flags, &sess, &tk)) {')
+printf '%s\n' "$NTL" | grep -q -x -F '            if(src != UDS_HOST_NETWORKNODEID) {' || fail "$TSR: P14: the network thread reads a frame of another node than the sender's"
+order_in "$TSR the network thread" "$NTL" '            batch++;' '            if(src != UDS_HOST_NETWORKNODEID) {' "P14: ... and the queue emptied still counts every frame (maxBatch)"
+PRL=$(region $TSR '            Result pr = udsPullPacket(&bind, rx, UDS_DATAFRAME_MAXSIZE, &actual, &src);' '            if(!ts_parse_hdr(rx, actual, &type, &flags, &sess, &tk)) {')
+printf '%s\n' "$PRL" | grep -q -x -F '            if(src != UDS_HOST_NETWORKNODEID) {' || fail "$TSR: P14: the wait for the list takes a MANIFEST of another node than the sender's"
 # every delete or install the app asks of AM names the SD card (the module's two places are behind their guards above)
 AMN=$(grep -rn --include='*.c' --include='*.cpp' --include='*.hpp' --include='*.h' -E 'AM_(DeleteTitle|DeletePendingTitle|DeleteUserTitle|StartCiaInstall)\(' ConfigApp/source ConfigApp/titleshare_host | tr -d '\r' | awk '{ l = $0; sub(/^[^:]*:[0-9]*:/, "", l); sub(/\/\/.*$/, "", l); if (l ~ /AM_(DeleteTitle|DeletePendingTitle|DeleteUserTitle|StartCiaInstall)\(/ && l !~ /AM_(DeleteTitle|DeletePendingTitle|DeleteUserTitle|StartCiaInstall)\(MEDIATYPE_SD,/) print }')
 [ -z "$AMN" ] || fail "DPAPP-2h-sec F1: the app asks AM to delete or install on another media than the SD card: $AMN"
@@ -8202,7 +8705,6 @@ AMN=$(grep -rn --include='*.c' --include='*.cpp' --include='*.hpp' --include='*.
 need_line ConfigApp/source/dlp_guest_store.hpp '    return IsOwnedGuestTid(tid) || (SlotKeyOf(tid) != 0 && static_cast<u32>(tid >> 32) != azl::title_rules::kTitleHighApplication) ||' "DPAPP-2h-sec F1: the sender never offers an id of the band in a child's form"
 need_line ConfigApp/source/dlp_guest_store.hpp '           dl_recv_refusal(tid) != DL_RECV_OK;' "DPAPP-2j (R-E): ... nor anything a receiver does not take (only titles of the SD card, never a sold game's guest)"
 # F2 the fallback says nothing of the old form's ticket until its own guard; F3 the word holds on the console it was written on
-need_after $GR '        // (DPAPP-2h-sec) the word on the ticket was the system form'"'"'s: the old form'"'"'s id is judged by its own guard (ComposeAndInstall), and until then' '        g.ticket_known = false;' "DPAPP-2h-sec F2: the fallback forgets the system form's ticket word"
 order_in "$GR ComposeAndInstall" "$CI2" '            const IdTaken t = JudgeInstall(slot, form, own);' '            SayTicketOurs(g);' "DPAPP-2h-sec F2: the ticket said ours only after its guard"
 order_in "$GR ComposeAndInstall" "$CI2" '            SayTicketOurs(g);' '    const RunResult begun = c.BeginInstall(prepared, form, ticket_there, title_there);' "DPAPP-2h-sec F2: ... and written before AM is asked"
 need_after $GR '        if (rc == 0 && !(TicketWordHere(g) && g.ticket_ours)) {' '            SayTicketOurs(g);' "DPAPP-2h-sec F2: the record of the form written says its ticket once the guard let it go on"
@@ -8224,8 +8726,7 @@ order_in "$GA DeletePrepared" "$(region $GA 'Result DeletePrepared(u64 prepared,
 CI3=$(region $GR 'Took ComposeAndInstall(const Planned& job, const RunIn& in, WorkConsole& c, const Found& f, Guest& g, u8 form, const Ownership& own, bool over_ours,' '}')
 need_after $GR '        if (card_full) {' '            // (DPAPP-2h-sec) a write AM refused with the card full is no refusal of the form: no memo, no fallback (the black icon of HOME), said' "DPAPP-2h-sec F12: a write refused with the card full"
 printf '%s\n' "$CI3" | grep -q -x -F '            return Took::Failed;' || fail "$GR: DPAPP-2h-sec F12: ... is no refusal"
-need_line $GR '        if (kFallbackToApplicationForm && in.hidden_refused != nullptr && !no_space) {' "DPAPP-2h-sec F12: no memo of a refusal with the card full (DPAPP-2j: nor with the fallback off)"
-need_after $GR '        if (no_space) {' '            c.Step("hidden form not taken: the SD card is full, no fallback", prepared, static_cast<RunResult>(free_now >> 20));' "DPAPP-2h-sec F12: no fallback with the card full"
+need_after $GR '        if (no_space) {' '            c.Step("install refused: the SD card is full", prepared, static_cast<RunResult>(free_now >> 20));' "DPAPP-2h-sec F12: a refusal with the card full is the card's"
 # F8 the copy of the plugin set aside, put back when the new one cannot take its place
 GC=ConfigApp/source/games.cpp
 CPF=$(region $GC 'bool CopyPluginFile(const char* src, const char* dst) {' '}')
@@ -8271,7 +8772,7 @@ need_line $GR '        clean = clean && at == Presence::Absent && (rc == 0 || Dr
 # F12: the free space read when AM refuses, before the cancel and the remove of the work file
 need_after $GR 'bool SinkCounted(void* ctx, u64 off, const u8* buf, u32 len) {' '    const RunResult rc = s->c->Install(off, buf, len);' "DPAPP-2h-sec second pass F12: the counted sink writes to AM (DPAPP-2j: and keeps its Result)"
 need_line $GR '    s->end = off + len;' "DPAPP-2h-sec second pass F12: ... and counts what AM took"
-need_line $GR '        const u64 left_to_write = f.pkg.required_size > sent.end ? f.pkg.required_size - sent.end : 0;' "DPAPP-2h-sec second pass F12: what was still to write"
+need_line $GR '        const u64 left_to_write = made.lay.total > sent.end ? made.lay.total - sent.end : 0;' "DPAPP-2h-sec second pass F12: what was still to write"
 need_after $GR '        const bool card_full = rc == kErrInstall && (fault == InstallFault::NoSpace || (c.FreeBytes(&free_now) && free_now < left_to_write + kSpaceSlack));' '        c.CancelInstall(prepared, form);' "DPAPP-2h-sec second pass F12: the room read before the cancel (DPAPP-2j: or FS said the card is full)"
 need_after $GR '    const bool full_at_finish = finished != 0 && c.FreeBytes(&free_at_finish) && free_at_finish < kSpaceSlack;' '    std::remove(part.c_str());' "DPAPP-2h-sec second pass F12: a Finish refused: the room read before the work file goes"
 need_after $GR '        if (full_at_finish || fault == InstallFault::NoSpace) {' '            *rc_out = kErrNoSpace;' "DPAPP-2h-sec second pass F12: ... no refusal of the form"
@@ -8295,8 +8796,8 @@ need Includes/ctr/plugin.hpp "std::string menu_key = ini::kMenuKeyOff;" "DPAPP-2
 need_line ConfigApp/source/dlp_guest_run.hpp '    virtual RunResult Install(u64 off, const u8* buf, u32 len) = 0;' "DPAPP-2j: the write of the install answers its Result, never a bool"
 need_line ConfigApp/source/dlp_guest.cpp '        return R_FAILED(rc) ? rc : 0; // (DPAPP-2j, R-D: AM'"'"'s or FS'"'"'s own Result, up to the line of the log)' "DPAPP-2j: the console gives the Result of FSFILE_Write up"
 need_line $GR '        s->last = rc;' "DPAPP-2j: the sink keeps the Result of the write that failed"
-need_line $GR '        const InstallFault fault = rc == kErrInstall ? NoteFault(c, "install write", am, sent.last, sent.end, f.pkg.required_size) : InstallFault::None;' "DPAPP-2j: a refused write is said with its Result and classified"
-need_line $GR '        const InstallFault fault = NoteFault(c, "install finish", am, finished, f.pkg.required_size, f.pkg.required_size);' "DPAPP-2j: a refused Finish too"
+need_line $GR '        const InstallFault fault = rc == kErrInstall ? NoteFault(c, "install write", am, sent.last, sent.end, made.lay.total) : InstallFault::None;' "DPAPP-2j: a refused write is said with its Result and classified"
+need_line $GR '        const InstallFault fault = NoteFault(c, "install finish", am, finished, made.lay.total, made.lay.total);' "DPAPP-2j: a refused Finish too"
 need_line $GR '            NoteFault(c, "install write again", am, sent.last, sent.end, total); // (DPAPP-2j, R-D: AM'"'"'s own Result)' "DPAPP-2j: ... and the second write of InstallOverHigher"
 need_line $GR '    c.Note(FaultLine(step, am, static_cast<u32>(result), at, total, fault).c_str());' "DPAPP-2j: the line of the Result goes to the log"
 [ "$(tr -d '\r' < $GR | code_of | grep -c -F '*rc_out = kErrSdIo;')" = 2 ] || fail "DPAPP-2j: an error of the SD card (a write, the Finish) is kErrSdIo, never a refusal of the form"
@@ -8311,18 +8812,15 @@ need_line $GL 'constexpr int kErrSdIo = 330;' "DPAPP-2j: the result of an error 
 need_line $GL '    case kErrSdIo:' "DPAPP-2j: an error of the SD card can be tried again (CanTryAgain: the one case of 330 without its own return)"
 need_line $GL '                                            : InstallFault::Unknown;' "DPAPP-2j: a Result of no module known is never a refusal of the form"
 need_line ConfigApp/source/dlp_guest_am.cpp 'constexpr Result kShortWrite = static_cast<Result>(kResultShortWrite); // (AM took fewer bytes than it was given: dlp_guest_logic.hpp, an error of the SD card)' "DPAPP-2j: the short write is the one the classifier knows"
-need_line $GR '    const bool refused_before = kFallbackToApplicationForm && in.hidden_refused != nullptr && in.hidden_refused->load();' "DPAPP-2j: no memo with the fallback off (a child never put in HOME by another game's refusal)"
-need_after $GR '        if (!kFallbackToApplicationForm) {' '            UndoLeft(undo, g, form, ticket_left);' "DPAPP-2j: a refusal with the fallback off leaves no ticket of ours unsaid (F4)"
-need_after $GR '            UndoLeft(undo, g, form, ticket_left);' '            return kErrCannotHide;' "DPAPP-2j: ... and says kErrCannotHide"
 need_line $GR '            ticket_left = !DropLeftTicket(c, in, g, form, "install not on the SD card: the ticket it left dropped");' "DPAPP-2j: a title not on the SD card after a Finish of 0 drops its ticket"
 need_after $GR '            ticket_left = !DropLeftTicket(c, in, g, form, "install not on the SD card: the ticket it left dropped");' '            took = Took::Failed;' "DPAPP-2j: ... and is no refusal of the form"
 need_line $GRT '    TestSdErrors2j();' "DPAPP-2j: the test of the errors of the SD card runs"
 need_line $GRT '        {static_cast<RunResult>(0xC8804478u), kErrSdIo, "an error of the SD card"},   // FS 120 (not found)' "DPAPP-2j: ... with FS's errors"
 # R-A: the form M3c1 made, jumped to; the system form never installed nor jumped to
 need_line $GS2H '    return form == kFormDlpChild || form == kFormApplication;' "DPAPP-2j: Jumpable: M3c1 and the old form, never the system form"
-need_line $GS2H 'constexpr u8 kComposerVersion = 4;' "DPAPP-2j: every child of before is to update"
-need_line ConfigApp/source/dlp_guest.cpp '    return form == kFormSystem ? "system (build 2h)" : (form == kFormDlpChild ? "hidden, M3c1" : "old");' "DPAPP-2j: the forms' names in the log"
-need_line $GR '                              before.form == kFormSystem ? "old form removed (the system form of the build 2h)" : "old form removed (HOME showed it)");' "DPAPP-2j: the old form's removal says which"
+need_line $GS2H 'constexpr u8 kComposerVersion = 6;' "DPAPP-visible-2: every child of before - composer 5 too - is to update"
+need_line ConfigApp/source/dlp_guest.cpp '    return form == kFormSystem ? "system (build 2h)" : (form == kFormDlpChild ? "hidden, M3c1 (builds before)" : "application, listed in HOME");' "DPAPP-visible: the forms' names in the log"
+need_line $GR '                              before.form == kFormSystem ? "old form removed (the system form of the build 2h)" : "old form removed (M3c1, the two ids of the builds before)");' "DPAPP-2j: the old form's removal says which"
 # R-A: the closed game of M3c1 freed - pm:app opened in ONE file of the app, never in the plugin, for the command 12 alone
 [ "$(grep -r -l -F '"pm:app"' ConfigApp/source Sources Includes | tr '\n' ' ')" = "$ZF " ] || fail "DPAPP-2j: pm:app is opened somewhere else than $ZF"
 ! grep -r -n -E 'PMAPP_|pmAppInit|pmapp\.h' ConfigApp/source Sources Includes || fail "DPAPP-2j: libctru's pm:app is used (only $ZF's one raw command 12)"
@@ -8413,17 +8911,26 @@ need_line $ZF '        s.refs_after = s.h != 0 && R_SUCCEEDED(svcGetHandleInfo(&
 need_line $ZF '        if (left.empty() || !wait || NowMs() - r0 >= kRecheckMaxMs) { // (DPAPP-2j-rev: no reference given back - one look only)' "DPAPP-2j-rev: no wait when pm gave nothing back"
 order_in "$ZF FreeKey" "$(region $ZF 'void FreeKey(u64 key, u32 self, bool emulator, std::vector<std::string>& lines) {' '}')" '        wait = wait || zombie_plan::WaitAfterUnregister(s.refs_others, s.refs_after);' '    CloseAll(seen);    // (our references gone: the kernel frees a process nobody else holds)' "DPAPP-2j-rev: the references read before our handles are closed"
 need_line $ZP '    return before_others < 0 || after_others < 0 || after_others < before_others;' "DPAPP-2j-rev: the wait only when a reference was given back (or a count not read)"
-# 3. the closed game of the guest is freed at the start of 3DS Link only: said before the jump
-need_line $JP '                         "The game starts when the host starts; nothing is downloaded. When you close it, open 3DS Link before another game: it frees "' "DPAPP-2j-rev: the Join says to open 3DS Link before another game"
+# 3. the closed game of the guest is freed at the start of 3DS Link only: said before the jump. 12/12: only what is true of BOTH forms of the child - a child made by 1.1.4
+#    keeps its memory when it closes, one made by 1.1.5 leaves none (F-2, 7/12) - so the Join no longer tells everybody to open 3DS Link before every other game
+need_line $JP '                         "The game starts when the host starts; nothing is downloaded. If another game fails to start after it, open 3DS Link once "' "DPAPP-2j-rev (12/12): the Join says to open 3DS Link once if another game fails to start"
+need_line $JP '                         "(it frees what a child made by 1.1.4 keeps).",' "... and that it is a child made by 1.1.4 that keeps the memory (the two cards fit their 3 lines at 354 px: the same words as the host's card, 58 columns)"
+need_line $JP '                             "Its guest is on this console: nothing is downloaded. If another game fails to start after it, open 3DS Link once (it frees what a child made by 1.1.4 keeps).", 3); // (DPAPP-2j-rev, 12/12)' "the same on the card of a host that can be joined"
+! grep -q -F 'open 3DS Link before another game' $JP || fail "$JP tells everybody to open 3DS Link before another game again (a child made by 1.1.5 leaves nothing in memory, 12/12)"
+#
+# ---- 12/12: 3DS Link Delivery entered with the wireless already off offers A "Try again" (the user switches it on); the page said so and offered only Back
+need_line ConfigApp/source/dlp_text.hpp '    return f == Failure::BadChild || f == Failure::Wireless || (f == Failure::Prepare && prep_can_retry);' "12/12: a wireless that was off when the page opened is a failure the user can change: A tries again"
+need_line ConfigApp/source/pages_dlp.cpp '        return dlp::FailureCanTryAgain(failure_, prep_can_retry_);' "... and the page asks that function, not its own list"
+need ConfigApp/source/dlp_text.hpp 'It is the switch on the side of the console. A tries again.' "... and the text of the failure says A tries again"
+need_line ConfigApp/source/pages_dlp.cpp '            if (failed_ && RetryOffered() && ((in.down & KEY_A) || Tapped(in, r.action))) {' "... A on such a failure tries again (the key asks RetryOffered())"
+need_line ConfigApp/source/pages_dlp.cpp '            if (RetryOffered()) {' "... and the footer says Try again for the same failures"
+# ---- (end of the 12/12 block) ----
+#
 # 4+7. Titles Delivery: the application form of the band is never refused by its id alone (a homebrew of the SD card may have it): the record says
 need_order ConfigApp/titleshare_host/recv_filter.h '    if(dl_is_prepared_of_sold(tid)) {' '    if(high != 0x00040000u && high != 0x00040002u && high != 0x0004000Eu && high != 0x0004008Cu) {' "DPAPP-2j-rev: a guest's form said as a guest before 'not of the SD card'"
 ! tr -d '\r' < ConfigApp/titleshare_host/recv_filter.h | grep -q -F 'if(high != 0x00040000u && high != 0x00040001u && high != 0x00040010u) {' || fail "DPAPP-2j-rev: the application form of the band refused by its id again (a quarter of the homebrew of the SD card)"
 need_line $GST '    CHECK(homebrew_sent == 0x8000 - 1); // (every unique id of the band but 3DS Link'"'"'s)' "DPAPP-2j-rev: every homebrew of the band is sent but 3DS Link"
 # 5. the Update of a guest HOME shows, refused: the old guest stays, said as it is (kErrShownInHome), never "not installed"
-need_line $GR '        if (!kFallbackToApplicationForm && OldFormStays(undo, fs)) {' "DPAPP-2j-rev: a refused Update of the old form says the old guest stays"
-need_after $GR '        if (!kFallbackToApplicationForm && OldFormStays(undo, fs)) {' '            UndoLeft(undo, g, form, ticket_left);' "DPAPP-2j-rev: ... its record put back"
-need_line $GR '            return kErrShownInHome;' "DPAPP-2j-rev: ... and said with kErrShownInHome"
-need_line $GR '    return before != nullptr && before->state == GuestState::Installed && before->form == kFormApplication && fs.at[kFormApplication] == Presence::Present;' "DPAPP-2j-rev: only an Installed guest of the old form AM lists"
 # 6. Azahar: its one ID0 folder (it does not answer FSUSER_GetSdmcCtrRootPath); a console never guesses
 need_line $GA '    return v != 0 ? Id0OfSdCard("sdmc:/Nintendo 3DS") : std::string();' "DPAPP-2j-rev: the ID0 from the card's folder on an emulator only (DPAPP-2k: v != 0 - Azahar writes 2)"
 need_line $GA '        return Id0OnEmulator();' "DPAPP-2j-rev: ... when the system does not answer"
@@ -8629,6 +9136,437 @@ sg=$(nandx_where 'fs_add_seed\(')
 order_in "ConfigApp/titleshare/source/amsink.c ts_am_finish" "$(region ConfigApp/titleshare/source/amsink.c 'Result ts_am_finish(Handle h, const ts_title* t) {' '}')" '    Result r = AM_FinishCiaInstall(h);' '        return fs_add_seed(t->tid, t->seed);' "NAND-exception: the seed only after AM finished the install"
 sg=$(nandx_where 'ts_am_finish\(')
 [ "$sg" = "ConfigApp/titleshare/source/amsink.c:1 ConfigApp/titleshare/source/receiver.c:1 ConfigApp/titleshare/source/amsink.h:1 " ] || fail "NAND-exception: ts_am_finish is called in '$sg', expected once, in receiver.c"
+
+# ---- DPAPP-visible (2026-11-23): the child HOME lists. ONE id (the application form), the SMDH of the marked child (names "[Child] <game>", the band CHILD,
+#      the visible flag ON), the version of the title raised by the composer's count, a refusal of AM that is a refusal (no other form to fall to).
+GSMDH=ConfigApp/source/dlp_guest_smdh.hpp
+GSH=ConfigApp/source/dlp_guest_store.hpp
+need_line $GSMDH 'constexpr char kTagText[] = "[Child] ";' "DPAPP-visible: the short name of the child begins with the tag [Child] (a child that is told from its game at a glance)"
+need_line $GSMDH 'constexpr char kPublisher[] = "3DS Link";' "DPAPP-visible: the publisher of the child is 3DS Link"
+need_line $GSMDH 'constexpr char kPhraseEn[] = "Open with 3DS Link";' "DPAPP-visible: the long description is a short phrase that says where the child is started from (36 units at most: HOME's top screen shows 37-38 a line)"
+need_line $GSMDH 'constexpr u32 kLineMax = 36;' "DPAPP-visible: a line of the long text - the name, the phrase - is 36 UTF-16 units at most"
+need_line $GSMDH 'constexpr char kPhraseIt[] = "Avvialo con 3DS Link";' "DPAPP-visible: ... in Italian for the Italian language"
+need_line $GSMDH '    PutLe32(out + kFlagsAt, Le32(source + kFlagsAt) | kFlagVisible);' "DPAPP-visible: the flag of the child is visible ON (listed in HOME) and every other bit is the child's own"
+need $GSMDH 'constexpr u16 kBandColor = Rgb565(255, 128, 0);' "DPAPP-visible: the band of the icons is a strong orange"
+need $GSMDH 'constexpr u32 kLargeBandTop = 37, kLargeLettersX = 9, kLargeLettersY = 39;' "DPAPP-visible: the band and the word CHILD on the large icon"
+need $GSMDH 'constexpr u32 kSmallBandTop = 17, kSmallLettersX = 2, kSmallLettersY = 18;' "DPAPP-visible: ... and on the small one"
+need_line $GSMDH '    return (x & 1u) | ((y & 1u) << 1) | ((x & 2u) << 1) | ((y & 2u) << 2) | ((x & 4u) << 2) | ((y & 4u) << 3);' "DPAPP-visible: the pixels of an icon are in Morton order inside a tile of 8x8"
+need_line $GSMDH '    return (((y >> 3) * (side >> 3) + (x >> 3)) * 64u + Morton(x & 7u, y & 7u)) * 2u;' "DPAPP-visible: ... the tiles left to right, top to bottom, two bytes a pixel"
+need_line $GSMDH '    u32 keep = Trim(name, n, kShortUnits - 1 - at);' "DPAPP-visible: the short title keeps 63 units (the tag and at most 55 of the name)"
+need_line $GSMDH '    keep = Trim(name, n, kLineMax);' "DPAPP-visible: in the long title the name line is cut to the line of HOME's top screen, the phrase is whole"
+need_line $GSMDH '    if (n > 0 && s[n - 1] >= 0xD800 && s[n - 1] <= 0xDBFF) {' "DPAPP-visible: a cut never splits a pair of surrogates"
+need $GSMDH 'if (source == nullptr || out == nullptr || out == source || std::memcmp(source, "SMDH", 4) != 0) {' "DPAPP-visible: only an SMDH is made into a child's, never over itself"
+need $GSMDH 'for (u32 lang = 0; lang < kLanguages; ++lang) {' "DPAPP-visible: the names are written in every one of the sixteen languages"
+need_line $GL '    list->AddRegion(icon_place.at, kSmdhSize, smdh_out);' "DPAPP-visible: the icon of the ExeFS becomes the SMDH of the marked child (a region of the patches)"
+MP=$(region $GL 'inline NcchWhy MarkPatches(const u8 ncch_head[0x200]' '}')
+order_in "$GL MarkPatches" "$MP" '    const NcchWhy checked = CheckIcon(' '    list->AddRegion(icon_place.at, kSmdhSize, smdh_out);' "DPAPP-visible: the icon and the hashes are checked before anything is changed"
+order_in "$GL MarkPatches" "$MP" '    list->AddRegion(icon_place.at, kSmdhSize, smdh_out);' '    ShaPatched(icon, icon_place.at, kSmdhSize, *list, h);' "DPAPP-visible: the region is in before the icon is hashed (the hash is of the SMDH the child will have)"
+need_after $GL '        if (nr >= 2 || len == 0 || data == nullptr) {' '            lost = true;' "DPAPP-visible: a refused region is said (lost), as a refused change is"
+need $GP 'it.old_form ? "Made by an older 3DS Link: update it' "DPAPP-visible: the sheet of a to-update guest says an older 3DS Link made it"
+order_in "$GL MarkPatches" "$MP" '    list->AddRegion(icon_place.at, kSmdhSize, smdh_out);' '    list->Add(icon_place.hash_at, h, 32);' "DPAPP-visible: the icon's SHA-256 in the ExeFS header is made after the region is in"
+order_in "$GL MarkPatches" "$MP" '    list->Add(icon_place.hash_at, h, 32);' '    list->Add(0x1C0, h, 32);' "DPAPP-visible: ... and the ExeFS's at 0x1C0 after that"
+[ "$(tr -d '\r' < $GL | grep -c -F 'CheckIcon(ncch_head, exefs_at, hashed, hashed_size, icon_place, icon);')" = "2" ] || fail "$GL: the marked and the hidden child are both checked by CheckIcon before anything is changed"
+need_line $GL 'enum Variant : u8 { kVisible = 0, kHide = 1, kFixCrr = 2, kMark = 4 };' "DPAPP-visible: the variants of the composer: kMark is the one the app makes"
+need_line $GL 'constexpr u32 kTicketKeyAt = 0x7F, kTicketTidAt = 0x9C, kTicketVersionAt = 0xA6, kTicketIndexAt = 0xB1;' "DPAPP-visible: the ticket's version is at 0xA6 of its body"
+need $GL 'StoreBe16(t + tmd.body + kTmdVersionAt, static_cast<u16>(tmd.version + version_add));' "DPAPP-visible: the TMD's version is raised by the composer's count"
+need $GL 'StoreBe16(tv, static_cast<u16>(LoadBe16(tv) + version_add));' "DPAPP-visible: ... and the ticket's with it"
+need_line ConfigApp/source/dlp_guest_compose.cpp '    MakeMeta(out->meta, lay.meta, hide, mark ? out->smdh : nullptr);' "DPAPP-visible: the meta block of the CIA carries the same SMDH as the ExeFS's icon"
+need_line ConfigApp/source/dlp_guest_compose.cpp '    if (hide || mark) {' "DPAPP-visible: the icon is looked at for the marked child as for the hidden one"
+need ConfigApp/source/dlp_guest_compose.cpp 'mark ? MarkPatches(ncch_head, plan.exefs_at, hashed, static_cast<std::size_t>(plan.exefs_hash_size), icon, icon_bytes, &patches,' "DPAPP-visible: the marked child gets MarkPatches"
+need_line ConfigApp/source/dlp_guest_compose.cpp '    out->am_version = static_cast<u16>(tmd.version + in.version_add);' "DPAPP-visible: Composed says the version the title is made at"
+need_line ConfigApp/source/dlp_guest_compose.cpp '    if (static_cast<u32>(tmd.version) + in.version_add > 0xFFFFu) {' "DPAPP-visible: a version that cannot be raised is refused, never wrapped"
+need_line $GSH 'constexpr u8 kVisibleSince = 5;' "DPAPP-visible: the composer from which the child is the visible one"
+need_line $GSH '    return composer >= kVisibleSince ? static_cast<u16>(composer - kVisibleSince + 1) : static_cast<u16>(0);' "DPAPP-visible: the raise of the version is the count of the composer since 5"
+need_after $GSH 'inline u16 AmVersionOf(const Guest& g) {' '    return g.am_version_known ? g.am_version : g.child_version;' "DPAPP-visible: the version AM lists the title at is the record's am_version, or the child's own for a record of the builds before"
+need $GS 'if (g.am_version_known) {' "DPAPP-visible: the record says the version AM lists, only when it is known"
+need $GS 'SetAmVersion(g, static_cast<u16>(n));' "DPAPP-visible: ... and reads it back"
+need $GS 'g.child_version = OriginalVersion(version, kComposerVersion);' "DPAPP-visible: KeepNew names the child's own version (the raise taken off)"
+need $GS 'g.child_version = OwnVersionListed(g, g.prev_other_version);' "DPAPP-visible: RevertOther names the old child's own version (the record's, when it already says the version AM lists)"
+need $GR '    SetAmVersion(g, made.am_version);' "DPAPP-visible: the record of a child made says the version AM lists"
+need_line $GR '    if (now != Presence::Present || version != made.am_version) {' "DPAPP-visible: the install is checked against the version made, not the child's own"
+need_line $GR '    const u8 form = kPreparedForm;' "DPAPP-visible: the child is made in the one form (no fallback, no memo)"
+need $GR '!IsOwnOrRaised(s->child_version, version)' "DPAPP-visible: Adopt takes a title at the child's own version or at the raise"
+need $GD 'IsOwnOrRaised(s.child_version, s.prepared_version)' "DPAPP-visible: ... and the decision to adopt says the same"
+need $GL 'icon could not be prepared, so it was not installed.' "DPAPP-visible: kErrCannotHide says the icon, not a hidden child"
+[ "$(grep -rn -w 'kErrShownInHome' ConfigApp/source | grep -v 'dlp_guest_logic.hpp' | wc -l)" = "0" ] || fail "DPAPP-visible: kErrShownInHome is used again (no build makes the black icon of the fallback)"
+need $GT 'static void TestSmdh() {' "DPAPP-visible: the SMDH of the marked child is held byte by byte (pure)"
+need $GT 'static void TestMark() {' "DPAPP-visible: the composer's kMark is held (made-up children, every chunking)"
+need_line $GT '    TestSmdh();' "... and run"
+need_line $GT '    TestMark();' "... and run"
+need_line $GT '    CHECK(kDefaultVariant == kMark);' "DPAPP-visible: the default variant is the marked child"
+need $GT 'CHECK_EQ(Le32(out.data() + kFlagsAt), 0x145u);' "DPAPP-visible: the flags of the marked child keep every bit and turn the visible one on"
+need $GT 'CHECK_EQ(white_large, bits5);' "DPAPP-visible: the letters of the band are the ones of the font, bit by bit"
+need $GT 'CHECK(std::memcmp(c.data() + m.icon_at, expected_smdh.data(), 0x36C0) == 0);' "DPAPP-visible: the ExeFS's icon of the composed child IS smdh::BuildChild of the child's own"
+need $GST 'static void TestAmVersion() {' "DPAPP-visible: the version AM lists is held (record, decision, adoption)"
+need_line $GST '    TestAmVersion();' "... and run"
+need $GRT 'static_assert(kHiddenForm == kFormApplication' "DPAPP-visible: the tests of the worker make the application form"
+need $GRT 'CHECK(tmd.version == own + VersionAdd(kComposerVersion) && g.am_version_known && g.am_version == tmd.version && AmVersionOf(g) == tmd.version);' "DPAPP-visible: the child made says its version raised, in the TMD, the record and what AM lists"
+need $GRT 'updated IN PLACE' "DPAPP-visible: a black child of the builds before is updated in place"
+[ -f analysis/figlio-visibile-2026-11-23/verifiche/dump_figlio.cpp ] || [ ! -d analysis ] || fail "DPAPP-visible: the program that writes the marked child for the independent reading is gone"
+
+# ---- 1.1.5: the summary of the first start (Continue) never asks "Plugin update in progress": the pass over the games is the app's own work and goes on (no CancelRefreshes there)
+need ConfigApp/source/ui.hpp 'virtual bool AsksBeforeLeavingDuringPluginPass() const {' "1.1.5: a page can say that START does not ask during the pass over the games (default: it asks)"
+need_after ConfigApp/source/ui.hpp 'virtual bool AsksBeforeLeavingDuringPluginPass() const {' '        return true;' "1.1.5: ... every page asks but the summary of the first start"
+need ConfigApp/source/ui.cpp 'PendingCount() > 0 && AsksBeforeLeavingDuringPluginPass()) {' "1.1.5: the question of the pass over the games is put only by a page that asks"
+need_after ConfigApp/source/pages_check.cpp 'bool AsksBeforeLeavingDuringPluginPass() const override {' '        return !summary_;' "1.1.5: the summary of the first start (Continue) does not ask; the Installation check of the menu does"
+[ "$(grep -rn -F 'CancelRefreshes();' ConfigApp/source | grep -v 'copyworker.hpp' | wc -l)" = "1" ] || fail "1.1.5: the looks of the pass over the games are cancelled somewhere else than by the Leave of the question (Continue of the first start never cancels them)"
+
+# ---- 1.1.5 (the console's 2026-11-23): an Update at the very version the child has (AM refuses it at the first byte, 0xC8E083FC), the Result of AM on the page, what the page says
+#      of a child that FBI took away (not prepared, not "to update", not "ready")
+need_line ConfigApp/source/dlp_guest_run.cpp '    if (rc == kErrInstall && sent.end == 0 && IsAlreadyThereRefusal(static_cast<u32>(sent.last)) && over_ours) {' "1.1.5: the first write refused over OUR child, at any version (DPAPP-visible-3: the console refuses a higher one too), and ONLY by AM's own refusal (never an error of the SD card, a full card, AM busy): only then the old child goes first"
+need_line ConfigApp/source/dlp_guest_logic.hpp '    return ResultModule(rc) == kModuleAm && ResultDescription(rc) == kDescAlreadyThere;' "1.1.5: AM's refusal of the same version is module AM, description 1020 (0xC8E083FC)"
+need_line ConfigApp/source/dlp_guest_logic.hpp 'constexpr u32 kDescAlreadyThere = 1020;' "1.1.5: ... description 1020"
+need ConfigApp/source/dlp_guest_run.cpp 'c.Step("install refused at the first byte over a title that is there: the old child goes first", am, static_cast<RunResult>(at_version));' "1.1.5: ... and the log says it"
+need_line ConfigApp/source/dlp_guest_run.cpp '    g_last_am_result = static_cast<u32>(result);' "1.1.5: the Result of AM a failed install gave is kept for the page"
+need ConfigApp/source/dlp_guest_run.cpp 'n->am_result = g_last_am_result;' "1.1.5: ... and handed to the job's note"
+need ConfigApp/source/pages_dlpguest.cpp '(e.note.am_result != 0 ? Fmt(" (AM 0x%08lX)"' "1.1.5: the page says the Result of AM (the error 315 shows its number)"
+need ConfigApp/source/dlp_guest_reconcile.hpp 'if (s.guest->state == GuestState::Installed && s.am_known && !s.prepared_installed) {' "1.1.5: a record whose child AM does not list is not On, not to update"
+need ConfigApp/source/dlp_guest_reconcile.hpp 'return s.present ? Shown::Off : Shown::Hidden;' "1.1.5: ... Off (not prepared) for a game that is there, not listed for a game that is not (the counters say 0 for both)"
+need_after ConfigApp/source/dlp_guest_reconcile.hpp 'inline bool CountsAsReady(const Guest& g, bool owned, Presence at) {' '    return g.state == GuestState::Installed && owned && at != Presence::Absent;' "1.1.5: a game is ready only when AM still lists its child"
+need_line ConfigApp/source/pages_main.cpp '        return dlpguest::ReadyGuests(); // (1.1.5: only the children AM still lists: one deleted with FBI leaves its record and is not "ready")' "1.1.5: the main page counts the children AM lists"
+need_line ConfigApp/source/pages_dlpguest.cpp '    return dlpguest::ReadyGuests(); // (1.1.5: a record whose title AM does not list - deleted with FBI - is not an enabled game)' "1.1.5: Enable games counts the same"
+need_line ConfigApp/source/pages_dlpguest.cpp '        return dlpguest::CountsAsReady(c.guest, c.owned, c.at);' "1.1.5: the row of a game is On only when AM lists its child"
+need_after ConfigApp/source/dlp_guest.cpp 'int ReadyGuests() {' '    // (the screen' "1.1.5: ReadyGuests is called by the screen's thread: it does not ask AM while a run is on"
+need ConfigApp/source/dlp_guest.cpp '    if (busy && last.load() >= 0) {' "1.1.5: ... the last count stands while the worker installs"
+need ConfigApp/source/dlp_guest.cpp '    const bool listed = !busy && ListSdTitles(&sd);' "1.1.5: ... and with no count yet the records alone (no AM)"
+need ConfigApp/source/dlp_guest.cpp '    if (!busy) {' "1.1.5: ... a count made without AM is never kept as the last one"
+need ConfigApp/source/dlp_guest.cpp 'n += CountsAsReady(g, IsOwnedGuestTid(g.prepared), listed ? PresenceIn(&sd, g.prepared, g.form, &version) : Presence::Unknown) ? 1 : 0;' "1.1.5: ... and counts by CountsAsReady"
+need Tests/settings_test/dlp_guest_run_test.cpp 'bool refuse_over = false;' "1.1.5: the fake of AM can refuse the same version at the first write, as the console does"
+need Tests/settings_test/dlp_guest_run_test.cpp 'CHECK(!CountsAsReady(installed, true, Presence::Absent)' "1.1.5: the test holds the counters"
+
+# ---- 1.1.5, the review of the delivery: the note "made by an older 3DS Link" is for the guests of an older app only; the tests of the first-byte refusal and of the raised revert
+need_line ConfigApp/source/pages_dlpguest.cpp '                    it.old_form = guest.state == dlpguest::GuestState::Installed && dlpguest::MadeByOlderApp(guest);' "1.1.5: the sheet says an older 3DS Link made a guest only when it did (not the adopted new form)"
+need_after ConfigApp/source/dlp_guest_store.hpp 'inline bool MadeByOlderApp(const Guest& g) {' '    const bool new_form = g.form == kFormApplication && g.am_version_known' "1.1.5: the new form is told by its form and its version at the raise"
+need_line ConfigApp/source/dlp_guest_store.hpp '    return g.composer < kComposerVersion && !new_form;' "1.1.5: ... an older composer and not the new form"
+need_line ConfigApp/source/dlp_guest_store.hpp '    return AmVersionOf(g) == listed ? g.child_version : OriginalVersion(listed, g.composer);' "1.1.5: a record that says the version AM lists keeps its child_version (composer 0 at a raised version)"
+need Tests/settings_test/dlp_guest_run_test.cpp 'the old child goes first ONLY for AM' "1.1.5: the test holds that an SD error, a full card, AM busy at the first byte delete nothing"
+need Tests/settings_test/dlp_guest_store_test.cpp 'static void TestRevertRaised() {' "1.1.5: the test of the revert over a raised child"
+need_line Tests/settings_test/dlp_guest_store_test.cpp '    TestRevertRaised();' "... and run"
+
+# ---- DPAPP-visible-2 (2026-11-23, after the console test of the build 9fd0c381): the description of the child fits HOME's top screen (36 units a line); 3DS Link's banner is in the
+#      ExeFS of every child the composer makes; the composer is 6 (a child of 5 is to update, at a version higher by two); Adopt takes a title at the raise of any composer that makes children visible
+GLB=ConfigApp/source/dlp_guest_logic.hpp
+GCB=ConfigApp/source/dlp_guest_compose.cpp
+GRB=ConfigApp/source/dlp_guest_run.cpp
+GSB=ConfigApp/source/dlp_guest_store.hpp
+# the banner: what it is, how much room, where it goes
+need_line $GLB 'constexpr u32 kBannerMax = 0x80000;' "DPAPP-visible-2: a banner larger than 512 KB is not one of ours (the app's is 159,876 bytes)"
+need $GLB 'constexpr u32 kExefsAlign = 0x200;' "DPAPP-visible-2: an ExeFS file starts at a multiple of 0x200"
+need $GLB 'constexpr u32 kRomfsAlign = 0x1000;' "DPAPP-visible-2: the banner's room is a whole number of 0x1000, so the RomFS stays in its alignment"
+need_line $GLB '    if (banner_size > kBannerMax || std::memcmp(banner, "CBMD", 4) != 0 || plan.exefs_size < 0x200) {' "DPAPP-visible-2: only a CBMD of a sane size is put in the ExeFS"
+need $GLB 'if (std::memcmp(e, "banner\0\0", 8) == 0) {' "DPAPP-visible-2: a child that has a banner keeps it"
+need_line $GLB '        if (e[0] == 0) {' "DPAPP-visible-2: the banner takes the first free entry of the ExeFS header"
+need_line $GLB '    if (slot < 0 || last_end > data_size || !before(0x190, 0x194) || !before(0x198, 0x19C) || (plan.romfs_size != 0 && plan.romfs_at < at)) {' "DPAPP-visible-2: no free entry, a file past the ExeFS, a plain region or a logo after it, a RomFS before its end: no banner (never a child that breaks)"
+need_line $GLB '    const u64 delta = (room + kRomfsAlign - 1) & ~static_cast<u64>(kRomfsAlign - 1);' "DPAPP-visible-2: what moves after the ExeFS moves by the banner's room rounded up to 0x1000"
+need_line $GLB '    if (content_size + delta > 0xFFFFFFFFull || data_size > 0xFFFFFFFFull) {' "DPAPP-visible-2: a content that would pass 4 GiB takes no banner"
+need_line $GLB '    bp.rel_off = static_cast<u32>(data_size);' "DPAPP-visible-2: the banner is the last file of the ExeFS: its offset is the end of the ExeFS's data"
+need_line $GLB '    bp.units_total = static_cast<u32>((content_size + delta) / kMediaUnit);' "DPAPP-visible-2: the NCCH header's size (0x104) grows by the room"
+need_line $GLB '    bp.units_exefs = static_cast<u32>((plan.exefs_size + room) / kMediaUnit);' "DPAPP-visible-2: the ExeFS (0x1A4) grows by the banner's room in media units"
+need_line $GLB '    bp.units_romfs = bp.has_romfs ? static_cast<u32>((plan.romfs_at + delta) / kMediaUnit) : 0;' "DPAPP-visible-2: the RomFS (0x1B0) starts where it was plus the room"
+need_line $GLB '    list->Add(exefs_at + 16u * bp.slot, entry, 16);' "DPAPP-visible-2: the new entry of the ExeFS header"
+need_line $GLB '    list->Add(exefs_at + 0xC0 + (9u - bp.slot) * 32u, bp.hash, 32);' "DPAPP-visible-2: ... and its SHA-256, where the header keeps the hash of that entry (the last first)"
+need_line $GLB '    list->Add(0x104, w, 4);' "DPAPP-visible-2: the NCCH size is made again"
+need_line $GLB '    list->Add(0x1A4, w, 4);' "DPAPP-visible-2: ... the ExeFS size"
+need_line $GLB '        list->Add(0x1B0, w, 4);' "DPAPP-visible-2: ... the RomFS offset (only when there is a RomFS)"
+need_line $GLB '    Patch p[24];' "DPAPP-visible-2: the list of changes holds the banner's five besides the others"
+need_line $GLB '        if (n >= 24 || len == 0 || len > 32) {' "DPAPP-visible-2: ... and says it when it is full"
+MPB=$(region $GLB 'inline NcchWhy MarkPatches(const u8 ncch_head[0x200]' '}')
+order_in "$GLB MarkPatches" "$MPB" '        BannerPatches(*banner, exefs_at, list);' '    list->Add(0x1C0, h, 32);' "DPAPP-visible-2: the banner's entry and hash are in the ExeFS header BEFORE the header is hashed for 0x1C0"
+need_line $GLB '        StoreLe64(front + 0x18, lay.content + content_add);' "DPAPP-visible-2: the CIA header's content size says the content is longer"
+need_line $GLB '        StoreBe64(t + tmd.chunk_at + 8, tmd.size + content_add);' "DPAPP-visible-2: ... and the TMD's chunk size"
+# the composer: the banner is looked for once the ExeFS has been read, in the stream it is put where the ExeFS ends, the hash and the work file have it
+need_line $GCB '            PlanBanner(ncch_head, hashed, plan, lay.content, in.banner, in.banner_size, &banner);' "DPAPP-visible-2: the banner is planned from the plain ExeFS header the composer has read (only for the marked child)"
+need_line $GCB '        if (add_banner && !inserted && off == banner.at) {' "DPAPP-visible-2: the banner is written when the stream reaches the end of the ExeFS"
+need $GCB 'const u64 stop = add_banner && !inserted ? banner.at : lay.content;' "DPAPP-visible-2: a chunk of the stream never crosses the place of the banner"
+need_line $GCB '            shift = banner.delta;' "DPAPP-visible-2: what comes after the banner is written further by its room"
+need_line $GCB '        if (!in.temp(in.tctx, off + shift, in.buf, n)) {' "DPAPP-visible-2: ... in the work file"
+need_line $GCB '    if (add_banner && !inserted) {' "DPAPP-visible-2: a content whose ExeFS ends it takes the banner after the stream"
+need_line $GCB '        sha256_update(fresh, in.buf, n);' "DPAPP-visible-2: the banner is in the SHA-256 of the new content (the TMD's)"
+need_line $GCB '        if (!in.temp(in.tctx, out_at + done, in.buf, n)) {' "DPAPP-visible-2: the banner is in the work file, in order"
+need_line $GCB '            in.buf[i] = at < bp.size ? bp.data[at] : 0;' "DPAPP-visible-2: the banner, then zeros to the end of its room"
+need_line $GCB '    const u64 grown = add_banner ? banner.delta : 0;' "DPAPP-visible-2: the content grows by the banner's room only when the banner was put"
+need_line $GCB '    if (!MakeFront(out->front, lay, out->tik, tmd, in.am_title != 0 ? in.am_title : in.prepared, out->new_hash, in.version_add, grown)) {' "DPAPP-visible-2: the front says the new size of the content"
+need_line $GCB '    lay.content += grown;' "DPAPP-visible-2: the layout that is emitted has the longer content ..."
+need_line $GCB '    lay.meta_at = lay.content_at + Align64(lay.content);' "DPAPP-visible-2: ... the meta block after it ..."
+need_line $GCB '    lay.total = lay.meta_at + lay.meta;' "DPAPP-visible-2: ... and the CIA's length"
+need_order $GCB 'if (!in.read(in.rctx, in.cia_at + lay.meta_at, out->meta, lay.meta)) {' '    lay.content += grown;' "DPAPP-visible-2: the meta block is read at ITS place in the source CIA, before the layout grows"
+# the worker: the banner is what the app carries, the sizes the install says are the new CIA's
+need $GRB '    ci.banner = in.banner;' "DPAPP-visible-2: the worker gives the composer 3DS Link's banner"
+need_line $GRB '    ci.banner_size = static_cast<u32>(in.banner_size);' "DPAPP-visible-2: ... and its size"
+need $GRB 'NoteFault(c, "install write", am, sent.last, sent.end, made.lay.total);' "DPAPP-visible-2: AM's Result is said against the length of the CIA that was made, not the source's"
+need $GRB 'c.Step(made.banner == BannerState::Added ? "banner put in the ExeFS"' "DPAPP-visible-2: the log says what became of the banner"
+need ConfigApp/source/dlp_guest.cpp '#include "banner_bin.h"' "DPAPP-visible-2: the banner is the resource data/banner.bin of the app"
+need_line ConfigApp/source/dlp_guest.cpp '    in.banner = banner_bin;' "DPAPP-visible-2: the run carries it to the composer"
+need_line ConfigApp/source/dlp_guest.cpp '    in.banner_size = banner_bin_size;' "DPAPP-visible-2: ... with its size"
+need ../DlpLink/tools/build_all.sh 'docker_run . bash DlpLink/tools/make_banner.sh' "DPAPP-visible-2: the build makes the banner (bannertool, as the CIA of the app does) before the app"
+need ../DlpLink/tools/build_all.sh 'cp DlpLink/out/banner.bnr AzaharLink/ConfigApp/data/banner.bin' "DPAPP-visible-2: ... and puts it among the app's resources"
+need ../DlpLink/tools/build_all.sh 'cmp DlpLink/out/banner.bnr AzaharLink/ConfigApp/data/banner.bin' "DPAPP-visible-2: the banner of the children is the one of the app's CIA, byte for byte (checked after the CIA is made)"
+need ../DlpLink/tools/make_banner.sh '"$BANNERTOOL" makebanner -i "$BANNER_DIR/banner.png" -a "$BANNER_DIR/jingle.wav" -o "$OUT/banner.bnr"' "DPAPP-visible-2: the same bannertool call, the same files, as make_3dslink_cia.sh"
+need ../DlpLink/tools/make_3dslink_cia.sh '"$BANNERTOOL" makebanner -i "$BANNER_DIR/banner.png" -a "$BANNER_DIR/jingle.wav" -o "$OUT/banner.bnr"' "DPAPP-visible-2: ... which the CIA of the app makes"
+if [ -f ConfigApp/data/banner.bin ]; then
+  [ "$(head -c 4 ConfigApp/data/banner.bin)" = "CBMD" ] || fail "ConfigApp/data/banner.bin is not a banner (no CBMD): DlpLink/tools/build_all.sh makes it"
+  [ ! -f ../DlpLink/out/banner.bnr ] || cmp -s ConfigApp/data/banner.bin ../DlpLink/out/banner.bnr || fail "ConfigApp/data/banner.bin is not the banner of the app's CIA (DlpLink/out/banner.bnr): DlpLink/tools/build_all.sh makes it"
+fi
+# the tests that hold it
+need $GT 'static void TestBanner() {' "DPAPP-visible-2: the test of the banner in the ExeFS (the child of the generator, no RomFS, method 1, a banner of its own, PlanBanner on headers that are not makerom's)"
+need_line $GT '    TestBanner();' "... and run"
+need $GT 'CheckExefsWhole(c1, &names);' "DPAPP-visible-2: the ExeFS is read as the format says (every file aligned, whole, its hash holds, the ExeFS ends where its last file does)"
+need $GT 'CHECK(r.banner == BannerState::Added && r.banner_delta == UpTo(UpTo(size, 0x200), 0x1000));' "DPAPP-visible-2: the test holds the room of every banner size"
+need $GT 'CHECK(!"the output depends on the chunk");' "DPAPP-visible-2: the output with the banner is the same at every chunk size"
+# the short description
+need $GT 'CHECK(lf <= 36 && longt.size() - lf - 1 <= 36);' "DPAPP-visible-2: the test holds every language: each line of the long text is 36 units at most"
+need $GT 'CHECK(longt.substr(lf + 1) == Ascii(lang == kItalian ? kPhraseIt : kPhraseEn));' "DPAPP-visible-2: ... Italian its phrase, every other language the English one"
+need $GT 'CHECK_EQ(Ascii(kPhraseEn).size(), 18);' "DPAPP-visible-2: the phrases are as short as the user asked"
+# Adopt: a title at the child's own version or raised by any composer that makes children visible
+need_line $GSB 'constexpr bool IsOwnOrRaised(u16 own, u16 listed) {' "DPAPP-visible-2: the titles Adopt may take: the child's own version, or the raise of composer 5 up to the composer of now"
+need_line $GSB '    return listed == own || (listed > own && static_cast<u32>(listed - own) <= VersionAdd(kComposerVersion));' "DPAPP-visible-2: ... and no other version"
+need $GRB '!IsOwnOrRaised(s->child_version, version)' "DPAPP-visible-2: Adopt takes a title at the raise of composer 5 or 6 (a child of the build 9fd0c381 whose record is lost)"
+need ConfigApp/source/dlp_guest_decide.hpp 'IsOwnOrRaised(s.child_version, s.prepared_version);' "DPAPP-visible-2: ... and the decision to adopt says the same"
+need ConfigApp/source/dlp_guest.cpp 'IsOwnOrRaised(c->child_version, version_of[x])' "DPAPP-visible-2: ... and the other form of a child with no record is ours at the same versions"
+need_line $GRB '    if (form == kFormApplication && raise >= 1 && raise <= 0xFFu - (kVisibleSince - 1)) {' "DPAPP-visible-2: an adopted title at the raise of 1 is composer 5 (to update), at 2 composer 6"
+# the note of a child of composer 5
+need_line ConfigApp/source/pages_dlpguest.cpp '                    it.home_form = it.old_form && guest.form == dlpguest::kFormApplication && guest.composer >= dlpguest::kVisibleSince;' "DPAPP-visible-2: a child of composer 5 (already in HOME as [Child]) says what it lacks, not what it has"
+need ConfigApp/source/pages_dlpguest.cpp 'update it for the 3DS Link banner and a shorter description in HOME.' "DPAPP-visible-2: the note of a child of composer 5 is true: the update gives it the banner and the short description"
+need Tests/settings_test/dlp_guest_run_test.cpp 'a child of composer 5 - the build 9fd0c381' "DPAPP-visible-2: the test of the update of a child of composer 5 (a higher version: no same-version recovery, one Begin, nothing deleted)"
+need Tests/settings_test/dlp_guest_store_test.cpp 'IsOwnOrRaised(1024, 1025) && IsOwnOrRaised(1024, 1026)' "DPAPP-visible-2: the test holds the titles Adopt takes"
+need_line Tests/settings_test/dlp_guest_store_test.cpp '    CHECK(Decide(s5) == Act::Prepare);' "DPAPP-visible-2: the test holds that a child of composer 5 is to update"
+need_line Tests/settings_test/dlp_guest_store_test.cpp '    CHECK(Decide(s6) == Act::Nothing);' "DPAPP-visible-2: ... and one of the composer of now is not"
+need_line $GLB '    const u64 room = (static_cast<u64>(banner_size) + kExefsAlign - 1) & ~static_cast<u64>(kExefsAlign - 1);' "DPAPP-visible-2: the banner's room is a whole number of media units"
+need_line $GLB "    u8 entry[16] = {'b', 'a', 'n', 'n', 'e', 'r', 0, 0};" "DPAPP-visible-2: the new entry is named banner"
+need_line $GLB '    StoreLe32(entry + 8, bp.rel_off);' "DPAPP-visible-2: ... its offset is where the ExeFS's data ended"
+need_line $GLB '    StoreLe32(entry + 12, bp.size);' "DPAPP-visible-2: ... its size is the banner's (not its room)"
+need_line $GLB '    if (banner != nullptr) {' "DPAPP-visible-2: MarkPatches puts the banner's changes in before the ExeFS header is hashed, when a banner is planned"
+need_line Tests/settings_test/dlp_guest_run_test.cpp '        CHECK(b.con.titles[kPrepared].first == own + 2);' "DPAPP-visible-2: the test holds that the update of a child of composer 5 is at the raise of 2"
+need Tests/settings_test/dlp_guest_run_test.cpp 'CHECK_EQ(lay.content, lay0.content + 0x3000);' "DPAPP-visible-2: the test holds that the worker's banner is in the child AM is given (the content longer by its room)"
+need Tests/settings_test/dlp_guest_run_test.cpp 'CHECK(b.con.StepAt("banner put in the ExeFS") >= 0 && none.con.StepAt("banner put in the ExeFS") < 0);' "DPAPP-visible-2: ... and that the log says it"
+
+# ---- DPAPP-visible-3 (2026-11-24, after the console test of the build b4881971): the Update of a child that is there (AM refuses ANY install over a title that is there: the
+#      old one goes as Remove does it, ticket included), the removals count the guests that are THERE, X "Remove" on a row to update, Y "Guide" only while boot9.bin is
+#      missing (and on the page of the options), the top screen of the Download Play pages says "Download Play" alone
+GRC=ConfigApp/source/dlp_guest_run.cpp
+GPC=ConfigApp/source/pages_dlpguest.cpp
+GRE=ConfigApp/source/dlp_guest_reconcile.hpp
+need_line $GRC '    const bool ticket_goes = drop_ticket && TicketMayGo(g, form, true);' "DPAPP-visible-3: the ticket of the old child goes with it when the install was refused over a title that is there - by the rule of Remove (TicketMayGo)"
+need_line $GRC '    if (ticket_goes && !DropLeftTicket(c, in, g, form, "install over a title that is there: the ticket left dropped")) {' "DPAPP-visible-3: ... and a ticket that stays is said (326), nothing begun: the second install would be refused again"
+IHC=$(region $GRC 'RunResult InstallOverHigher(WorkConsole& c, const RunIn& in, const Guest& g, u8 form, const Composed& made, FILE* file, u64 total, bool drop_ticket,' '}')
+order_in "$GRC InstallOverHigher" "$IHC" '    if (ticket_goes && !DropLeftTicket(' '    const RunResult begun_again = c.BeginInstall(' "DPAPP-visible-3: the ticket is gone before the second install begins"
+need $GRC 'finished = InstallOverHigher(c, in, g, form, made, file, made.lay.total, true, "install over a title that is there: old child deleted");' "DPAPP-visible-3: the first write refused over a title that is there deletes it title, user AND ticket, as Remove does"
+need $GRC 'c.Step("install refused at the first byte over a title that is there: the old child goes first"' "DPAPP-visible-3: the log says it (no more 'same version')"
+need Tests/settings_test/dlp_guest_run_test.cpp 'if (have != titles.end() || tickets.count(front_tmd.tid) != 0) {' "DPAPP-visible-3: the fake of AM refuses a title that is there at any version, and its ticket, as the console does"
+need Tests/settings_test/dlp_guest_run_test.cpp 'CHECK(b.con.tickets_dropped.size() == 1 && b.con.tickets_dropped[0] == kAm);  // (the ticket goes with the title' "DPAPP-visible-3: the test holds that the Update of composer 5 to 6 drops the ticket with the title"
+need_line Tests/settings_test/dlp_guest_run_test.cpp '        CHECK(note.old_removed);  // (the page tells that the guest it had is gone: no child now)' "DPAPP-visible-3: the test holds that a second install that fails says the old guest is gone"
+need_line Tests/settings_test/dlp_guest_run_test.cpp '        CHECK(!failed_note.old_removed);  // (nothing was deleted: the old child is where it was)' "DPAPP-visible-3: ... and that an error at the first byte says nothing of the kind"
+need_line $GRC 'thread_local bool g_old_removed = false; // (DPAPP-visible-3) an install over our child deleted it first, then failed: no child is left (JobNote::old_removed)' "DPAPP-visible-3: a run says whether it deleted the old child"
+need $GRC 'g_old_removed = true; // (from here a failure leaves the console with no child of this game' "DPAPP-visible-3: ... from the delete on"
+need_line $GRC '    g_old_removed = false;' "DPAPP-visible-3: ... and starts every job with none"
+need_line $GRC '            n->old_removed = g_old_removed;' "DPAPP-visible-3: ... handed to the job's note"
+need $GPC '(e.note.old_removed ? std::string(" The guest it had was removed first, so there is none now: enable the game again.") : std::string())' "DPAPP-visible-3: the page tells that there is no guest now"
+need Tests/settings_test/dlp_guest_run_test.cpp 'b.con.install_fail_at = b.con.installs + 1; // (the first write is AM' "DPAPP-visible-3: the test of the second install that fails (no child, said, the record coherent)"
+need Tests/settings_test/dlp_guest_run_test.cpp 'CHECK(RemovalCounts(true, Presence::Present) && RemovalCounts(true, Presence::Broken) && RemovalCounts(true, Presence::Unknown));' "DPAPP-visible-3: the test holds what a removal counts"
+need Tests/settings_test/dlp_guest_run_test.cpp 'CHECK(!RemovalCounts(true, Presence::Absent) && !RemovalCounts(false, Presence::Present) && !RemovalCounts(false, Presence::Absent));' "DPAPP-visible-3: ... and what it does not (a record whose title is gone, a record that is not ours)"
+# the removals
+need_line $GRE 'inline bool RemovalCounts(bool owned, Presence at) {' "DPAPP-visible-3: one rule for what a removal tells about"
+need_line $GRE '    return owned && at != Presence::Absent;' "DPAPP-visible-3: a guest that is there and ours (a record whose title was deleted with FBI is no guest)"
+need_line $GPC '            if (dlpguest::RemovalCounts(c.owned, c.at)) {' "DPAPP-visible-3: the guests a removal counts (Installed, AskRemove) are those that are there"
+[ "$(tr -d '\r' < $GPC | grep -c -F 'dlpguest::RemovalCounts(')" -ge 3 ] || fail "$GPC: RemovalCounts is used by less than the three places that say 'a guest that is there' (the list of the installed, ThereToRemove, AskRemove)"
+need_line $GPC '        if (there.empty()) {' "DPAPP-visible-3: only records of guests that are gone: cleaned without a question"
+need_line $GPC '        const std::string what = there.size() == 1 ? "the Download Play guest of " + there[0].name : Fmt("all %d Download Play guests", static_cast<int>(there.size()));' "DPAPP-visible-3: the question counts the guests that are there"
+need_line $GPC '                bytes += c.title_bytes + c.plugin_bytes + c.block_bytes;' "DPAPP-visible-3: ... and the megabytes are theirs only"
+need_line $GPC '        } else if (Installed(children_).size() >= 2) {' "DPAPP-visible-3: X Remove all is there while two guests or more ARE there"
+need_line $GPC '            out[n++] = FooterKey{"X", "Remove all", KEY_X};' "DPAPP-visible-3: ... called so"
+need_line $GPC '            out[n++] = FooterKey{"X", "Remove", KEY_X};' "DPAPP-visible-3: a row to update or not read has its own X Remove (its guest is there)"
+[ "$(tr -d '\r' < $GPC | grep -c -F -x -- '        if (it != nullptr && (it->shown == dlpguest::Shown::NotRead || it->shown == dlpguest::Shown::ToUpdate) && ThereToRemove(*it)) {')" = 2 ] || fail "$GPC: the one-by-one removal (X Remove) is not for the rows that have no switch of their own - to update and not read - and whose guest is there, in the footer AND in what X does"
+# Y
+need_after $GPC '        if (!keys_) {' '            out[n++] = FooterKey{"Y", "Guide", KEY_Y};' "DPAPP-visible-3: Y Guide is a button of the footer ONLY while boot9.bin is missing (Enable games)"
+need_after $GPC '        if (keys_) {' '            return 0;' "DPAPP-visible-3: ... and of the page of the options too: nothing when boot9.bin is there"
+need_line $GPC '        return it.child >= 0 && it.child < static_cast<int>(children_.size()) &&' "DPAPP-visible-3: a row has a guest to remove only if its record is there ..."
+need_line $GPC '               dlpguest::RemovalCounts(children_[static_cast<std::size_t>(it.child)].owned, children_[static_cast<std::size_t>(it.child)].at);' "DPAPP-visible-3: ... and its guest is there (not deleted with FBI)"
+need_line $GPC '            out[n++] = FooterKey{"Y", "Guide", KEY_Y};' "DPAPP-visible-3: ... a visible one, touch too (the key nobody could see is gone)"
+grep -F -q -- 'return keys_ ? "" : dlp::kGuideHint;' $GPC && fail "$GPC: the hint of Y that no footer drew is back (Enable games)"
+grep -F -q -- 'if (phase_ == Phase::List && (in.down & KEY_Y)) {' $GPC && fail "$GPC: the hidden Y of Enable games is back (it opened the guide even with boot9.bin there)"
+need_line $GPC '        out[0] = FooterKey{"Y", "Guide", KEY_Y};' "DPAPP-visible-3: the page of the options has the guide too, while boot9.bin is missing"
+need_line $GPC '        keys_ = dlpguest::KeysReady(); // (read here, not at every frame: the footer asks the page)' "DPAPP-visible-3: the options page reads whether boot9.bin is there when it opens and when it comes back"
+# the top screen
+need_line $GPC '        return kTitle; // (DPAPP-visible-3: "Download Play" alone - the name of the page is the bar of the touch screen'"'"'s, "Enable games")' "DPAPP-visible-3: Enable games says Download Play alone on the top screen"
+[ "$(cat ConfigApp/source/pages_dlpguest.cpp ConfigApp/source/pages_dlpjoin.cpp | tr -d '\r' | grep -c -F '"Download Play > ')" = 0 ] || fail "the pages of Download Play: a top screen that says 'Download Play > <page>' (the name of the page is the bar of the touch screen's, never twice)"
+
+# ---- DPAPP-visible-4 (2026-11-25): "this is the Download Play child" - the prepared child started from HOME (not by the Join of 3DS Link) tells the player so and what to do. The signal is the
+#      child's own scans and connects, which the plugin sees as its nwm::UDS (azl/child_home.hpp); the error is one-sided (a doubt is a Join); once per start; no deroga to the spec 8
+#      (nothing on the SD card, no APT, no command 4 of plg:ldr, no NAND); the plugin is touched on the edges only (no hook of its own).
+CHH=Includes/azl/child_home.hpp
+UHC=Sources/ctr/uds_hle.cpp
+UHH=Includes/ctr/uds_hle.hpp
+PLC=Sources/ctr/plugin.cpp
+PLH=Includes/ctr/plugin.hpp
+MNC=Sources/main.cpp
+GMC=Sources/game_menu.cpp
+GMH=Includes/ctr/game_menu.hpp
+need_line $CHH 'constexpr u32 kZeroScansToShow = 12;  ///< scans with no host, none before them with one: 12 x 334 ms = 4.0 s of the child'"'"'s own looking [from HOME the logs have 28 in a row, then the child shuts its UDS down]' "DPAPP-visible-4: 12 empty scans (8 until 2026-12-08; a start from HOME of the logs makes 28, then the child shuts its UDS down - the log details the first 24; the 8 Joins of 2026-11-23 hear the host at the first)"
+need $CHH 'constexpr u32 kMinMsToShow = 2500;' "DPAPP-visible-4: ... and 2.5 s since the first scan"
+need_line $CHH '    if (s.heard_host || s.connected) {' "DPAPP-visible-4: a host heard or a connection tried is a Join, whatever else (a doubt is a Join)"
+need_line $CHH '    if (zero >= kZeroScansToShow && s.first_scan_ms != 0 && now_ms >= from && now_ms - from >= kMinMsToShow) {' "DPAPP-visible-4: the notice needs the count AND the time"
+JDG=$(region $CHH 'inline Verdict Judge(const Snapshot& s, u32 now_ms) {' '}')
+order_in "$CHH Judge" "$JDG" '    if (s.heard_host || s.connected) {' '    if (s.shown) {' "DPAPP-visible-4: Join wins over Shown (a Join seen after the notice still says Join)"
+order_in "$CHH Judge" "$JDG" '    if (s.shown) {' '    if (zero >= kZeroScansToShow' "DPAPP-visible-4: ... and Shown before FromHome (once per start)"
+need_line $CHH '        if (entries > 0) {' "DPAPP-visible-4: a scan that hears a host of the child's game is not an empty one"
+need_line $CHH '            hit_ms_.compare_exchange_strong(zero, now_ms, std::memory_order_release);' "DPAPP-visible-4: ... and it is kept (the first one)"
+need_line $CHH '        connect_ms_.compare_exchange_strong(none, now_ms, std::memory_order_release);' "DPAPP-visible-4: a ConnectToNetwork is kept too"
+need_line $CHH '        first_scan_ms_.compare_exchange_strong(none, now_ms, std::memory_order_relaxed);' "DPAPP-visible-4: the first scan's clock is kept, never moved"
+need_line $CHH '    return v != 0 ? v : 1u;' "DPAPP-visible-4: the clock is never 0 (0 means 'not yet')"
+need_line $CHH '        if (z < kCountCap) {' "DPAPP-visible-4: the counter stops at its cap (never wraps into few)"
+hit=$(tr -d '\r' < $CHH | sed 's://.*$::' | grep -n -E 'Log\(|printf|malloc|new |std::string|std::vector|fopen|ReadDataFile|apt|plg|svc' | head -3)
+[ -z "$hit" ] || fail "$CHH: the signal logs, allocates, reads a file or asks the system (it is atomics and a clock the caller gives): $hit"
+# the wiring in the UDS front-end: only the prepared child counts
+need_line $UHC '    if (dlp_child_ != nullptr && !on_connection) {' "DPAPP-visible-4: only the prepared child's scan of command 0x0F is counted (every other title does nothing more than before)"
+need_line $UHC '        child_home_.OnScan(LoadLE32(buffer + 8), azl::childhome::Clock(platform::NowMs()));' "DPAPP-visible-4: ... by the networks of its game the reply holds (total_entries)"
+[ "$(tr -d '\r' < $UHC | grep -c -F 'child_home_.OnConnect(azl::childhome::Clock(platform::NowMs()));')" = 2 ] || fail "$UHC: a ConnectToNetwork of the prepared child (the two ids, 0x09 and 0x1E) is not counted in exactly two places"
+[ "$(tr -d '\r' < $UHC | grep -c -F '        if (dlp_child_ != nullptr) {')" -ge 2 ] || fail "$UHC: the counting of ConnectToNetwork is not behind dlp_child_ (every other title would count)"
+need_line $UHH '    azl::childhome::Signal& child_home() { return child_home_; }' "DPAPP-visible-4: the plugin reads the signal through the HLE"
+# the plugin: the decision, the name, the log
+need_line $PLC '    child_notice_name_ = name;  // (DPAPP-visible-4: static text of the rows, kept as a pointer: nothing allocated)' "DPAPP-visible-4: the game's name for the notice is a static text of the rows (no allocation)"
+need_line $PLC '    if (!prepared_child_ || !active_ || !hle_ || !hle_->dlp_child()) {' "DPAPP-visible-4: ChildNoticeDue is false at once for every title that is not the prepared child, or with the plugin off"
+need_line $PLC '    if (childhome::Judge(snap, now) != childhome::Verdict::FromHome || !can_open) {' "DPAPP-visible-4: only the verdict FromHome (and the keyboard of the chat closed) asks for the notice"
+need_line $PLC '        hle_->child_home().MarkShown();' "DPAPP-visible-4: shown once per start"
+need $PLC 'child start signal: a scan heard a host at %u ms' "DPAPP-visible-4: debug=1 says when the first host was heard"
+need $PLC 'child start signal: ConnectToNetwork at %u ms' "DPAPP-visible-4: ... when the child connected"
+need $PLC 'child start signal: %u scans over %u ms heard no host and tried no connection' "DPAPP-visible-4: ... and the numbers of the decision"
+need $PLC 'child start signal: its first scan for a host, %u ms after the plugin started' "DPAPP-visible-4: ... and when its first scan was"
+# main.cpp: the frame callback, before the menu's chord, whatever menu_key says
+need_line $MNC '    if (Plugin::Get().ChildNoticeDue(!azl::ctr::ChatKeyboardOpen())) {' "DPAPP-visible-4: the frame callback asks once a frame (not behind menu_key: the chord is not the way in)"
+need_order $MNC 'ChildNoticeDue(' 'if (!g_menu_off) {' "DPAPP-visible-4: the notice does not depend on menu_key=off (it is asked before the menu's block)"
+need_line $MNC '            Plugin::Get().ChildNoticeDone();' "DPAPP-visible-4: shown once per start (only if it was really shown)"
+need_line $MNC '        const bool shown = azl::ctr::ShowChildNotice(Plugin::Get().ChildNoticeName(), hooks);' "DPAPP-visible-4: the notice is the menu's code, not a new hook"
+# game_menu.cpp: the notice is no menu page: it pauses, draws, closes with B or A, nothing of the room's lobbies
+SCN=$(region $GMC 'bool ShowChildNotice(const char* game, const GameMenuHooks& hooks) {' '}')
+order_in "$GMC ShowChildNotice" "$SCN" '    if (!MirrorBeforePause()) {' '    Process::Pause();' "DPAPP-visible-4: the game's input page is given back before the pause, as the menu does"
+order_in "$GMC ShowChildNotice" "$SCN" '    Process::Pause();' '    Process::Play();' "DPAPP-visible-4: the game is paused while the notice is up and runs again after"
+printf '%s\n' "$SCN" | grep -F -q 'held_open = !(down & (Key::B | Key::A));' || fail "$GMC: B or A no longer close the notice of the Download Play child"
+printf '%s\n' "$SCN" | grep -F -q 'hooks.tick();' || fail "$GMC: the notice does not keep the room link going (hooks.tick) while the game is paused"
+hit=$(printf '%s\n' "$SCN" | sed 's://.*$::' | grep -n -E 'Refresh\(|RoomTitle|room_info|Public|lobb|Saved|OpenChoose|ReadDataFile|SaveConfig|want_connected' | head -3)
+[ -z "$hit" ] || fail "$GMC: the notice of the Download Play child shows or changes the room or its lobbies (it is no menu page): $hit"
+DCT=$(region $GMC 'void DrawChildTop(const Screen& scr, const char* game) {' '}')
+printf '%s\n' "$DCT" | grep -F -q '"This is the Download Play child"' || fail "$GMC: the notice does not say 'This is the Download Play child'"
+DCB=$(region $GMC 'void DrawChildBottom(const Screen& scr) {' '}')
+printf '%s\n' "$DCB" | grep -F -q '"Download Play > Join"' || fail "$GMC: the notice does not say where to go: Download Play > Join"
+printf '%s\n' "$DCB" | grep -F -q '"Close this and quit the game"' || fail "$GMC: the notice does not say to close it and quit the game from HOME"
+printf '%s\n' "$DCB" | grep -F -q 'KeyHint(scr, 8, 218, "A/B", "Close");' || fail "$GMC: the hint of the notice of the Download Play child no longer says A/B (both keys close it; console 63, 2026-11-25: it said only B)"
+need_line $GMH 'bool ShowChildNotice(const char* game, const GameMenuHooks& hooks);' "DPAPP-visible-4: the notice is declared with the menu's"
+# the tests that hold it
+need_line Tests/run.sh 'g++ $CXXFLAGS Tests/child_home_test.cpp -o "$OUT/child_home_test"' "DPAPP-visible-4: the pure test of the signal is built by run.sh"
+need_line Tests/run.sh '  "$OUT/child_home_test"' "... and run"
+need Tests/ipc_test/build.sh 'child_home_hle_test; do' "DPAPP-visible-4: the HLE test of the counting is built with the front-end's tests"
+need Tests/hle_tests.sh '"$OUT/child_home_hle_test"' "... and run by hle_tests.sh"
+need Tests/child_home_test.cpp 'CHECK_EQ(r.first_from_home, 8415u);' "DPAPP-visible-4: the test holds the start from HOME of the log: the notice is due at 8.415 s of the plugin's clock (the 12th scan)"
+need Tests/child_home_test.cpp 'const J joins[] = {{4642, 5094}, {3810, 4180}, {3880, 4247}, {3891, 3979}, {3829, 4195}, {3809, 4175}, {3834, 4201}, {3809, 3854}};' "DPAPP-visible-4: ... and the 8 Joins of the log: never a notice"
+need Tests/child_home_test.cpp 'CHECK_EQ(g.first_from_home, 0u);' "DPAPP-visible-4: ... and a host heard once then gone is still a Join (the one-sided error)"
+need Tests/child_home_test.cpp 'CHECK(Judge(sig.Look(), Clock(900000)) == Verdict::Shown);' "DPAPP-visible-4: ... and once per start"
+need Tests/child_home_hle_test.cpp 'CHECK_EQ(s.scans, 0u);' "DPAPP-visible-4: the HLE test holds that a title that is not the prepared child counts nothing"
+need Tests/child_home_hle_test.cpp 'CHECK(s.heard_host && s.connected);' "DPAPP-visible-4: ... and that the prepared child's scan and connect are counted"
+
+# L1, the table of the resources (2026-12-04, the proposal P08 of the review of 2026-12-03): what a start takes and a stop gives back, for the parts that run on
+# the PC as they are - RoomClient (its thread, ENet host, socket and memory) and UdsEngine (the kernel's events) - counted over many rounds by
+# Tests/start_stop_test.cpp. A release that is forgotten leaves a count above zero and fails it (the red of the proposal: a mutant of each release).
+need_line Tests/run.sh 'g++ $CXXFLAGS Tests/start_stop_test.cpp $CORE "$OUT"/enet_*.o -Wl,--wrap=enet_initialize -Wl,--wrap=enet_deinitialize -Wl,--wrap=enet_host_create -Wl,--wrap=enet_host_destroy -Wl,--wrap=enet_socket_create -Wl,--wrap=enet_socket_destroy -Wl,--wrap=enet_malloc -Wl,--wrap=enet_free -o "$OUT/start_stop_test"' "L1: the start/stop test is built with the link's counts of what the network thread takes from ENet"
+need_line Tests/run.sh '  "$OUT/start_stop_test"' "L1: ... and the suite runs it"
+need_line Tests/lane.sh '    cycles) echo start_stop_test ;;' "L1: the lane cycles builds and runs it"
+need_line Tests/start_stop_test.cpp 'constexpr int kCycles = 20;' "L1: every way a room session ends is run 20 times"
+need_line Tests/start_stop_test.cpp 'constexpr int kEngineCycles = 50;' "L1: every round of the engine is run 50 times"
+need_stmt Tests/start_stop_test.cpp 'TestRoomClientCycles();' "L1: the test runs the rounds of the room client"
+need_stmt Tests/start_stop_test.cpp 'TestEngineCycles();' "L1: the test runs the rounds of the engine"
+need_line Tests/start_stop_test.cpp '    CHECK(threads_back);' "L1: after the rounds the process has the threads it had before"
+need_line Tests/start_stop_test.cpp '    CHECK(fds_back);' "L1: ... and the descriptors"
+need_line Tests/start_stop_test.cpp '    CHECK_EQ(g_net.init_depth, 0);' "L1: ... and every enet_initialize of the network thread has its enet_deinitialize"
+need_line Tests/start_stop_test.cpp '    CHECK_EQ(g_net.hosts.size(), std::size_t(0));' "L1: ... no ENet host of the network thread is left"
+need_line Tests/start_stop_test.cpp '    CHECK_EQ(g_net.sockets.size(), std::size_t(0));' "L1: ... no socket"
+need_line Tests/start_stop_test.cpp '    CHECK_EQ(g_net.allocations.size(), std::size_t(0));' "L1: ... and none of ENet's memory"
+need_line Tests/start_stop_test.cpp '        CHECK(!client.Stop()); // (abandoned)' "L1: the thread Stop abandons is in the rounds (it gives back what it took once it wakes up)"
+need_line Tests/start_stop_test.cpp '    CHECK_EQ(kernel.Live(), std::size_t(0)); // (every engine is gone: none of its events is left open)' "L1: no event of the engine is left open once the engines are gone"
+need_line Tests/start_stop_test.cpp '    CHECK_EQ(kernel.Bad(), 0u);' "L1: ... and no event is closed twice, nor the game's copy"
+[ "$(tr -d '\r' < Tests/start_stop_test.cpp | grep -c 'CheckBalanced("')" -ge 9 ] || fail "L1: Tests/start_stop_test.cpp no longer checks the counts after each of its rounds (R1-R7, the first and the last)"
+
+# (2026-12-04, P11 of the robustness review) LossGuard decides on the LONGEST pause of the network thread within its look-back, not the newest: a pause of
+# 12 s, then one of 3 s before ENet gives up, is a loss of 12 s (Drop), never a wait that keeps a session the others closed (the "ghost client").
+SMH=Includes/azl/stall_memory.hpp
+need_line $SMH '        if (ms >= longest_ms_ || now_ms - longest_end_ms_ > kWindowMs) {' "P11: a shorter pause does not take the place of the longest one while that is within the look-back"
+need_line $SMH '            const bool newest_counts = latest_ms_ > ms && now_ms - latest_end_ms_ <= kWindowMs;' "P11: ... and when the longest is too old, the newest one before it is not lost"
+need_line $SMH '        if (latest_ms_ > best && now_ms - latest_end_ms_ <= within_ms) {' "P11: the pause given is the longer of the two that ended within the look-back"
+need_line $SMH '    static constexpr u32 kWindowMs = 35000;' "P11: the longest pause is kept as long as LossGuard looks back (kLookBackMs)"
+need_stmt Sources/azl/room_client.cpp 'stalls_.Note(Ms(ms), now_ms);' "P11: every pause of 2 s or more of the network thread goes to the memory of the pauses"
+need_stmt Sources/azl/room_client.cpp 'return stalls_.Recent(now_ms, within_ms);' "P11: RecentStallMs gives the longest pause within the look-back"
+need_stmt Sources/azl/room_client.cpp 'stalls_.Clear();' "P11: a new attempt forgets the pauses before it"
+need Tests/link_policy_test.cpp 'static_assert(StallMemory::kWindowMs == LossGuard::kLookBackMs' "P11: the window of the pauses is LossGuard's look-back"
+need_line Tests/link_policy_test.cpp '    TestLongestPause();' "P11: the test of the longest pause runs"
+need_line Tests/link_policy_test.cpp '        CHECK_EQ(m.Recent(t + 8000, LossGuard::kLookBackMs), 12000u);' "P11: the test holds 12 s then 3 s: the 12 s"
+need_line Tests/link_policy_test.cpp '        CHECK_EQ(m.Recent(t + 45000, LossGuard::kLookBackMs), 12000u);' "P11: ... and 15 s, 12 s, 3 s: the 12 s (the 15 s is too old)"
+need_line Tests/room_integration.cpp '    CHECK_EQ(client.room.RecentStallMs(platform::NowMs(), 35000), longest);' "P11: the real network thread: a short pause after a long one does not hide it"
+need_line Tests/room_integration.cpp '    const u32 events = SettledSignals(c.kernel, c.status_event), binds = SettledSignals(c.kernel, bind);' "12-12 flake: the test of the link loss reads the signal counts when they have stopped moving (the engine gives its signals after it unlocked: read at once, a busy machine gave 2 where 1 was expected)"
+need_line Tests/room_integration.cpp '        quiet_ms = now == last ? quiet_ms + 50 : 0;' "12-12 flake: ... and a count that moves again starts the quiet time over"
+
+# ---- P17 (review of 2026-12-03): on an Old 3DS (no early join) the child scans before the room is there - its empty scans say nothing then. The count of the start
+#      signal waits for the room's first outcome (Joined, or an attempt that failed with no retry at once) and runs from it; with the early join, or no room by itself, as before.
+need_line $CHH '    if (s.wait_room) {' "P17: the count waits for the room's outcome where the plugin joins late"
+need_line $CHH '            return Verdict::Waiting;  // (the room has no outcome yet: an empty scan says nothing of how the child was started)' "P17: ... Waiting until the room has an outcome (a doubt is a Join)"
+need_line $CHH '        zero = s.zero_scans >= s.zero_before_room ? s.zero_scans - s.zero_before_room : 0;' "P17: ... the empty scans before the outcome do not count"
+need_line $CHH '        from = s.first_scan_ms > s.room_ms ? s.first_scan_ms : s.room_ms;' "P17: ... and the time runs from the outcome"
+order_in "$CHH Judge" "$JDG" '    if (s.shown) {' '    if (s.wait_room) {' "P17: Shown before the wait for the room (once per start)"
+ORO=$(region $CHH '    void OnRoomOutcome(u32 now_ms) {' '    }')
+order_in "$CHH OnRoomOutcome" "$ORO" '        zero_before_room_.store(zero_scans_.load(std::memory_order_relaxed), std::memory_order_relaxed);' '        room_ms_.compare_exchange_strong(none, now_ms, std::memory_order_release);' "P17: the empty scans are set aside before the outcome's clock is published (who sees the clock sees them)"
+need_line $CHH '        s.room_ms = room_ms_.load(std::memory_order_acquire);  // (first: the empty scans set aside before it are seen, and the count read after is not below them)' "P17: the outcome's clock is read first, with acquire"
+need_line $PLC '            hle_->child_home().WaitForRoom();  // (P17: the child scans before the room is there - its start signal counts from the room'"'"'s outcome)' "P17: no early join - the count waits for the room"
+need_order $PLC '        if (JoinsEarly(prepared_child_, active_, !swap_console_, config_read_early' '            hle_->child_home().WaitForRoom();' "P17: ... in the branch with no early join"
+need_line $PLC '            hle_->child_home().OnRoomOutcome(childhome::Clock(platform::NowMs()));' "P17: the room's state callback gives the signal its outcome"
+need_line $PLC '        if (prepared_child_ && (state == RoomClient::State::Joined ||' "P17: ... Joined is an outcome (the prepared child only)"
+need_line $PLC '                                (state == RoomClient::State::Idle && error != RoomClient::Error::None && !left_joined && error != RoomClient::Error::NameCollision &&' "P17: ... and a failed attempt - not a clash of name the plugin retries at once"
+need_line $PLC '                                 error != RoomClient::Error::MacCollision && error != RoomClient::Error::ConsoleIdCollision && error != RoomClient::Error::RoomIsFull))) {' "P17: ... nor of MAC, console id or a full room"
+need_line $PLC '        hle_->child_home().StopWaiting();  // (P17: the plugin joins no room by itself - "Connect to room" off, or given up: the count runs from the first scan, as before)' "P17: no room by itself - the count as before"
+need_order $PLC '        hle_->child_home().StopWaiting();' '    const childhome::Snapshot snap = hle_->child_home().Look();' "P17: ... before the snapshot the verdict reads"
+need $PLC "child start signal: the room's outcome at %u ms (no early join)" "P17: debug=1 says when the room's outcome started the count"
+need Tests/child_home_test.cpp '    CHECK_EQ(r.first_from_home, 0u);  // (the count of the New would say FromHome at 7681: 12 empty scans and 2.5 s from the first, before the room was there)' "P17: the test holds the Old's slow room (the log of 2026-12-06): a Join, no notice"
+need Tests/child_home_test.cpp '    CHECK_EQ(r.first_from_home, 11016u);' "P17: ... the count from the room's outcome"
+need Tests/child_home_test.cpp '    CHECK_EQ(Replay(few, n, 30000, true).first_from_home, 0u);  // (the scans before the room'"'"'s outcome set aside)' "P17: ... the scans before the outcome set aside"
+need_line Tests/child_home_test.cpp '    for (u32 i = 0; i < 28; ++i) {  // (28 scans, as the child of the logs)' "P17: the Old started from HOME has the 28 scans of the child of the logs, then it shuts its UDS down (2026-11-23, 2026-11-25, 2026-12-06)"
+need_line Tests/child_home_test.cpp '            ev[n++] = {outcome_ms, 2, 0};  // (n == i: the outcome not placed yet)' "P17: ... the room's outcome between two of them"
+need_line Tests/child_home_test.cpp '    std::size_t n = Old28Scans(ev, 11340);  // (the first frame at 6340, "Could not connect to the room" 5 s later: after the 20th scan)' "P17: ... the room unreachable: the outcome after the 20th scan"
+need_line Tests/child_home_test.cpp '    CHECK_EQ(r.first_from_home, 0u);  // (the room unreachable: the child stops before its 12th empty scan after the outcome)' "P17: ... the room unreachable: with 12 never the notice (with 8 at 13.84 s) - the false negative of the header, on the harmless side"
+need_line Tests/child_home_test.cpp '    n = Old28Scans(ev, 9847);' "P17: ... the outcome in time, between the child's 16th scan and its 17th"
+need_line Tests/child_home_test.cpp '    CHECK_EQ(Replay(ev, n, 30000, true).first_from_home, 13688u);  // (the outcome before the 17th scan: the notice at the child'"'"'s last scan)' "P17: ... the notice at the 28th scan, the 12th after the outcome"
+need_line Tests/child_home_test.cpp '    n = Old28Scans(ev, 10181);' "P17: ... the outcome a scan later, between the 17th and the 18th"
+need_line Tests/child_home_test.cpp '    CHECK_EQ(Replay(ev, n, 30000, true).first_from_home, 0u);  // (the outcome after the 17th scan: 11 empty scans after it, never the notice)' "P17: ... never: 11 empty scans after it"
+need_line Tests/child_home_test.cpp '    TestOldRoomUnreachable();' "P17: the test of the room unreachable runs"
+need Tests/child_home_test.cpp '    CHECK_EQ(Replay(ev, 29, 20000, true).first_from_home, 8415u);' "P17: ... and the New's count unchanged when the room's outcome comes first"
+need Tests/child_home_test.cpp '    CHECK_EQ(Replay(stop, k, 20000, true).first_from_home, 8415u);' "P17: ... and with no room by itself"
+
+# ---- CHILD-COUNT (2026-12-08, the user's decision): the notice of the child started from HOME after 12 empty scans (8 before) and 2.5 s, as before. The Join of
+#      2026-12-07 19:09:39 (Island Tour, analysis/island-tour-3-console-2026-12-07/109): the host of the real Download Play waited for a slow guest (H5) and put the
+#      game's network on the air 6.9 s after the child started; with 8 the notice came at 6.2 s. With 12 a host up to about 4 s late is a Join: that Join as logged
+#      (its host heard at the 11th scan, 7.04 s) and with its host a scan later still (the 12th, 7.38 s). The Old's start from HOME of 2026-12-06 (part 2 of P17):
+#      the notice at the 12th empty scan after the room's outcome. The child of the logs stops after 28 scans: on an Old the notice needs the room's outcome before
+#      the child's 17th scan (with 8 the 21st), and the room unreachable has none (the pins of P17). The tests that need not say the count are written with
+#      kZeroScansToShow. The rule of the room's list (2026-12-07) is out.
+need_line Tests/child_home_test.cpp '    CHECK_EQ(kZeroScansToShow, 12u);' "CHILD-COUNT: the test holds the count of 12"
+need_line Tests/child_home_test.cpp '    CHECK((kZeroScansToShow - 1) * 334u >= kMinMsToShow);' "CHILD-COUNT: ... at the logs' scan of 334 ms the count decides, not the time"
+need_line Tests/child_home_test.cpp '    CHECK(r.first_from_home - 4741u >= kMinMsToShow);  // (never before 2.5 s since the first scan)' "CHILD-COUNT: the start from HOME of the log: never before 2.5 s"
+need_line Tests/child_home_test.cpp '    CHECK_EQ(l.first_from_home, 0u);  // (one empty scan less than the count: not enough; the count'"'"'s last scan hears the host)' "CHILD-COUNT: a host heard at the count's last scan is a Join"
+need_line Tests/child_home_test.cpp '    late[kZeroScansToShow - 1] = {3800u + 334u * (kZeroScansToShow - 1), 0, 1};' "CHILD-COUNT: ... the host heard at the count's last scan, whatever the count"
+need_line Tests/child_home_test.cpp '    CHECK_EQ(s.first_from_home, 0u);  // (one scan less than the count, 3 s apart: not enough, however long)' "CHILD-COUNT: one empty scan less than the count is not enough, however long"
+need_line Tests/child_home_test.cpp '    constexpr u32 kSlow = kZeroScansToShow - 1;  // (one scan less than the count, 3 s apart)' "CHILD-COUNT: ... one less, whatever the count"
+need_line Tests/child_home_test.cpp '    CHECK_EQ(Replay(ev, n, 60000, false).first_from_home, 7681u);  // (... that count, without the wait for the room: its 12th empty scan; with 8 it said 6505)' "CHILD-COUNT: the Old's Join of 2026-12-06 by the New's count: the notice at its 12th empty scan"
+need_line Tests/child_home_test.cpp '    for (u32 i = 0; i <= kZeroScansToShow; ++i) {  // (one empty scan more than the count, in all)' "CHILD-COUNT: the Old's scans set aside: one more than the count in all, whatever the count"
+need_line Tests/child_home_test.cpp '        if (i == kZeroScansToShow - 2) {' "CHILD-COUNT: ... the room's outcome 3 scans before the last"
+need_line Tests/child_home_test.cpp '    CHECK(Replay(few, n, 30000, false).first_from_home != 0);  // (the count of the New takes them all: the test says something)' "CHILD-COUNT: ... enough for the count of the New: the test says something"
+need Tests/child_home_test.cpp '{6710, 0, 0}, {7044, 0, 0}, {7378, 0, 1}, {7396, 1, 0}};' "CHILD-COUNT: the test holds the cadence of the Join of 2026-12-07 with its host heard at the 12th scan, one later than in the log"
+need_line Tests/child_home_test.cpp '    CHECK_EQ(later.first_from_home, 0u);' "CHILD-COUNT: ... a Join, never the notice (the margin of 12)"
+need_line Tests/child_home_test.cpp '    CHECK_EQ(later_waiting.first_from_home, 0u);  // (the same with the wait for the room: its outcome came first, at 259 ms)' "CHILD-COUNT: ... the same with the wait for the room"
+need Tests/child_home_test.cpp '{6376, 0, 0}, {6710, 0, 0}, {7044, 0, 1}, {7062, 1, 0}};' "CHILD-COUNT: the test holds the Join of 2026-12-07 as logged, its host heard at the 11th scan"
+need_line Tests/child_home_test.cpp '    CHECK_EQ(as_logged.first_from_home, 0u);' "CHILD-COUNT: ... a Join, never the notice (with 10 it had the notice at 6.71 s)"
+need_line Tests/child_home_test.cpp '    CHECK_EQ(as_logged_waiting.first_from_home, 0u);  // (the same with the wait for the room)' "CHILD-COUNT: ... the same with the wait for the room"
+need Tests/child_home_test.cpp '{6723, 0, 0}, {6922, 2, 0}, {7058, 0, 0}' "CHILD-COUNT: the test holds the Old's start from HOME of 2026-12-06 (part 2 of P17): the room's outcome between the log's scans"
+need Tests/child_home_test.cpp '{9792, 0, 0}, {10134, 0, 0}, {10476, 0, 0}, {10818, 0, 0}, {11160, 0, 0}};' "CHILD-COUNT: ... and after the log the cadence of its last scans"
+need_line Tests/child_home_test.cpp '    CHECK_EQ(r.first_from_home, 10818u);' "CHILD-COUNT: ... the notice at the 12th empty scan after the room's outcome"
+need_line Tests/child_home_test.cpp '    TestJoinHeardAtTheTwelfthScan();' "CHILD-COUNT: the test of the host heard at the 12th scan runs"
+need_line Tests/child_home_test.cpp '    TestJoinOf1207AsLogged();' "CHILD-COUNT: ... and the test of the Join as logged"
+need_line Tests/child_home_test.cpp '    TestOldFromHomeOf1206();' "CHILD-COUNT: ... and the test of the Old's start from HOME of 2026-12-06"
+need_line Tests/child_home_hle_test.cpp '    for (u32 i = 1; i <= childhome::kZeroScansToShow + 1; ++i) {' "CHILD-COUNT: the HLE test scans one more time than the count, whatever it is"
 
 if [ "$FAILED" = 0 ]; then
   echo "policy check: defaults and switches as intended"

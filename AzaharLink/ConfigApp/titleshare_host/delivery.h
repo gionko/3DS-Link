@@ -72,6 +72,12 @@ void dl_net_close(void);
 // The radio channel of the room the console has made (1, 6 or 11: the firmware picks it), 0 when there is none yet. One call to the wireless service: make it
 // from the thread that makes the room, not from the screen's.
 int dl_wifi_channel(void);
+// The recovery of a wireless the system took away (the wireless switch; radio.h). The module's sender, its receiver and the search for rooms
+// do it by themselves. dl_radio_down: 1 = the wireless stopped and has not come back yet (for the screens; safe from any thread). dl_radio_ready
+// is for 3DS Link Delivery's host library, which has no module code in it: call it before the room is made again, from the thread that makes
+// it, with the result of the last udsCreateNetwork that failed (0 = none); 1 = make the room, 0 = not now (it never waits).
+int dl_radio_down(void);
+int dl_radio_ready(uint32_t failed);
 // Nothing more to do with the wireless for now: gives back what the module held (the screens' backlight, the apt hook).
 void dl_power_exit(void);
 // 1 when there is nothing to draw: the backlights were put out with SELECT, or the shell is closed.
@@ -103,10 +109,14 @@ enum {
     DL_CIA_NO_KEYS = -2,      // the context has no keys (no boot9.bin, no movable.sed, or the key could not be made)
     DL_CIA_NO_TITLE = -3,     // the title is not installed on the SD card (the app was started as a 3dsx): no folder of its contents
     DL_CIA_NOMEM = -4,
-    DL_CIA_ERROR = -5         // the title is there but its virtual CIA could not be made (the module's own words are in `why`, in Italian)
+    DL_CIA_ERROR = -5         // the title is there but its virtual CIA could not be made (the module's own words are in `why`: "certs.db: ..." when the system's certificates could not be read)
 };
 // Opens the virtual CIA of `tid` and says how big it is. One that is open is closed first.
 int dl_cia_open(uint64_t tid, uint64_t* size, char* why, size_t why_size);
+// What the virtual CIAs stand on, in one line for a log: certs.db read as the DIFF container it is (its size, the active table, the three certificates
+// of the retail chain by name and size, the chain's SHA-256) or why it could not be (no keys, not read from the NAND, which step failed).
+// 0 = the chain is the retail one; -1 = it is not (the line says why). `out` is always written.
+int dl_certs_report(char* out, size_t out_size);
 // Reads `len` bytes at `off`. 0 = done.
 int dl_cia_read(uint64_t off, uint8_t* buf, size_t len);
 void dl_cia_close(void);
@@ -147,6 +157,8 @@ typedef struct {
     uint64_t sent_bytes;    // everything the radio sent, new blocks and repeated ones, in bytes
     double mibps;           // speed on the new blocks
     int cur_title;          // the title being sent (-1 none)
+    int net_down;           // the room is lost: 0 no, 1 being made again, 2 the wireless stopped (the switch)
+    unsigned net_down_s;    // for how many seconds
     int n_clients;
     struct {
         int down;           // 0..100

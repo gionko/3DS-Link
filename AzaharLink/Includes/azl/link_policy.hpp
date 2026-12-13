@@ -192,6 +192,15 @@ public:
             prefer_real_mac_ = false;
             last_attempt_ms_ = 0;
             step.note = Note::MacTaken;
+        } else if (error == RoomClient::Error::MacCollision && asked_room_mac_) {
+            // The MAC the room gave us before (PreferredMac) is still taken past the window of our own old link: someone
+            // else has it. Forget it and take whatever address the room hands out, at once - never a reason to give up
+            // (the answer stays this until the next attempt asks again).
+            if (room_mac_known_) {
+                room_mac_known_ = false;
+                last_attempt_ms_ = 0;
+                step.note = Note::MacTaken;
+            }
         } else if (error == RoomClient::Error::NameCollision && in.nickname_automatic && !nickname_suffixed_) {
             nickname_suffixed_ = true;
             last_attempt_ms_ = 0;
@@ -257,6 +266,35 @@ public:
         platform::LockGuard<platform::Mutex> lock(m_);
         lost_ms_ = 0;
         old_link_said_ = false;
+    }
+    /// The same, with the MAC the room gave this member. Once a MacCollision made us take a room-assigned MAC, that one is
+    /// remembered: the attempts after a loss ask for it again (PreferredMac). Otherwise the room hands out a new one at
+    /// each join, and LossGuard, which keeps the game's session only for the same member, could never keep it.
+    void NoteJoined(const Mac& mac) {
+        platform::LockGuard<platform::Mutex> lock(m_);
+        lost_ms_ = 0;
+        old_link_said_ = false;
+        asked_room_mac_ = false;
+        if (!prefer_real_mac_) {
+            room_mac_ = mac;
+            room_mac_known_ = true;
+        }
+    }
+    /// The MAC an attempt asks the room for (Plugin::Connect, once per attempt): the console's own while prefer_real_mac();
+    /// after a MacCollision changed it, the one the room gave at the last join, but only within kOldLinkMs of a loss
+    /// (there a MacCollision on it is our own old link, waited out as such, and past it one makes Update forget it);
+    /// else none (the room hands one out).
+    Mac PreferredMac(u64 now_ms, const Mac& console_mac) {
+        platform::LockGuard<platform::Mutex> lock(m_);
+        asked_room_mac_ = false;
+        if (prefer_real_mac_) {
+            return console_mac;
+        }
+        if (room_mac_known_ && lost_ms_ != 0 && now_ms - lost_ms_ < kOldLinkMs) {
+            asked_room_mac_ = true;
+            return room_mac_;
+        }
+        return kNoPreferredMac;
     }
     /// 1.1.4 (route B, spec 8 D-B9): for ms from the launch a name, MAC or console id collision does not change who we are (the MAC of the
     /// console, the name without a suffix) and a full room is not given up (the room checks its slots first): it is tried again on the
@@ -361,6 +399,9 @@ private:
     u32 attempts_ = 0;
     u64 last_attempt_ms_ = 0;
     u64 lost_ms_ = 0;
+    Mac room_mac_{};                 ///< the room-assigned MAC of the last join (NoteJoined, with prefer_real_mac_ false)
+    bool room_mac_known_ = false;    ///< ... is there one
+    bool asked_room_mac_ = false;    ///< the last attempt asked the room for it (PreferredMac)
     // The console's WiFi, as the shared page says (see kWifiConnected): until it has read "connected" once it holds
     // nothing back.
     bool wifi_polled_ = false;
@@ -431,7 +472,9 @@ public:
                 sleeping_ = true;
             }
         }
-        if (sleeping_.load() && !woke && now_ms - enter_ms_ > kWakeWaitMs) {
+        // (signed: Enter() runs on the game's thread and can stamp a time a few ms LATER than the now_ms this thread read before it - unsigned,
+        // that difference wraps to about 4e9 and a sleep that just began would be closed at once)
+        if (sleeping_.load() && !woke && static_cast<s32>(now_ms - enter_ms_.load()) > static_cast<s32>(kWakeWaitMs)) {
             r.timed_out = woke = true;
         }
         r.woke = woke && sleeping_.exchange(false);

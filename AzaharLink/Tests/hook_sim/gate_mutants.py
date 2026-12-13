@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Proof of the proof for Tests/hook_sim/gate_sim.py: one defect at a time in Sources/ctr/gate.s, and the emulator test must fail.
 
-    python Tests/hook_sim/gate_mutants.py [project-folder]      (Git Bash on the host: Docker for the assembler, `unicorn` for the emulator)
+    python Tests/hook_sim/gate_mutants.py [project-folder]      (Git Bash or Linux on the host: Docker for the assembler, `unicorn` for the emulator)
 
 The real source is never touched: each mutant is written to analysis/gate_mut/gate.s and assembled from there (build_gate.sh,
 GATE_SRC). The unchanged gate goes through the same pipeline first and must pass.
@@ -84,17 +84,28 @@ MUTANTS = [
 
 
 def win(path):
+    """the folder as Docker Desktop wants it on Windows (Git Bash, MSYS2); elsewhere the path as it is"""
+    if os.name != 'nt' and not sys.platform.startswith(('cygwin', 'msys')):
+        return path
     try:
         return subprocess.run(['cygpath', '-w', path], capture_output=True, text=True).stdout.strip() or path
     except OSError:
         return path
 
 
+def docker_user():
+    """on a Linux host the files the container writes (analysis/gate_mut/sim) are made as the user who runs this, not as root, so that
+    the folder can be removed at the end; Docker Desktop on Windows gives them to the user by itself"""
+    if sys.platform.startswith('linux') and hasattr(os, 'getuid'):
+        return ['--user', '%d:%d' % (os.getuid(), os.getgid())]
+    return []
+
+
 def run(source_text):
     os.makedirs(WORK, exist_ok=True)
     with open(WORK + '/gate.s', 'w', encoding='utf-8', newline='\n') as f:
         f.write(source_text)
-    cmd = ['docker', 'run', '--rm', '-v', win(ROOT) + ':/src', '-w', '/src', '-e', 'GATE_SRC=analysis/gate_mut/gate.s',
+    cmd = ['docker', 'run', '--rm'] + docker_user() + ['-v', win(ROOT) + ':/src', '-w', '/src', '-e', 'GATE_SRC=analysis/gate_mut/gate.s',
            'devkitpro/devkitarm', 'bash', 'Tests/hook_sim/build_gate.sh', 'analysis/gate_mut/sim']
     b = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, MSYS_NO_PATHCONV='1'))
     if b.returncode != 0:

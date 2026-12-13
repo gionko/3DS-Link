@@ -99,6 +99,8 @@ struct ChildRow {
     bool owned = true;    ///< the record has its slot of the registry (IsOwnedGuestTid): only then does the app remove it
 };
 std::vector<ChildRow> InstalledChildren();
+/// (1.1.5) How many children are ready: the records Installed and ours whose title AM still lists (CountsAsReady). One list of the SD card's titles for all of them.
+int ReadyGuests();
 
 /// What the look of Download Play > Enable games found, in its own thread (spec 9 point 5): the rows, the children with their space, the games to read
 /// (no record, children.cache knows nothing of them at their versions: one Probe each), and the game in the slot when it is not one of the scan's.

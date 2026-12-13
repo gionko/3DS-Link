@@ -42,7 +42,7 @@ echo "== the cycle: the model does not depend on the app"
 python3 "$TOOLS/make_model.py" "$OUT/3dslink-child.cia" "$OUT/model_seed/model_of_reference.bin" | cut -c1-150 || rc=1
 $CHK agree "$OUT_MODEL" "$OUT/model_seed/model_of_reference.bin" || rc=1
 echo "== what a version stands for (the guard of the registry)"
-if [ "${GUARD:-check}" = "register" ]; then
+if [ "${GUARD:-check}" = "register" ] && [ "$rc" = 0 ]; then   # (registers only a chain that holds; build_all.sh --register does it at its very end)
   python3 "$TOOLS/version.py" guard "$OUT/3dslink.cia" "$OUT_MODEL" "$PLUGIN_3GX" "$PKG/releases.tsv" || rc=1
 else
   python3 "$TOOLS/version.py" guard "$OUT/3dslink.cia" "$OUT_MODEL" "$PLUGIN_3GX" "$PKG/releases.tsv" --check-only || rc=1

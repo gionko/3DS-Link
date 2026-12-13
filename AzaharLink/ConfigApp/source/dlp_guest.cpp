@@ -12,6 +12,7 @@
 
 #include "../titleshare_host/delivery.h"
 #include "azl/dlp_children.hpp"
+#include "banner_bin.h" // 3DS Link's banner (data/banner.bin, DlpLink/tools/make_banner.sh): the compositor puts it in the ExeFS of every child
 #include "copyworker.hpp"
 #include "delivery.hpp"
 #include "dlp_guest_am.hpp"
@@ -74,9 +75,6 @@ struct Run {
 
 std::unique_ptr<Run> g_run;
 int g_runs_ended = 0; // (TakeEnds: RunsEnded)
-// (the build 2f) the system refused the hidden form once in this session (RunIn::hidden_refused): the next children go to the old form at once.
-// Written by the run's thread, read by the next run's: one run at a time.
-std::atomic<bool> g_hidden_refused{false};
 
 void JoinLook();       // (the look of Download Play > Enable games, at the end of the file)
 bool LookUnderWay();
@@ -168,7 +166,7 @@ std::string HomeIconLine(const char* when, u64 am) {
 
 // (the build 2h) the name of a form in the log of the children (DPAPP-2j: M3c1 is the hidden form made, the system form the build 2h's)
 const char* FormName(u8 form) {
-    return form == kFormSystem ? "system (build 2h)" : (form == kFormDlpChild ? "hidden, M3c1" : "old");
+    return form == kFormSystem ? "system (build 2h)" : (form == kFormDlpChild ? "hidden, M3c1 (builds before)" : "application, listed in HOME");
 }
 
 const char* ActName(Act a) {
@@ -189,12 +187,22 @@ struct Console final : WorkConsole {
     Run* run = nullptr;
     const Keys* keys = nullptr;
     ContentSource source;
+    bool certs_logged = false;
     Handle install = 0;
 
     int OpenContent(u64 game, bool card, Route* route) override {
         const int rc = source.Open(game, card, keys, route);
-        LogLine(run, "guest: source of %016llX: route F 0x%08lX, route K %d -> %d", static_cast<unsigned long long>(game),
-                static_cast<unsigned long>(source.route_f()), source.route_k(), rc);
+        LogLine(run, "guest: source of %016llX: route F 0x%08lX, route K %d -> %d%s%s%s", static_cast<unsigned long long>(game),
+                static_cast<unsigned long>(source.route_f()), source.route_k(), rc, source.route_k_why()[0] != 0 ? ", why \"" : "", source.route_k_why(),
+                source.route_k_why()[0] != 0 ? "\"" : "");
+        if (source.route_k() != 1 && !certs_logged) {
+            // (route K was tried: the one reading of certs.db it stands on, once a run, so that one test shows the cause: the container, the three
+            // certificates by name and size, the chain's SHA-256)
+            certs_logged = true;
+            char report[400];
+            const int ok = dl_certs_report(report, sizeof(report));
+            LogLine(run, "guest: %s%s", ok == 0 ? "" : "PROBLEM: ", report);
+        }
         return rc;
     }
     bool ReadContent(u64 off, u8* buf, u32 len) override {
@@ -449,7 +457,8 @@ void RunMain(void* arg) {
     in.firm = &FirmOf;
     in.fctx = &firm;
     in.clock_ms = &Ms;
-    in.hidden_refused = &g_hidden_refused; // (the build 2f: the memo of the session)
+    in.banner = banner_bin;
+    in.banner_size = banner_bin_size;
     // (the build 2h) the cache of the ids the look wrote (ids.cache): every write of the run is held against it, the console read again right before
     // (dlp_guest_ids.hpp R8). None that reads whole: made now from the console. A run of looks only writes nothing to AM: no census
     IdCensus ids;
@@ -654,7 +663,8 @@ Looked LookAround(const std::vector<const titles::Game*>& games, u64 wanted, boo
             }
             s.other_form_present = true;
             const bool mine = read_of[x] && ours[0] != '\0' && !OtherProduct(product_of[x], ours) &&
-                              (record != nullptr || (c != nullptr && c->has_child && version_of[x] == c->child_version));
+                              (record != nullptr || (c != nullptr && c->has_child &&
+                                   IsOwnOrRaised(c->child_version, version_of[x])));
             all_others_ours = all_others_ours && mine;
         }
         s.other_form_ours = s.other_form_present && all_others_ours;
@@ -989,6 +999,27 @@ std::vector<ChildRow> InstalledChildren() {
         rows.push_back(row);
     }
     return rows;
+}
+
+int ReadyGuests() {
+    // (the screen's thread: the project's rule - no AM while an install of the worker is under way, its IPC would wait behind it) while a run is on, the last count AM gave
+    // stands (or, with none yet, the records alone: Presence::Unknown counts, nothing is decided without AM); the page counts again when the run ends
+    static std::atomic<int> last{-1};
+    const bool busy = Running();
+    if (busy && last.load() >= 0) {
+        return last.load();
+    }
+    int n = 0;
+    std::vector<u64> sd;
+    const bool listed = !busy && ListSdTitles(&sd);
+    for (const Guest& g : LoadGuests()) {
+        u16 version = 0;
+        n += CountsAsReady(g, IsOwnedGuestTid(g.prepared), listed ? PresenceIn(&sd, g.prepared, g.form, &version) : Presence::Unknown) ? 1 : 0;
+    }
+    if (!busy) {
+        last.store(n);
+    }
+    return n;
 }
 
 std::vector<GameView> LookAtGames(const std::vector<const titles::Game*>& games, std::atomic<int>* done, const IdCensus* census) {

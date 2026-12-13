@@ -291,6 +291,9 @@ std::string GuestText(const Guest& g) {
     if (g.console != 0) {
         t += "console=" + Dec(g.console) + "\n"; // (DPAPP-2h-sec: the console the ticket word holds on; an older app skips it)
     }
+    if (g.am_version_known) {
+        t += "am_version=" + Dec(g.am_version) + "\n"; // (DPAPP-visible: the version AM lists the title at; a record without it has the title at child_version)
+    }
     return t;
 }
 
@@ -359,6 +362,10 @@ bool ParseGuest(const std::string& text, Guest* out) {
             ok = v == "ours" || v == "other";
             g.ticket_known = ok;
             g.ticket_ours = v == "ours";
+        } else if (key == "am_version") {
+            // (DPAPP-visible) the version AM lists the title at: a value that does not read is a record refused (a title would be judged "not the child")
+            ok = ReadDec(v, 0xFFFF, &n);
+            SetAmVersion(g, static_cast<u16>(n));
         } else if (key == "console") {
             // (DPAPP-2h-sec) the console the ticket word was written on: a value that does not read is a record refused (never taken for this one)
             ok = ReadDec(v, 0xFFFFFFFFu, &n) && n != 0;
@@ -925,7 +932,8 @@ StartReport SweepAtStart(StartConsole& console) {
             console.DeletePending(g.prepared, g.form); // (the new run's, cut before its Finish; Revert is of the same form only: prev_installed)
             g.state = GuestState::Installed;
             g.prev_installed = false;
-            g.child_version = g.prev_version;
+            g.child_version = OwnVersionListed(g, g.prev_version); // (the old child's own version: the record's, when it already says the version AM lists - composer 0 included)
+            SetAmVersion(g, g.prev_version);
             g.composer = 0;
             SaveGuest(g);
             std::remove(PartPath(g.prepared).c_str());
@@ -939,7 +947,8 @@ StartReport SweepAtStart(StartConsole& console) {
             // next look (DropOtherForm), never deleted here. What AM may have begun of the new id is cancelled (THAT title's)
             console.DeletePending(g.prepared, g.form);
             g.state = GuestState::Installed;
-            g.child_version = version;
+            g.child_version = OriginalVersion(version, kComposerVersion); // (DPAPP-visible: the new form's title is at the composer's raise)
+            SetAmVersion(g, version);
             g.composer = 0;
             g.prev_installed = false;
             g.prev_version = 0;
@@ -971,7 +980,8 @@ StartReport SweepAtStart(StartConsole& console) {
             g.ticket_known = false; // (the old child's ticket: the builds before did not say whose it is - TicketMayGo's legacy rule)
             g.ticket_ours = false;
             g.state = GuestState::Installed;
-            g.child_version = g.prev_other_version;
+            g.child_version = OwnVersionListed(g, g.prev_other_version); // (the old child's own version: the record's, when it already says the version AM lists)
+            SetAmVersion(g, g.prev_other_version);
             g.prev_other = false;
             g.prev_other_version = 0;
             g.prev_installed = false;

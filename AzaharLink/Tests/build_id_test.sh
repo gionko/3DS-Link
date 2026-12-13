@@ -14,6 +14,10 @@
 set -e
 [ "$BUILD_ID_TEST" = skip ] && { echo "build id test: skipped"; exit 0; }
 TREE=${1:-$(cd "$(dirname "$0")/.." && pwd)}
+# (Docker on Linux writes the mounted folder as the container's user, root unless told: the copy could not be removed at the end, and
+#  the EXIT trap, under set -e, would turn a pass into a failure. Docker Desktop under Git Bash has no such owner: nothing added there.)
+DOCKER_USER=""
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) ;; *) DOCKER_USER="--user $(id -u):$(id -g)" ;; esac
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 tar -C "$TREE" --exclude=Build --exclude=analysis --exclude='*.elf' --exclude='*.3gx' --exclude=dist --exclude=Tests \
@@ -21,7 +25,7 @@ tar -C "$TREE" --exclude=Build --exclude=analysis --exclude='*.elf' --exclude='*
 # (of the app's folder the plugin builds ONE file, by name: the wire of the Download Play host library, 1.1.3 - Makefile, DLPH_WIRE)
 tar -C "$TREE" -cf - ConfigApp/dlph/dlph_wire.c ConfigApp/dlph/dlph_wire.h | tar -xf - -C "$WORK"
 build() {
-  (cd "$WORK" && MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W 2>/dev/null || pwd):/src" -w /src \
+  (cd "$WORK" && MSYS_NO_PATHCONV=1 docker run --rm $DOCKER_USER -v "$(pwd -W 2>/dev/null || pwd):/src" -w /src \
       pablomk7/libctrpf:0.8.0 make >"$WORK/build.log" 2>&1) || { tail -20 "$WORK/build.log"; echo "build id test FAILED: the build failed"; exit 1; }
 }
 # every date / time string of the program (plugin.cpp's __DATE__ and __TIME__, or build_id.cpp's one string, and whatever else carries one)

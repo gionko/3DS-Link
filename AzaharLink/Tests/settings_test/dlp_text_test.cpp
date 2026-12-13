@@ -138,6 +138,19 @@ static void TestFailures() {
         CHECK(with.size() > dlp::FailureText(f, "").size() && with.find("sdmc:/x/child.cia") != std::string::npos);
         CHECK(with.back() != ' ' && with.front() != ' ');
     }
+    // 12/12: who is offered "Try again" (A). The wireless that was off when the page opened is one: the user switches it on and presses A.
+    CHECK(dlp::FailureCanTryAgain(dlp::Failure::Wireless, false) && dlp::FailureCanTryAgain(dlp::Failure::Wireless, true));
+    CHECK(dlp::FailureCanTryAgain(dlp::Failure::BadChild, false));
+    CHECK(dlp::FailureCanTryAgain(dlp::Failure::Prepare, true) && !dlp::FailureCanTryAgain(dlp::Failure::Prepare, false));
+    {
+        const dlp::Failure never[] = {dlp::Failure::None,    dlp::Failure::NoChild,  dlp::Failure::NoMac,  dlp::Failure::Library, dlp::Failure::Room,
+                                      dlp::Failure::Thread,  dlp::Failure::NoBoot9,  dlp::Failure::NoModel, dlp::Failure::NoPlugin, dlp::Failure::NoSource,
+                                      dlp::Failure::NoKeys,  dlp::Failure::BadAppFile};
+        for (const dlp::Failure f : never) {
+            CHECK(!dlp::FailureCanTryAgain(f, true) && !dlp::FailureCanTryAgain(f, false));
+        }
+    }
+    CHECK(dlp::FailureText(dlp::Failure::Wireless, "").find("A tries again.") != std::string::npos);
     // the ways the package that is handed out can fail to be there: each has a title and a text, and none is silent
     // (1.1.4, spec 9: no failure says "switched off" any more: the switch of Settings is gone)
     const dlp::Failure before[] = {dlp::Failure::NoBoot9, dlp::Failure::NoModel,    dlp::Failure::NoPlugin,
@@ -246,21 +259,7 @@ static void TestPrepareWords() {
     CHECK(std::string(dlp::kPrepareWaitScanNote).find("key") != std::string::npos && std::strlen(dlp::kPrepareCopyStage) > 10);
 }
 
-// (the build 2f, B2) who hosts a game's Download Play: a console with 3DS Link only for the rows of RealDlp, Azahar for every game
-static void TestHostsNote() {
-    const std::string real = "Hosts: a console with 3DS Link, or Azahar.";
-    const std::string azahar = "Hosts: Azahar only, not a console with 3DS Link yet.";
-    CHECK(dlp::HostsNote(0x00040000000F8200ull) == real);   // Mario Party: Island Tour (Europe), RealDlp
-    CHECK(dlp::HostsNote(0x00040000001D1A00ull) == real);   // Luigi's Mansion (Europe), RealDlp
-    CHECK(dlp::HostsNote(0x000400000010C000ull) == azahar); // Kirby Triple Deluxe, Lobby
-    CHECK(dlp::HostsNote(0x000400000007C800ull) == azahar); // Mario Tennis Open, Lobby
-    CHECK(dlp::HostsNote(0x0004000000086300ull) == azahar); // a game with no row
-    CHECK(dlp::HostsNote(0x00040001000F8200ull) == azahar); // (a child is no application: DlpOf says nothing)
-    CHECK(real.size() <= 60 && azahar.size() <= 60);         // (one line of the sheet, after "Ready. ")
-}
-
 int main() {
-    TestHostsNote();
     TestGate();
     TestPrepareWords();
     TestVersion();

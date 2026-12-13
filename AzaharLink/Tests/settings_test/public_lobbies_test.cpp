@@ -1,11 +1,58 @@
 // public_lobbies_test: what the page "Public lobbies" decides (ConfigApp/source/public_lobbies.hpp, plain C++): the lines of the list and of the
 // user's file, what a new list keeps and takes away, the room in use that left the list, the titles and their regions, the order, the colours of
-// the ping, the filters, the search, Quick join and the order of the members.
+// the ping, the filters, the search, Quick join and the order of the members (the same order as before it was computed once per member, and cheap
+// for a room of 254 members with names of 255 bytes).
 #include <cstdio>
+#include <cstdlib>
+#include <new>
 
 #include "public_lobbies.hpp"
 
 using namespace lobbies;
+
+// The allocations made while g_count_allocations is set (the cost of MemberOrder: every key it builds again is one more).
+static bool g_count_allocations = false;
+static long g_allocations = 0;
+
+void* operator new(std::size_t size) {
+    if (g_count_allocations) {
+        ++g_allocations;
+    }
+    if (void* q = std::malloc(size ? size : 1)) {
+        return q;
+    }
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t size) {
+    return operator new(size);
+}
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    if (g_count_allocations) {
+        ++g_allocations;
+    }
+    return std::malloc(size ? size : 1);
+}
+void* operator new[](std::size_t size, const std::nothrow_t& tag) noexcept {
+    return operator new(size, tag);
+}
+void operator delete(void* q, const std::nothrow_t&) noexcept {
+    std::free(q);
+}
+void operator delete[](void* q, const std::nothrow_t&) noexcept {
+    std::free(q);
+}
+void operator delete(void* q) noexcept {
+    std::free(q);
+}
+void operator delete[](void* q) noexcept {
+    std::free(q);
+}
+void operator delete(void* q, std::size_t) noexcept {
+    std::free(q);
+}
+void operator delete[](void* q, std::size_t) noexcept {
+    std::free(q);
+}
 
 static int g_failures = 0;
 #define CHECK(cond)                                                    \
@@ -275,6 +322,109 @@ static void Members_() {
     CHECK(order[4] == 0 && order[5] == 5); // (who plays nothing last)
 }
 
+// The order as it was computed before (the groups found again at every comparison): the reference the order of today must keep.
+static std::vector<std::size_t> MemberOrderBefore(const Probe& p, const std::vector<Owned>& owned, const Titles& titles) {
+    auto game_of = [&](const Member& m) {
+        const Title* t = titles.Find(m.game_id);
+        return t ? std::string(t->family, 3) : (m.game_id ? "#" + m.game : std::string());
+    };
+    std::vector<std::string> games;
+    std::vector<int> counts;
+    for (const Member& m : p.members) {
+        const std::string g = game_of(m);
+        if (g.empty()) {
+            continue;
+        }
+        auto it = std::find(games.begin(), games.end(), g);
+        if (it == games.end()) {
+            games.push_back(g);
+            counts.push_back(1);
+        } else {
+            ++counts[static_cast<std::size_t>(it - games.begin())];
+        }
+    }
+    std::vector<std::size_t> order(p.members.size());
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        order[i] = i;
+    }
+    auto rank = [&](std::size_t i) {
+        const Member& m = p.members[i];
+        const std::string g = game_of(m);
+        if (g.empty()) {
+            return std::make_pair(1, 0);
+        }
+        const int count = counts[static_cast<std::size_t>(std::find(games.begin(), games.end(), g) - games.begin())];
+        const int mine = MatchOf(m, owned, titles) != Match::None ? 1 : 0;
+        return std::make_pair(0, -(count * 2 + mine));
+    };
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        const auto ra = rank(a), rb = rank(b);
+        if (ra != rb) {
+            return ra < rb;
+        }
+        return game_of(p.members[a]) < game_of(p.members[b]);
+    });
+    return order;
+}
+
+static void MembersSameOrder_() {
+    const Titles t = MakeTitles();
+    // known ids (families BFG, EKJ, ATK, BCE, AM, an update and a DLC), unknown ones, nothing; names shared by different ids and different
+    // names for one id (the unknown ones are grouped by name)
+    const std::uint64_t ids[] = {0, 0, 0x126100, 0x126300, 0x11D700, 0x55D00, 0x55E00, 0x7E900, 0x69F00, 0x16E700, 0x16E600, 0x30700,
+                                 0x0004000E00126100ull, 0x0004008C0007E900ull, 0x999900, 0x999A00, 0x123400};
+    const char* names[] = {"", "MH4U", "Tekken", "Odd", "Odd game", "A", "B", "Pokemon X"};
+    const std::vector<Owned> owned_sets[] = {
+        {},
+        {{0x7E900, t.Find(0x7E900)}},
+        {{0x126100, t.Find(0x126100)}, {0x55E00, t.Find(0x55E00)}},
+        {{0x999900, nullptr}, {0x11D700, t.Find(0x11D700)}, {0x16E600, t.Find(0x16E600)}},
+    };
+    std::uint32_t seed = 12345;
+    auto next = [&](std::uint32_t n) {
+        seed = seed * 1103515245u + 12345u;
+        return (seed >> 16) % n;
+    };
+    int differ = 0;
+    for (int round = 0; round < 3000; ++round) {
+        std::vector<Member> members(next(24));
+        for (Member& m : members) {
+            m = M(names[next(8)], ids[next(17)]);
+        }
+        const Probe p = Online(30, members);
+        const std::vector<Owned>& owned = owned_sets[next(4)];
+        if (MemberOrder(p, owned, t) != MemberOrderBefore(p, owned, t)) {
+            ++differ;
+        }
+    }
+    CHECK(differ == 0);
+}
+
+static void MembersHostile_() {
+    // a room that says it has 254 members, each playing an unknown title with its own name of 255 bytes of the same beginning, and a user with
+    // many titles: the order is computed once per member, not at every comparison
+    const Titles t = MakeTitles();
+    std::vector<Owned> owned;
+    for (std::uint32_t i = 0; i < 300; ++i) {
+        owned.push_back({0x200000 + i * 0x100, nullptr});
+    }
+    owned.push_back({0x7E900, t.Find(0x7E900)});
+    std::vector<Member> members;
+    for (int i = 0; i < 254; ++i) {
+        char tail[8];
+        std::snprintf(tail, sizeof tail, "%03d", (i * 37) % 254);
+        members.push_back(M((std::string(252, 'A') + tail).c_str(), 0x0004000000A00000ull + static_cast<std::uint64_t>(i) * 0x100));
+    }
+    const Probe p = Online(30, members, 254);
+    g_allocations = 0;
+    g_count_allocations = true;
+    const std::vector<std::size_t> order = MemberOrder(p, owned, t);
+    g_count_allocations = false;
+    std::printf("public_lobbies_test: MemberOrder of 254 hostile members: %ld allocations\n", g_allocations);
+    CHECK(g_allocations <= 4 * 254 + 64); // (a few per member; before, several per comparison: thousands)
+    CHECK(order == MemberOrderBefore(p, owned, t));
+}
+
 int main() {
     Lines_();
     Local_();
@@ -285,6 +435,8 @@ int main() {
     Search_();
     Quick_();
     Members_();
+    MembersSameOrder_();
+    MembersHostile_();
     std::printf("public_lobbies_test: %s (%d failure%s)\n", g_failures ? "FAILED" : "ok", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;
 }

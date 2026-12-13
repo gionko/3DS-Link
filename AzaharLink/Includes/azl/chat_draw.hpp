@@ -321,6 +321,21 @@ inline u32 DrawChatLines(const gfx::Surface& s, const View& v, u32 shown, int co
     int y = top ? kTopY : (corner == kBottomRight ? BottomRightY(notices) : kBottomY);
     const int below = limit == kNoLimit || limit > s.h ? s.h : limit; // (a top stack ends above this row)
     const int above = limit == kNoLimit || limit < 0 ? 0 : limit;     // (a bottom stack begins at this row or under it)
+    if (top && limit != kNoLimit) {
+        // A top stack before the other one: the newest blocks that fit above `below`, counted from the newest up, so that the oldest go
+        // first, as in a bottom corner (with no limit the five blocks always fit: 8 + 5 x 32 + 4 x 4 = 184 rows).
+        int rows = kTopY;
+        u32 fit = 0;
+        while (fit < shown) {
+            const int h = BlockHeight(WrapLine(v.lines[count - 1 - fit]).lines);
+            if (rows + h > below) {
+                break;
+            }
+            rows += h + kGapY;
+            ++fit;
+        }
+        shown = fit;
+    }
     u32 drawn = 0;
     if (shown != 0) {
         const u32 text_raw = gfx::Raw(kText, s.format), bg_raw = gfx::Raw(kBg, s.format);

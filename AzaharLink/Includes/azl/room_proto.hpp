@@ -199,6 +199,10 @@ constexpr std::size_t kKeepGameName = 255;    ///< NOT less: the plugin learns i
                                               ///< change what the Azahar clients are told
 constexpr std::size_t kKeepHostUsername = 64; ///< shown by the app only
 constexpr std::size_t kKeepNickname = 32;     ///< the room accepts 4 to 20 characters
+/// How many members a room's information may list (2026-12-03): Azahar's room takes at most MaxConcurrentConnections = 254 (room.h). A
+/// packet that lists more is refused whole, like any malformed one: without the cap a room could make the plugin allocate about 1900
+/// members (size / 34 of a 64 KB packet) on every join or leave. NOT member_slots: a moderator may join a full room.
+constexpr u32 kMaxRoomMembers = 254;
 
 struct MemberInfo {
     std::string nickname;

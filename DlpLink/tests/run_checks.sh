@@ -1,11 +1,14 @@
 #!/bin/bash
 # run_checks.sh -- test del pacchetto (dentro Docker devkitarm, dalla radice del repo):
-#   MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/src" -w /src devkitpro/devkitarm bash DlpLink/tests/run_checks.sh
+#   MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W 2>/dev/null || pwd):/src" -w /src devkitpro/devkitarm bash DlpLink/tests/run_checks.sh
+#   (su Linux con vm.mmap_rnd_bits=32, Ubuntu 23.10 e dopo: l'ASan di gcc 12 dell'immagine puo' girare all'infinito su "AddressSanitizer:DEADLYSIGNAL"; allora
+#    docker run --rm --security-opt seccomp=unconfined -v "$(pwd):/src" -w /src devkitpro/devkitarm setarch x86_64 -R bash DlpLink/tests/run_checks.sh, come _publish/giro.sh)
 # 1) il verificatore deve dichiarare VALIDO il figlio che e' PARTITO su hardware (fixture, 144 KB)
 # 2) deve dichiarare VALIDI i due file appena costruiti (se ci sono in $OUT)
 # 3) deve SEGNALARE i guasti: 7 mutazioni su una copia del figlio costruito (selftest_verify.py)
 #    e i controlli della catena (check_chain.py) devono dire NO ai guasti che li riguardano (selftest_chain.py)
-# 4) ctrtool -y non deve dare FAIL oltre alle firme attese (ticket, TMD, intestazione NCCH; per l'app: ticket, TMD, AccessDescriptor)
+# 4) ctrtool -y non deve dare FAIL oltre alle firme attese, ognuna al piu' una volta (ticket, TMD, AccessDescriptor; per il figlio anche l'intestazione NCCH;
+#    con DLP_AD=file e nella fixture l'AccessDescriptor e' GOOD)
 # (il figlio di questi controlli, 3dslink-child.cia, e' il RIFERIMENTO: non si consegna, lo compone l'app)
 # 6) il compositore contro quel riferimento (dlpc_check.sh)   7) il modello che l'app porta davvero, fatto senza l'app (ship_check.sh)
 . "$(dirname "$0")/../tools/common.sh"
@@ -27,10 +30,16 @@ if [ -f "$OUT/3dslink-child.cia" ]; then
   python3 "$TOOLS/selftest_verify.py" "$OUT/3dslink-child.cia" "$OUT/child_romfs" || rc=1
   # il test negativo dei controlli della catena (check_chain.py): sa dire NO a un modello diverso, di un'altra versione, a un'immagine che manca, e SI' ai campi che makerom tira a sorte
   python3 "$PKG/tests/selftest_chain.py" "$OUT/child_model.bin" || rc=1
-  echo "== 4. ctrtool -y: FAIL ammessi"
-  for f in 3dslink.cia 3dslink-child.cia; do
-    echo "-- $f"; "$CTRTOOL" -v -y "$OUT/$f" 2>&1 | grep -E "FAIL|ERROR" | sed 's/  */ /g' | cut -c1-90
+  echo "== 4. ctrtool -y: FAIL/ERROR only for the expected signatures"
+  # the outside opinion fails the build: any other FAIL or ERROR, a missing GOOD hash line or a non-zero exit of ctrtool is a failure (DlpLink/tests/ctrtool_check.py),
+  # and the check itself must refuse broken copies of both CIAs (a byte of the ExeFS with and without the TMD repaired, a byte of the RomFS behind a repaired TMD, a cut file)
+  for kf in app:3dslink.cia child:3dslink-child.cia; do
+    k="${kf%%:*}"; f="${kf#*:}"
+    python3 "$PKG/tests/ctrtool_check.py" "$CTRTOOL" "$OUT/$f" --kind "$k" || rc=1
+    python3 "$PKG/tests/ctrtool_check.py" "$CTRTOOL" "$OUT/$f" --kind "$k" --selftest || rc=1
   done
+  # a signature that ctrtool finds GOOD is no fault: the hardware fixture carries the AccessDescriptor signed by Nintendo, like a child built with DLP_AD=file
+  if [ -f "$FIX" ]; then python3 "$PKG/tests/ctrtool_check.py" "$CTRTOOL" "$FIX" --kind child || rc=1; else echo "(the child of the hardware tests is not in this repository)"; fi
   # 6) the composer of the child (AzaharLink/ConfigApp/dlpc): from the model and the payload it makes the very file of step 2 (byte for byte, both variants);
   #    the proof is DlpLink/tests/dlpc_test.c (own script: it can also run alone, with -m32 or for the speed table)
   bash "$PKG/tests/dlpc_check.sh" || rc=1

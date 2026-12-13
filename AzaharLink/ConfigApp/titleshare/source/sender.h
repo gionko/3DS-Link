@@ -47,6 +47,8 @@ typedef struct {
     uint16_t cEff[TS_MAX_CLIENTS];                     // efficienza recente (per mille)
     uint32_t cDownBlocks[TS_MAX_CLIENTS];              // blocchi che il ricevente ha scaricato, sui titoli che vuole (la velocita' si ricava dalla differenza nel tempo)
     uint32_t cInstBlocks[TS_MAX_CLIENTS];              // blocchi che ha installato, sui titoli che vuole
+    int netDown;                                       // la stanza e' persa: 0 no, 1 la si rifa', 2 il servizio wireless e' fermo (l'interruttore)
+    uint32_t netDownS;                                 // da quanti secondi
     char msg[96];
 } ts_sender_stats;
 

@@ -9,6 +9,8 @@
 //   channel 1, host -> 0xFFFF:  the announcement, a group of 5 frames (768, 1448, 1448, 1448, 1464 bytes), only while a spectator is there
 //   channel 2, host -> client:  Auth (A1), StartDistribution (A3), FinishContentUpload (A5), the final with the passphrase (A7), the notice (A8)
 //   channel 2, client -> host:  the answers A2 (to A1), A4 (to A3), A6 (to A5), A9 (to A8); the final A7 is not answered
+//   channel 2, host -> client:  (2026-12-07) the fragments of the child (type 4, Data), only to an Azahar that asked for the content (an A4
+//                               of 0x38 bytes): a console never takes one (no parser here reads type 4: a console never receives a game)
 //
 // THE CHECKSUM. The library's (DlpLink/host/dlph_wire.c, built into the plugin by name: Makefile): the big-endian words summed, the
 // 1..3 trailing bytes high with zeros, the field at +8 counted as zero; then cnt = (seed[3] & 7) + 2 rounds of
@@ -42,11 +44,22 @@ constexpr std::size_t kFinalBytes = 0x20;           // A7
 constexpr std::size_t kNoticeBytes = 0x18;          // A8
 constexpr std::size_t kAuthAckBytes = 0x18;         // A2
 constexpr std::size_t kDistAckBytes = 0x18;         // A4 (no content needed)
-constexpr std::size_t kDistAckContentBytes = 0x38;  // A4 of a client that wants the child (a download: not this mode)
+constexpr std::size_t kDistAckContentBytes = 0x38;  // A4 of a client that wants the child (a download: an Azahar without the child)
 constexpr std::size_t kFinishAckBytes = 0x1C;       // A6
 constexpr std::size_t kNoticeAckBytes = 0x18;       // A9
 constexpr std::size_t kPassphraseAt = 0x14;         // in the final A7: the game's passphrase, 9 bytes (8 characters and a zero)
 constexpr std::size_t kPassphraseBytes = 9;
+
+// The child's content (2026-12-07, analysis/dlp-invio-figlio-2026-12-04/PROGETTO.md): the CIA in fragments of 1440 bytes, 182 to a block
+// (Azahar's content_fragment_size and dlp_content_block_length), each behind a header of 0x1C bytes (DLPSrvr_ContentDistributionFragment).
+constexpr u32 kFragmentBytes = 1440;
+constexpr u32 kBlockFragments = 182;
+constexpr std::size_t kDataHeaderBytes = 0x1C;
+/// How many fragments an Azahar client counts for the transfer_size of the announcement (GetNumFragmentsFromTitleSize: AlignUp(size,
+/// 1440) / 1440). A sender never sends a fragment past it: Azahar's client drops it only while nothing was lost before (STUDIO 1.3).
+constexpr u32 FragmentsFor(u32 transfer_size) {
+    return transfer_size / kFragmentBytes + (transfer_size % kFragmentBytes != 0 ? 1u : 0u);
+}
 
 /// The seed of the checksum of everything WE send (design 2.5): a constant, a parameter of every builder.
 inline constexpr u8 kTxSeed[4] = {0, 0, 0, 0};
@@ -78,7 +91,9 @@ enum class Why : u8 {
 };
 
 /// What a parser read. seq and rid are +0x0D, +0x0E..0F of the header: a client copies them into its answer. For an AuthAck (A2)
-/// rid is the client's id from the body (+0x16..17), the one the host then puts in every packet to that client.
+/// rid is the client's id from the body (+0x16..17), the one the host then puts in every packet to that client. For a FinishAck (A6,
+/// 2026-12-07) also finished (+0x14, finished_cur_block) and seq_ack (+0x16, big-endian: the blocks the client has completed); zero for
+/// every other kind. A sender of the child uses seq as the LABEL of its Finish: Azahar's client copies +0x0D..0F into the answer.
 struct Packet {
     Kind kind;
     Why why;
@@ -86,6 +101,8 @@ struct Packet {
     u8 seq;
     u8 rid[2];
     bool needs_content;
+    bool finished;
+    u32 seq_ack;
 };
 
 u32 Checksum(const u8 seed[4], const u8* p, std::size_t len);
@@ -108,6 +125,13 @@ std::size_t AnnounceFrame(u8* buf, unsigned index, u64 child_tid, u8 max_nodes, 
 std::size_t Auth(u8* buf, const u8 seed[4]);
 std::size_t StartDist(u8* buf, const u8 seed[4], u8 seq, const u8 rid[2]);
 std::size_t Finish(u8* buf, const u8 seed[4], u8 seq, const u8 rid[2]);
+/// The same with `label` at +0x0D (what the client's answer carries back) and `next_ack` at +0x14 (big-endian; Azahar's client does not
+/// read it). The four-argument Finish is this one with next_ack 0.
+std::size_t Finish(u8* buf, const u8 seed[4], u8 label, const u8 rid[2], u32 next_ack);
+/// A fragment of the child (2026-12-07): `n` bytes (1..kFragmentBytes) from `src`, fragment `frag` of block `block`, index 1, the
+/// client's id NOT put in (Azahar's host sends default_resp_id 00 00 00). Returns kDataHeaderBytes + n, or 0 (nothing written) for
+/// n == 0, n > kFragmentBytes, no source, or a source that overlaps the bytes it writes (the library zeroes the packet before it copies).
+std::size_t Data(u8* buf, const u8 seed[4], u32 block, u16 frag, const u8* src, u16 n);
 std::size_t Final(u8* buf, const u8 seed[4], u8 seq, const u8 rid[2], const u8 pass[kPassphraseBytes]);
 std::size_t Notice(u8* buf, const u8 seed[4], u8 seq, const u8 rid[2]);
 

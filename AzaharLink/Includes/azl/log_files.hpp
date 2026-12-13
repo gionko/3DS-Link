@@ -194,6 +194,15 @@ public:
         console_clock_ = now_os_ms;
     }
 
+    /// A main log that could not be opened (at the start, or after a rotation) is tried again by the writer's Flush, not before this
+    /// long since the last try: the card is the game's too, and a full or failing card is not asked at every pass. Never by
+    /// FlushWithin, nor once the launch is ending (BeginShutdown).
+    static constexpr u32 kLogReopenEveryMs = 10000;
+    /// The PC tests make the wait between two tries short.
+    void SetLogReopenEveryMs(u32 ms) {
+        log_reopen_every_ms_ = ms;
+    }
+
     bool log_open() const {
         return log_file_ != nullptr;
     }
@@ -263,7 +272,8 @@ private:
     // crumb_mutex_ held:
     void OpenCrumbLocked();
     void RotateLogLocked();
-    void WriteMainLocked(const std::string& text); ///< file_mutex_ held
+    /// file_mutex_ held. `may_reopen`: a main log without a file is tried again here when its time has come (kLogReopenEveryMs).
+    void WriteMainLocked(const std::string& text, bool may_reopen);
     void WriteDebug(const std::string& text);
     /// The lines other threads gave up on because a lock of the log was busy, and those dropped because the queue was full, said
     /// once in the log (the writer's Flush).
@@ -321,6 +331,11 @@ private:
     u64 last_capture_ms_ = 0;      ///< when the last pass of the capture began (atomic accesses; 0: none yet, so the first is due at once)
     const volatile u32* stop_capture_ = nullptr; ///< see SetStopCapture
     u64 shutdown_deadline_ms_ = 0; ///< 0: the launch is not ending; else the time the capture stops writing (atomic accesses)
+    // The main log without a file after a failed open (file_mutex_ held; at the end of the class: the plugin's tests find pending_ by
+    // its offset, Tests/chain_sim):
+    u32 log_reopen_every_ms_ = kLogReopenEveryMs;
+    u64 log_retry_at_ms_ = 0;   ///< 0: no failed open to try again; else the next try (WriteMainLocked) is not before then
+    u64 log_lost_since_ms_ = 0; ///< when the first of the failed opens in a row was (0: none), for the line the reopen writes
 };
 
 } // namespace azl

@@ -93,6 +93,15 @@ public:
     // its state 9 (bit s = node s + 2), the guests of the system's Download Play application that went to start their child. 0 for every
     // network but the real Download Play's adapter with its wait on; the lobby asks it in its state 9 only, and the hub to stay active.
     virtual u8 ChildrenAwaited() const { return 0; }
+    // 1.1.5 (verification of 2026-12-03), NOT pure, after ChildrenAwaited (contract K6/C8): the searcher took `host` from ScanRead for its game
+    // (its title, accepting; whether its list had room or not). The adapter of the real Download Play keeps such a host in its probes' cache
+    // (with six hosts or more a new one evicts only a host the game does not want); every other network ignores it.
+    virtual void ScanWanted(const Mac& host) { (void)host; }
+    // 1.1.5 (analysis/dlp-invio-figlio-2026-12-04/PROGETTO.md, step 7), NOT pure, after ScanWanted (contract K6/C8): the clients the host is sending
+    // its child to or that wait in line for it (bit s = node s + 2). While it is not 0 the lobby holds its state 6: nobody is thrown out at the START
+    // grace, which starts again when it is 0 (the START_ACK of a client comes when its child is installed). 0 for every network but the real
+    // Download Play's adapter with a feed of the child; the lobby asks it in its state 6 only.
+    virtual u8 Downloading() const { return 0; }
 
 protected:
     ~LobbyNet() = default;  // nobody deletes through the interface
@@ -1094,6 +1103,7 @@ private:
             }
             return;
         }
+        net_->ScanWanted(hg.host);  // (a host of the game: the adapter of the real Download Play keeps it in its cache of probes)
         if (g == nullptr) {
             for (u32 i = 0; i < max_groups_ && g == nullptr; ++i) {
                 g = (u_.scan.g[i].flags & kGroupUsed) == 0 ? &u_.scan.g[i] : nullptr;
@@ -1357,6 +1367,9 @@ private:
             // START is resent to those who have not confirmed; at kStartGraceMs they are thrown out; nobody left -> 8. (2026-11-15, D5) Not in a
             // poll that comes after a stall of kResendMs or more: the acks that waited in the room come in over the next rounds, one a round, and
             // a grace judged at once threw out clients that had confirmed (6 of 7 with Mario Kart 7, 2 of 3 with a title of four, a host stalled 1.5 s)
+            if (net_->Downloading() != 0) {
+                t0_ = now;  // (1.1.5: a child travels - the grace starts again from the last poll that saw it; START is resent, harmless)
+            }
             if (Elapsed(now, t0_) >= kStartGraceMs && (flags2_ & kF2Stalled) == 0) {
                 EjectState(kTrkAccepted, now);
                 srv_state_ = kSrvPassphrase;

@@ -168,8 +168,8 @@ Result DeletePrepared(u64 prepared, u8 form, bool drop_ticket, DeleteReport* rep
         }
         return kIdsRefused;
     }
-    // AM_DeleteTitle first: it takes the hidden form (00040001) away, which DeleteUserTitle refuses; DeleteUserTitle only for the old form, and only
-    // when AM_DeleteTitle failed (the way of the builds before 2f, kept as the fallback of that form)
+    // AM_DeleteTitle first: it takes the M3c1 form (00040001) away, which DeleteUserTitle refuses; DeleteUserTitle only for the application form
+    // (00040000, the form made now), and only when AM_DeleteTitle failed (the way of the builds before 2f, kept as the fallback of that form)
     r.title_rc = AM_DeleteTitle(MEDIATYPE_SD, am);
     if (R_FAILED(r.title_rc) && form == kFormApplication) {
         r.user_rc = AM_DeleteUserTitle(MEDIATYPE_SD, am);

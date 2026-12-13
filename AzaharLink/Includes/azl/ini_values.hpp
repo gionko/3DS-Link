@@ -243,6 +243,158 @@ inline KeyValue SplitLine(const std::string& line) {
     return kv;
 }
 
+/// Luma3DS's own settings file: the Setup app only reads it, for Rosalina's menu keys (key rosalina_menu_combo of the section [rosalina]).
+constexpr const char* kLumaConfigPath = "sdmc:/luma/config.ini";
+/// How much of that file Luma3DS reads (its tmpIniBuffer, 0x2400 bytes with the closing NUL): the rest is not there for it.
+constexpr std::size_t kLumaConfigReadBytes = 0x2400 - 1;
+/// Rosalina's menu keys when that file does not name them: Luma3DS's default (DEFAULT_MENU_COMBO, KEY_L | KEY_DDOWN | KEY_SELECT), also
+/// what Luma3DS falls back to when it refuses its file.
+constexpr const char* kRosalinaDefaultCombo = "L+Down+Select";
+/// A key of Rosalina's combo that no chord of ours can hold (ZL, ZR, Touch, the C-stick, the circle pad): one bit for all of them.
+constexpr unsigned kRosalinaOtherKey = 1u << 12;
+
+/// One value of rosalina_menu_combo as Luma3DS 13.x takes it (arm9/source/config.c, parseKeyComboOption): the names of its keyNames joined
+/// by '+', in any case, nothing else between them; in the bits of ChordBits. 0 for a value Luma3DS refuses (a name it does not know, an
+/// empty one, a '+' at the end): it then starts over from its defaults.
+inline unsigned LumaComboBits(const std::string& value) {
+    struct Key {
+        const char* name;
+        unsigned bit;
+    };
+    static const Key kKeys[] = {
+        {"a", 1u << 2}, {"b", 1u << 3}, {"select", 1u}, {"start", 1u << 1}, {"right", 1u << 11}, {"left", 1u << 10}, {"up", 1u << 8},
+        {"down", 1u << 9}, {"r", 1u << 7}, {"l", 1u << 6}, {"x", 1u << 4}, {"y", 1u << 5}, {"zl", kRosalinaOtherKey}, {"zr", kRosalinaOtherKey},
+        {"touch", kRosalinaOtherKey}, {"cstick right", kRosalinaOtherKey}, {"cstick left", kRosalinaOtherKey}, {"cstick up", kRosalinaOtherKey},
+        {"cstick down", kRosalinaOtherKey}, {"cpad right", kRosalinaOtherKey}, {"cpad left", kRosalinaOtherKey}, {"cpad up", kRosalinaOtherKey},
+        {"cpad down", kRosalinaOtherKey}};
+    unsigned bits = 0;
+    std::size_t start = 0;
+    for (;;) {
+        const std::size_t plus = value.find('+', start);
+        std::string name = value.substr(start, plus == std::string::npos ? std::string::npos : plus - start);
+        for (char& c : name) {
+            c = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+        }
+        bool known = false;
+        for (const Key& key : kKeys) {
+            if (name == key.name) {
+                bits |= key.bit;
+                known = true;
+            }
+        }
+        if (!known) {
+            return 0;
+        }
+        if (plus == std::string::npos) {
+            return bits;
+        }
+        start = plus + 1;
+    }
+}
+
+/// Rosalina's menu keys: `bits` in the bits of ChordBits (kRosalinaOtherKey for a key outside them), `text` as the file writes them.
+struct RosalinaCombo {
+    unsigned bits = 0;
+    std::string text;
+};
+/// Rosalina's menu keys from the text of sdmc:/luma/config.ini (empty: no file, or it could not be read). Read as Luma3DS 13.x reads it
+/// (arm9/source/config.c, readLumaIniConfig, and its inih, arm9/source/ini.c built with INI_STOP_ON_FIRST_ERROR=1): only its first
+/// kLumaConfigReadBytes, up to a NUL; lines of at most 199 bytes (INI_MAX_LINE: a longer one comes in pieces, each read as a line); the key only
+/// in the section [rosalina], names and section as they are, '=' or ':' between name and value, ';' or '#' at the start of a line and " ;"
+/// after a value begin a comment, the last of two lines wins, an indented line is more of the previous key's value (INI_ALLOW_MULTILINE).
+/// No file or no such key: Luma3DS's default, L+Down+Select. A line inih cannot read - a "[section" without its ']', a line with no '=' or ':' -
+/// stops the reading there and Luma3DS keeps what it had read before it (ini_parse_string's line number is >= 0 and no option was refused).
+/// A value Luma3DS refuses makes it start over from its defaults: a value of the key it does not take, an indented line after another key
+/// (taken here as always refused, which is what Luma3DS does for "name = value"; an indented value another key would accept, such as
+/// "  1", is the one case read differently: rare, by hand only).
+inline RosalinaCombo RosalinaComboFrom(const std::string& config_ini) {
+    RosalinaCombo combo;
+    combo.text = kRosalinaDefaultCombo;
+    combo.bits = LumaComboBits(combo.text);
+    const auto space = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'; };
+    const auto trim = [&space](const std::string& t) {
+        std::size_t begin = 0, end = t.size();
+        while (begin < end && space(t[begin])) {
+            ++begin;
+        }
+        while (end > begin && space(t[end - 1])) {
+            --end;
+        }
+        return t.substr(begin, end - begin);
+    };
+    // inih's find_chars_or_comment: the first byte of `stops` from `from` on, or a ';' after a blank, or the end
+    const auto stop_or_comment = [&space](const std::string& t, std::size_t from, const std::string& stops) {
+        bool was_space = false;
+        while (from < t.size() && stops.find(t[from]) == std::string::npos && !(was_space && t[from] == ';')) {
+            was_space = space(t[from]);
+            ++from;
+        }
+        return from;
+    };
+    std::string text = config_ini.substr(0, kLumaConfigReadBytes);
+    if (text.find('\0') != std::string::npos) {
+        text.erase(text.find('\0')); // (ini_parse_string reads up to the first NUL)
+    }
+    constexpr std::size_t kLumaLineBytes = 200 - 1; // (INI_MAX_LINE with its NUL: a longer line comes in pieces of 199 bytes)
+    std::string section, previous; // (previous: the name of the last key, cleared by a section, as inih's prev_name)
+    std::size_t at = 0;
+    while (at < text.size()) {
+        const std::size_t newline = text.find('\n', at);
+        const std::size_t whole = (newline == std::string::npos ? text.size() : newline + 1) - at;
+        const std::string raw = text.substr(at, whole < kLumaLineBytes ? whole : kLumaLineBytes);
+        const std::string line = at == 0 && raw.compare(0, 3, "\xEF\xBB\xBF") == 0 ? raw.substr(3) : raw;
+        at += raw.size();
+        const std::string start = trim(line);
+        if (start.empty() || start[0] == ';' || start[0] == '#') {
+            continue;
+        }
+        std::string name, value;
+        const bool more = !previous.empty() && space(line[0]);
+        if (more) {
+            name = previous; // (more of the previous key's value: the whole line, no comment taken off)
+            value = start;
+        } else if (start[0] == '[') {
+            const std::size_t close = stop_or_comment(start, 1, "]");
+            if (close == start.size() || start[close] != ']') {
+                return combo; // (no ']': inih stops here, Luma3DS keeps what it had read)
+            }
+            section = start.substr(1, close - 1);
+            previous.clear();
+            continue;
+        } else {
+            const std::size_t sep = stop_or_comment(start, 0, "=:");
+            if (sep == start.size() || start[sep] == ';') {
+                return combo; // (no '=' or ':': inih stops here, Luma3DS keeps what it had read)
+            }
+            name = trim(start.substr(0, sep));
+            value = start.substr(sep + 1);
+            value = trim(value.substr(0, stop_or_comment(value, 0, "")));
+            previous = name;
+        }
+        if (section != "rosalina" || name != "rosalina_menu_combo") {
+            if (more) {
+                return RosalinaComboFrom(std::string()); // (an indented line after another key: Luma3DS refuses the file)
+            }
+            continue;
+        }
+        const unsigned bits = LumaComboBits(value);
+        if (bits == 0) {
+            return RosalinaComboFrom(std::string()); // (Luma3DS's default)
+        }
+        combo.bits = bits;
+        combo.text = value;
+    }
+    return combo;
+}
+
+/// A chord of ours (ChordBits, Select always in) and Rosalina's combo one of which holds every key of the other: holding one completes the
+/// other on the way, and Rosalina's menu (it opens on (held & combo) == combo, sysmodules/rosalina/source/menu.c) and ours open together.
+/// The Setup app only warns of it: the user's choice is saved all the same.
+inline bool ChordMeetsRosalina(const std::string& chord, unsigned rosalina) {
+    const unsigned x = ChordBits(chord);
+    return rosalina != 0 && ((x & rosalina) == x || (x & rosalina) == rosalina);
+}
+
 /// Every key of AzaharLink.ini, in the order both programs write them, with the value a new file holds. The plugin reads
 /// exactly these 18 (Tests/policy_check.sh checks it), the 13 first are the keys of 0.1.14, chat and chat_key came with the in-game menu
 /// of 1.1.1, chat_pos with the chat itself.

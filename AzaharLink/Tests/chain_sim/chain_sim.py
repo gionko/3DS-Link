@@ -60,7 +60,8 @@ import re
 import struct
 import sys
 
-from unicorn import (UC_ARCH_ARM, UC_HOOK_CODE, UC_HOOK_INTR, UC_HOOK_MEM_WRITE, UC_MODE_ARM, UC_PROT_ALL, UC_PROT_NONE, Uc, UcError)
+from unicorn import (UC_ARCH_ARM, UC_HOOK_CODE, UC_HOOK_INTR, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_MODE_ARM, UC_PROT_ALL, UC_PROT_NONE, Uc,
+                     UcError)
 from unicorn.arm_const import *
 
 # ---- the game's thread: a 512-byte stack with 464 bytes free below the srv call (as measured on a console) -----------------
@@ -1352,6 +1353,140 @@ def scenario_close_open_gate(elf, level):
     print('  CloseGate / OpenGate at debug %d: %d slices with a thread that never leaves, 5 with two that leave, only the flag written' % (level, len(sleeps)))
 
 
+EXIT_TEXT = 0x00100000           # the game's text (kGameTextBase of Sources/ctr/hook.cpp)
+EXIT_TEXT_SIZE = 0x8000
+EXIT_GATE_SITES = ((0x0100, 0xEF000032), (0x2000, 0xEF000032), (0x3000, 0xEF000023))   # the gate's sites of the text (offset, word)
+EXIT_THUMB = ((0x5000, 0xDF03E1A0), (0x5004, 0x0000DF03), (0x5008, 0xDF320000))       # two Thumb `svc 3` halfwords and one `svc 0x32`
+
+
+def exit_guard_install(elf, level, exit_offsets, new_3ds=True):
+    """EarlyInit's two calls on a New 3DS with Luma3DS, compiled: InstallSvcHooks(hle, reserve_exit_tramp = true), then InstallExitGuard, on a
+    text of EXIT_TEXT_SIZE bytes with the gate's sites, ARM `svc 0x03` words at `exit_offsets` and the Thumb halfwords of EXIT_THUMB. The
+    framework's calls are answered here (Process::GetTextSize, Process::Patch: the word written) and the gate's page is GATE_PAGE
+    (TakeGatePage answered). Not new_3ds: an Old 3DS or Azahar, InstallSvcHooks(hle, false) and no guard (Sources/ctr/plugin.cpp).
+    Returns (the guard's stats, the text before, the text after, reads of the text by the hooks, ... by the guard, instructions run by the
+    hooks, ... by the guard)."""
+    sim = Sim(elf, level)
+    uc = sim.uc
+    uc.mem_map(EXIT_TEXT, EXIT_TEXT_SIZE)
+    words = [0xE5900000 | (i & 0xFFF) if i % 3 else 0xE1A00000 for i in range(EXIT_TEXT_SIZE // 4)]   # ldr r0, [r0, #i] / mov r0, r0
+    for off, w in EXIT_GATE_SITES + EXIT_THUMB:
+        words[off // 4] = w
+    for off in exit_offsets:
+        words[off // 4] = 0xEF000003
+    before = struct.pack('<%dI' % len(words), *words)
+    uc.mem_write(EXIT_TEXT, before)
+
+    def ret(value):
+        def answer(u, address, size, user):
+            u.reg_write(UC_ARM_REG_R0, value(u) & 0xFFFFFFFF)
+            u.reg_write(UC_ARM_REG_PC, u.reg_read(UC_ARM_REG_LR))
+        return answer
+
+    def patch(u):
+        p32(u, u.reg_read(UC_ARM_REG_R0), u.reg_read(UC_ARM_REG_R1))
+        return 1
+
+    def take_page(u):   # GatePage (24 bytes, through the hidden result pointer in r0): address, bytes, kind System, books not raised
+        bytes_ = u.reg_read(UC_ARM_REG_R3)
+        check(bytes_ <= 0x2000, 'exit guard: the gate\'s page asked for fits the page of the test (%#x bytes)' % bytes_)
+        u.mem_write(u.reg_read(UC_ARM_REG_R0), struct.pack('<IIIIii', GATE_PAGE, bytes_, 1, 0, 0, 0))
+        return u.reg_read(UC_ARM_REG_R0)
+    for name, value in (('__wrap__ZN18CTRPluginFramework7Process11GetTextSizeEv', lambda u: EXIT_TEXT_SIZE),
+                        ('_ZN18CTRPluginFramework7Process11GetTextSizeEv', lambda u: EXIT_TEXT_SIZE),
+                        ('_ZN18CTRPluginFramework7Process5PatchEmmPv', patch),
+                        ('_ZN3azl3ctr12TakeGatePageEmmmPPKc', take_page)):
+        a = elf.sym(name) & ~1
+        uc.hook_add(UC_HOOK_CODE, ret(value), begin=a, end=a)
+    p32(uc, elf.find('g_luma_word_alias'), 0x9FF800F0)     # (SetupLumaWordAlias made it: the guard only needs it set)
+    reads = {'hooks': 0, 'guard': 0}
+    instructions = {'hooks': 0, 'guard': 0}
+    phase = ['']
+
+    def on_read(u, access, address, size, value, user):
+        if phase[0]:
+            reads[phase[0]] += 1
+
+    def on_code(u, address, size, user):   # (the work: every instruction run, the called functions' too)
+        if phase[0]:
+            instructions[phase[0]] += 1
+    uc.hook_add(UC_HOOK_MEM_READ, on_read, begin=EXIT_TEXT, end=EXIT_TEXT + EXIT_TEXT_SIZE - 1)
+    uc.hook_add(UC_HOOK_CODE, on_code)
+    hook_stats = sim.alloc(64)
+    phase[0] = 'hooks'
+    sim.call(elf.sym('_ZN3azl3ctr15InstallSvcHooksEPNS0_6UdsHleEb'), [hook_stats, 0, 1 if new_3ds else 0])
+    phase[0] = ''
+    check(uc.mem_read(hook_stats + 32, 1)[0] == 1, 'exit guard: the hooks made the gate (gate_ready), as the guard needs')
+    check(r32(uc, hook_stats + 24) == 1, 'exit guard: the hooks count the one Thumb svc 0x32 as before (%d)' % r32(uc, hook_stats + 24))
+    if not new_3ds:
+        return None, False, before, bytes(uc.mem_read(EXIT_TEXT, EXIT_TEXT_SIZE)), reads['hooks'], 0, instructions['hooks'], 0
+    guard_stats = sim.alloc(32)
+    phase[0] = 'guard'
+    sim.call(elf.sym('_ZN3azl3ctr16InstallExitGuardEPFvvEm'), [guard_stats, 0x07000004, PLUGIN_STACK_TOP - 0x1000])
+    phase[0] = ''
+    stats = struct.unpack('<5I', uc.mem_read(guard_stats, 20))
+    copied = stats[3] != 0 and r32(uc, stats[3]) == r32(uc, elf.sym('azl_exit_tramp_begin'))
+    return stats, copied, before, bytes(uc.mem_read(EXIT_TEXT, EXIT_TEXT_SIZE)), reads['hooks'], reads['guard'], instructions['hooks'], instructions['guard']
+
+
+# The instructions InstallSvcHooks ran on the text of exit_guard_install up to the verifica di solidita' of 2026-12-03 (the build of
+# 2026-12-04, the compiler of the image pablomk7/libctrpf:0.8.0), on an Old 3DS or in Azahar, at debug 0 and 1: ~46.4 and ~47.3 per word of
+# text. P03 notes the exit guard's words in the hooks' passes on a New 3DS only: elsewhere the hooks must cost what they cost (a quarter of
+# an instruction a word of slack). A change of InstallSvcHooks that costs more is a decision: measure it here, and write the new number with
+# its reason.
+EXIT_HOOKS_BEFORE_P03 = {0: 379775, 1: 387480}
+
+def scenario_exit_guard(elf, level):
+    """The exit guard's installation (Sources/ctr/hook.cpp InstallExitGuard, REGISTRO phase Q), compiled, after the hooks as EarlyInit runs it:
+    every ARM `svc 0x03` word of the text turned into `b trampoline` (in the gate's page, after the stubs), nothing else of the text changed
+    but the gate's sites, the Thumb `svc 3` halfwords counted for the line of Luma's log - and the text NOT read again by the guard: up to
+    the verifica di solidita' of 2026-12-03 it made three passes of its own over the whole text (~14 ms per MiB of code on a New 3DS, at
+    every launch); the hooks note the words in theirs. With more words than the hooks keep (32), the guard reads the text once, and hooks
+    them all the same."""
+    words = EXIT_TEXT_SIZE // 4
+    for label, offsets in (('3 words', (0x0400, 0x4000, EXIT_TEXT_SIZE - 4)), ('40 words', tuple(0x6000 + 8 * i for i in range(40)))):
+        # an Old 3DS, Azahar: no guard, and the hooks' passes as they were (the verifica of P03's first fix: +20 instructions a word there)
+        _, _, before_old, after_old, _, _, old_hooks, _ = exit_guard_install(elf, level, offsets, new_3ds=False)
+        budget = EXIT_HOOKS_BEFORE_P03[level] + words // 4
+        check(old_hooks <= budget, 'exit guard, %s, an Old 3DS or Azahar: the hooks ran %d instructions on the %d words (%.2f a word; %d before '
+              'P03, at most %d: no work more where there is no guard)' % (label, old_hooks, words, old_hooks / words, EXIT_HOOKS_BEFORE_P03[level], budget))
+        check(all(after_old[off:off + 4] == before_old[off:off + 4] for off in offsets), 'exit guard, %s, an Old 3DS or Azahar: no svc 0x03 written' % label)
+        (sites, hooked, thumb, tramp, why_not), copied, before, after, hook_reads, guard_reads, new_hooks, guard_work = exit_guard_install(elf, level, offsets)
+        check(why_not == 0, 'exit guard, %s: installed (why_not %#x)' % (label, why_not))
+        check(sites == len(offsets) and hooked == len(offsets), 'exit guard, %s: %d of %d ARM svc 0x03 hooked, the text has %d' % (label, hooked, sites, len(offsets)))
+        check(thumb == 2, 'exit guard, %s: the two Thumb svc 3 halfwords counted (%d)' % (label, thumb))
+        check(GATE_PAGE < tramp < GATE_PAGE + 0x2000 and tramp % 8 == 0, 'exit guard, %s: the trampoline in the gate\'s page (%#x)' % (label, tramp))
+        check(copied, 'exit guard, %s: the trampoline\'s code copied there' % label)
+        wrong = []
+        for i in range(EXIT_TEXT_SIZE // 4):
+            was, now = struct.unpack_from('<I', before, 4 * i)[0], struct.unpack_from('<I', after, 4 * i)[0]
+            addr = EXIT_TEXT + 4 * i
+            if 4 * i in offsets:
+                if now != branch(addr, tramp):
+                    wrong.append((addr, was, now))
+            elif now != was and not any(4 * i == off for off, _ in EXIT_GATE_SITES):
+                wrong.append((addr, was, now))
+        check(not wrong, 'exit guard, %s: each svc 0x03 is `b trampoline`, nothing else of the text changed but the gate\'s sites (%r)' % (
+            label, [tuple('%08x' % x for x in w) for w in wrong[:3]]))
+        # the work: the guard reads the text at its own words only (each once, before it writes it); with the list full, one pass
+        limit = 2 * len(offsets) if len(offsets) <= 32 else EXIT_TEXT_SIZE // 4 + 2 * len(offsets)
+        check(guard_reads <= limit, 'exit guard, %s: the guard read the text %d times (at most %d: no pass of its own over the %d words; '
+              'three passes are %d)' % (label, guard_reads, limit, EXIT_TEXT_SIZE // 4, EXIT_TEXT_SIZE // 4 * 2 + EXIT_TEXT_SIZE // 2))
+        # ... and the hooks note them in the passes they made already (FindFrameworkSites, the ARM words, the Thumb halfwords): no pass more
+        hook_limit = 2 * (EXIT_TEXT_SIZE // 4) + EXIT_TEXT_SIZE // 2 + 2 * len(EXIT_GATE_SITES)
+        check(hook_reads <= hook_limit, 'exit guard, %s: the hooks read the text %d times (at most %d: their three passes)' % (label, hook_reads, hook_limit))
+        # the instructions, not the reads: on a New 3DS the hooks and the guard together cost little more than the hooks alone on an Old 3DS
+        # (before P03: +34 a word, the guard's three passes); the noting costs the hooks at most 3 a word; with the list full the guard's one
+        # pass is back (~12 a word: at most 16 in all)
+        extra = new_hooks - old_hooks
+        check(extra <= 3 * words, 'exit guard, %s: noting the words cost the hooks %d instructions (%.2f a word, at most 3)' % (label, extra, extra / words))
+        total_limit = (4 if len(offsets) <= 32 else 16) * words
+        check(extra + guard_work <= total_limit, 'exit guard, %s: hooks and guard ran %d instructions more than the hooks of an Old 3DS (%.2f a word, '
+              'at most %d)' % (label, extra + guard_work, (extra + guard_work) / words, total_limit // words))
+        print('  exit guard at debug %d, %s: %d of %d hooked, %d Thumb; reads of the text: hooks %d, guard %d; instructions: hooks %d (%d without '
+              'the guard), guard %d' % (level, label, hooked, sites, thumb, hook_reads, guard_reads, new_hooks, old_hooks, guard_work))
+
+
 def scenario_worker_off_core1(elf, level):
     """On an Old 3DS the framework's syscore worker must not take core 1: a thread that has not begun escapes Luma3DS's stop at the swap and begins in memory that is gone (the Luma dump of issue 5,
     prefetch abort at _thread_begin on core 1). The real compiled code: the wrap moves core 1 and nothing else, only between the two wraps; and every call in the ELF goes through the wraps."""
@@ -1800,6 +1935,8 @@ LOBBYNET_SLOTS = ('NowMs', 'NowTicks', 'HostOpen', 'HostUpdate', 'HostClose', 'K
                   'Pump', 'Holds',   # (1.1.3: the two that are not pure; the hub calls them only of an adapter that is not its own)
                   'ClntBook',        # (1.1.4, G1: the book of dlp:CLNT - the Download Play application's adapter only; the spy gives spy_book, 0 by default)
                   'ChildrenAwaited')  # (1.1.4, H5, after ClntBook - contract K6/C8: the clients the host still waits for in its state 9; the spy says 0)
+LOBBYNET_SLOTS += ('ScanWanted',)  # (1.1.5, after ChildrenAwaited - contract C8: the searcher names a host of its game it took; the spy does nothing)
+LOBBYNET_SLOTS += ('Downloading',)  # (1.1.5, after ScanWanted - contract C8: the clients the host sends its child to, asked in its state 6; the spy says 0)
 CLOCK_SLOTS = ('NowMs', 'NowTicks')
 TD_TID = 0x000400000010C000          # Kirby Triple Deluxe
 HOST_MAC = bytes([0x02, 0x00, 0x00, 0x00, 0xAB, 0xCD])
@@ -2021,6 +2158,7 @@ def scenario_hub_commands(elf, level):
     check('ScanOpen' not in sim.spy_calls, 'StartScan did not open the scan on the game thread')
     rig.tick()
     check('ScanRead' in sim.net_calls, 'the pump of the network thread read the scan (the spy saw ScanRead there)')
+    check('ScanWanted' in sim.net_calls, 'the pump of the network thread named the host of the game it took (the spy saw ScanWanted there)')
     # the inline commands: the spy must see the clock and nothing else
     mlo, mhi = mac_words(HOST_MAC)
     worst = {}
@@ -2809,9 +2947,13 @@ def main():
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
     only_pass_through = '--pass-through-only' in sys.argv
     only_hub = '--hub-only' in sys.argv       # (while working on the hub scenarios: they alone)
+    only_exit_guard = '--exit-guard-only' in sys.argv   # (the exit guard's installation alone)
     elf = Elf(args[0])
     for level in (0, 1):
         print('== debug %d' % level)
+        if only_exit_guard:
+            scenario_exit_guard(elf, level)
+            continue
         if only_hub:
             scenario_hub_commands(elf, level)
             scenario_hub_trace_dedupe(elf, level)
@@ -2837,6 +2979,7 @@ def main():
         scenario_pre_without_post(elf, level)
         scenario_swap_during_svc(elf, level)
         scenario_close_open_gate(elf, level)
+        scenario_exit_guard(elf, level)
         scenario_swap_gate(elf, level)
         scenario_worker_off_core1(elf, level)
         scenario_hle_front(elf, level)

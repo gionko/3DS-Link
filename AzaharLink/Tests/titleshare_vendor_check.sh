@@ -40,14 +40,16 @@ PATCHED=$(grep '^--- a/' "$DIR/vendor.patch" | sed 's#^--- a/##' | sort)
 for f in $PATCHED; do
   grep -F -q -- "\`$f\`" "$DIR/PATCHES.md" || fail "PATCHES.md does not describe the patch of $f"
 done
-# the patch may touch these fourteen files and no other: the key file, the log layer, the names of the cache and the park folder, the texts of the menu,
+# the patch may touch these nineteen files and no other: the key file, the log layer, the names of the cache and the park folder, the texts of the menu,
 # (the user's third hardware test, 2026-10-16) the sender's screen data and its welcome of a console that comes in (sender.c, sender.h), and
 # (the same test's second list, 2026-10-17) the trailer of the roster frame that tells every receiver who the others are and what they do
 # (common/proto.c, common/proto.h, source/receiver.c, source/receiver.h), and
 # (the second hardware test, 2026-10-17) the beacon's whole name and the dead constants (source/net.h) and the lid/periodic-line thread of the power code (source/power.c)
 # (2026-10-23) the key generator's constant, which the crypto asks of the app's built-in keys instead of carrying it (common/sdcrypt.c)
-# (the scheduler, the store, the CIA and the rest of the crypto, the rest of common/ and of source/, are never patched)
-ALLOWED="common/proto.c common/proto.h common/sdcrypt.c source/catalog.c source/ctx.c source/log.c source/log.h source/main.c source/net.h source/power.c source/receiver.c source/receiver.h source/sender.c source/sender.h"
+# (2026-12-06) the chain of certificates of a virtual CIA is read from certs.db by the app's own reader of the DIFF container (common/ciastream.c)
+# (2026-12-06) the Old 3DS rules: R2 in the store (common/store.c, common/store.h) and in the receiver, S1 in the scheduler (common/sched.c, common/sched.h) with the READY class byte (proto) and the sender
+# (the CIA builder, the rest of the crypto, the rest of common/ and of source/, are never patched)
+ALLOWED="common/ciastream.c common/proto.c common/proto.h common/sched.c common/sched.h common/sdcrypt.c common/store.c common/store.h source/catalog.c source/ctx.c source/log.c source/log.h source/main.c source/net.h source/power.c source/receiver.c source/receiver.h source/sender.c source/sender.h"
 for f in $PATCHED; do
   case " $ALLOWED " in *" $f "*) ;; *) fail "vendor.patch changes $f (only $ALLOWED may be patched)" ;; esac
 done

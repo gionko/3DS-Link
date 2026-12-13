@@ -512,14 +512,28 @@ int ts_unpack_state(const uint8_t* in, size_t n, uint8_t* title, uint16_t* gen, 
     return 1;
 }
 
-size_t ts_pack_ready(uint8_t* out, size_t cap, uint8_t flags, uint32_t session, uint16_t token, int count, const uint8_t* bits, uint32_t freeMiB) {
+size_t ts_pack_ready(uint8_t* out, size_t cap, uint8_t flags, uint32_t session, uint16_t token, int count, const uint8_t* bits, uint32_t freeMiB, uint8_t cls) {
     size_t n = ts_pack_bitmap(out, cap, TS_T_READY, flags, session, token, count, bits);
-    if(n == 0 || n + 4 > cap) {
+    size_t tail = cls != 0 ? 1 : 0; // classe 0 (New): gli stessi byte di prima
+    if(n == 0 || n + 4 + tail > cap) {
         return 0;
     }
 
     p32(out + n, freeMiB);
-    return n + 4;
+    if(tail) {
+        out[n + 4] = cls;
+    }
+
+    return n + 4 + tail;
+}
+
+uint8_t ts_unpack_ready_class(const uint8_t* in, size_t n) {
+    if(n < TS_HDR_SIZE + 2 || g16(in + 12) > TS_MAX_TITLES) {
+        return 0;
+    }
+
+    size_t at = TS_HDR_SIZE + 2 + (size_t) (g16(in + 12) + 7) / 8 + 4;
+    return n > at ? in[at] : 0;
 }
 
 uint32_t ts_unpack_free_mib(const uint8_t* in, size_t n) {

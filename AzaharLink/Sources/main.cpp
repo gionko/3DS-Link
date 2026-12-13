@@ -125,10 +125,21 @@ static void OnFrame() {
     }
     last_start = start;
     PluginWork();
+    azl::ctr::GameMenuHooks hooks;
+    hooks.tick = PluginWorkInMenu;
+    hooks.want_connected = &g_want_connected;
+    // 1.1.5 (DPAPP-visible-4): the prepared Download Play child started from HOME (azl/child_home.hpp) tells so - once, whatever menu_key says (the menu's chord is not the way
+    // in: nobody pressed it). Every other title: the first test of ChildNoticeDue is false, nothing more is done here.
+    if (Plugin::Get().ChildNoticeDue(!azl::ctr::ChatKeyboardOpen())) {
+        const u64 notice_from = svcGetSystemTick();
+        const bool shown = azl::ctr::ShowChildNotice(Plugin::Get().ChildNoticeName(), hooks);
+        if (shown) {
+            Plugin::Get().ChildNoticeDone();
+            start += svcGetSystemTick() - notice_from; // (the time of the notice is no work of the callback, as the menu's)
+            last_start = 0;
+        }
+    }
     if (!g_menu_off) {
-        azl::ctr::GameMenuHooks hooks;
-        hooks.tick = PluginWorkInMenu;
-        hooks.want_connected = &g_want_connected;
         // (the menu's chord does not open the menu while the chat's keyboard is open: its Select is the keyboard's Cancel)
         const u64 menu_from = svcGetSystemTick();
         if (azl::ctr::PollGameMenu(g_menu_keys, true, hooks, !azl::ctr::ChatKeyboardOpen())) {
@@ -216,7 +227,7 @@ int main(void) {
     look.BackgroundBorderColor = Color(46, 50, 58);
 
     // The framework's menu is only the loop that calls OnFrame once a game frame: it has no entry and never opens.
-    PluginMenu* menu = new PluginMenu("AzaharLink", 1, 1, 4, "");
+    PluginMenu* menu = new PluginMenu("AzaharLink", 1, 1, 5, "");
     menu->SynchronizeWithFrame(true);
     menu->ShowWelcomeMessage(false);
     menu->SetHexEditorState(false);

@@ -4,6 +4,7 @@
 
 #include <3ds.h>
 
+#include "azl/child_home.hpp"
 #include "azl/dlp_fkcl_hle.hpp"
 #include "azl/ndm_hle.hpp"
 #include "azl/platform.hpp"
@@ -63,6 +64,15 @@ public:
     void SetDlpChild(bool on);
     /// Does this process answer dlp:SRVR as the prepared child (SetDlpChild took, and the service was made)?
     bool dlp_child() const { return dlp_child_ != nullptr; }
+    /// 1.1.5 (DPAPP-visible-4): what the prepared child's scans and connects say of how it was started (azl/child_home.hpp). Only a prepared child writes it
+    /// (the scan and the connect below look at dlp_child_ first: every other title does nothing more than it did); the plugin's frame callback reads it.
+    azl::childhome::Signal& child_home() { return child_home_; }
+    /// 1.1.5 (issue 14): the rule of the HLE of the title's row (azl/title_rules.hpp, status_yield_ns; Culdcept and its prepared child): GetConnectionStatus
+    /// gives the core up for `ns` before it answers, as the real service keeps its caller for an IPC round. 0 (every other title, the default): it answers
+    /// at once, as ever. Set once, before the hooks are installed: the game threads read it without a lock.
+    void SetStatusYield(u32 ns) {
+        status_yield_ns_ = ns;
+    }
 
 private:
     // Two fake sessions per UDS use (the game opens nwm::UDS twice) plus ndm:u: with only 8 slots
@@ -104,6 +114,10 @@ private:
     /// of failing replies in a window, each further one waits a moment, so that the other threads of the core - the
     /// network thread, the log writer, the game's own - get to run. The reply is the same, it only comes later.
     void ThrottleFailing(u64 now_ticks);
+    /// 1.1.5 (issue 14): the wait of GetConnectionStatus of a title whose row has one (SetStatusYield; Culdcept): the calling thread gives the core up
+    /// for status_yield_ns_, as the real service's IPC round makes it, so that the game's thread it runs ahead of gets to run (Culdcept's main thread,
+    /// which flags the end before its status thread looks again). Not while the gate closes. Out of line: Dispatch's frame stays as it was.
+    void YieldBeforeStatus();
     /// The statistics of a request that was served, and the throttle for a reply that failed.
     void AccountCall(u32 id, const u32* cmd, u32 started_ticks);
     /// Commands 0x0F and 0x22: the scan input and the game's output buffer at word `desc`.
@@ -118,6 +132,7 @@ private:
     volatile bool dlp_probe_fake_ = false;
     DlpHub* dlp_hub_ = nullptr; // set once before the hooks (SetDlpHub); the hub has locks of its own, mutex_ is never held in a call into it
     volatile bool dlp_clnt_ = false; // 1.1.4 (G1): dlp:CLNT is the hub's (SetDlpClnt), the Download Play application only
+    azl::childhome::Signal child_home_; ///< 1.1.5 (DPAPP-visible-4): the prepared child's scans and connects, counted (UdsHle::Scan, ConnectToNetwork)
     DlpService* dlp_child_ = nullptr; // 1.1.4 (G4): dlp:SRVR of the prepared child (SetDlpChild, once before the hooks, never freed), under mutex_
     platform::Mutex mutex_; // guards writes to fake_ and everything in ndm_
     volatile Handle fake_[kMaxFakeHandles];
@@ -135,6 +150,7 @@ private:
     volatile u64 fail_window_start_ = 0;
     volatile u32 fail_window_count_ = 0;
     volatile u32 throttled_ = 0;
+    volatile u32 status_yield_ns_ = 0; // 1.1.5 (issue 14): SetStatusYield, once before the hooks
 };
 
 } // namespace ctr

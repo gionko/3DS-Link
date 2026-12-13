@@ -52,6 +52,13 @@ public:
         std::lock_guard<std::mutex> l(m_);
         return queue_.empty() && !busy_;
     }
+    /// Runs `f` while no frame is being handed to any member (2026-12-07: a member's `tap` set after the member was added, while other
+    /// consoles already send, without racing the room's thread that calls it).
+    template <class F>
+    void Quiet(F f) {
+        std::lock_guard<std::mutex> delivering(deliver_m_);
+        f();
+    }
     void WaitIdle() {
         for (int i = 0; i < 2000 && !Idle(); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));

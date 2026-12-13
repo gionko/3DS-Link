@@ -132,6 +132,19 @@ inline bool FailureKept(int err, bool card) {
     }
 }
 
+/// (1.1.5) Whether a record counts as a game READY / ENABLED: its record is Installed and ours AND AM does not say the title is gone (Absent). A child taken away outside the app
+/// (FBI) leaves its record: it is not counted - the main page and the page Enable games say what the console really has. Unknown (AM could not list) counts: nothing is decided on a failure.
+inline bool CountsAsReady(const Guest& g, bool owned, Presence at) {
+    return g.state == GuestState::Installed && owned && at != Presence::Absent;
+}
+
+/// (DPAPP-visible-3, the console's 2026-11-24) Whether a removal TELLS about a record's guest - "Remove all N guests", the megabytes it frees: only a guest AM still lists (or
+/// could not list: Unknown) and whose record is ours. A record whose title is gone (deleted with FBI) is cleaned up by the same removal, in silence: not counted, not added
+/// to the megabytes. The same rule as CountsAsReady, without the record's state: a guest being made (Preparing) or removed (Removing) that is there takes its room too.
+inline bool RemovalCounts(bool owned, Presence at) {
+    return owned && at != Presence::Absent;
+}
+
 /// What a game's row of Download Play > Games shows.
 enum class Shown : u8 {
     Hidden,   ///< not listed: no child, never read yet (the row "Checking your games" counts it), a record being removed, a game that is not there
@@ -146,6 +159,12 @@ inline Shown ShownOf(const Seen& s, const ChildSeen* failure, Act act_on) {
     if (s.guest != nullptr) {
         if (s.guest->state == GuestState::Removing) {
             return Shown::Hidden;
+        }
+        if (s.guest->state == GuestState::Installed && s.am_known && !s.prepared_installed) {
+            // (1.1.5, the console's 2026-11-23) the record says the child is whole and AM does not list it (deleted with FBI, a card changed): it is not prepared - "Off", A
+            // prepares it - never "to update" (an update presupposes a child that is there) and never "On"
+            // (a game that is not there - a card that is out, a game taken off - has no row to prepare it from: not listed, as the counters say: CountsAsReady)
+            return s.present ? Shown::Off : Shown::Hidden;
         }
         if (s.guest->state == GuestState::Preparing || act_on == Act::Prepare) {
             return Shown::ToUpdate;

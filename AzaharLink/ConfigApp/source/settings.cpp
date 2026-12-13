@@ -369,6 +369,14 @@ ServerParse ParseServerLine(const std::string& line, Server& out) {
     return ServerParse::Ok;
 }
 
+bool PasswordKeptByIni(const std::string& password) {
+    if (password.find_first_of("\r\n") != std::string::npos) {
+        return false;
+    }
+    const auto blank = [](char c) { return c == ' ' || c == '\t'; };
+    return password.empty() || (!blank(password.front()) && !blank(password.back()));
+}
+
 ServerList ServerList::Parse(const std::string& text) {
     ServerList list;
     std::size_t pos = 0;
@@ -443,6 +451,13 @@ bool ServerList::Use(const Server& server) {
     }
     Add(entry);
     return true;
+}
+
+bool ServerList::UseTested(const Server& server, bool public_room) {
+    if (public_room && Find(server) < 0) {
+        return false; // (a public room goes into the list only by Keep on Public lobbies)
+    }
+    return Use(server);
 }
 
 ServerList::ReplaceResult ServerList::Replace(std::size_t index, const Server& server) {

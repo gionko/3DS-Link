@@ -1,6 +1,8 @@
 // Page: Test the connection. Joins the room from here the way the plugin does, shows who is in it, and leaves again.
-// A successful test also moves the room to the top of the saved rooms. The join itself is a RoomProbe (probe.hpp), the same one the popup
-// that tests a room just added runs.
+// A successful test also moves the room to the top of the saved rooms (a public room the user never kept stays out of them). The join itself
+// is a RoomProbe (probe.hpp), the same one the popup that tests a room just added runs.
+
+#include <cctype>
 
 #include "pages.hpp"
 #include "probe.hpp"
@@ -135,14 +137,20 @@ private:
         }
     }
 
-    // The test passed: the room that was tested goes to the top of the saved rooms (and into the list when it was not there).
+    // The test passed: the room that was tested goes to the top of the saved rooms (and into the list when it was not there), except a public
+    // room the user never kept: the list stays as it is (no room of the user's is given up for it).
     void RoomWorks() {
         noted_ = true;
         setup::Server tested;
         tested.host = g.cfg.host;
         tested.port = g.cfg.port;
         tested.password = g.cfg.password; // (the test used it: the room in the list keeps it)
-        if (g.servers.Use(tested)) {
+        std::string key = g.cfg.host + ":" + std::to_string(g.cfg.port);
+        for (char& c : key) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        const bool public_room = !g.public_room_key.empty() && key == g.public_room_key; // (Public lobbies chose it; see ui.cpp RoomName)
+        if (g.servers.UseTested(tested, public_room)) {
             g.SaveServers();
         }
     }

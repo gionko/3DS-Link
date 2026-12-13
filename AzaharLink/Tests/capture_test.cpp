@@ -774,6 +774,104 @@ void TestFrameDiet() {
     CHECK(t.lost_full[kLaneHeavy] > 4800u); // (480 KB / 216 bytes: 2 275 go in)
 }
 
+// ---- 5b'. the diet of the child's fragments (1.1.5) ---------------------------------------------------------------------------------
+// A fragment of the Download Play child the host sends to an Azahar that asks for it (type 4 with 01 8A 4A E3 at +0x10: DlpLink's dlph_pk_data)
+// keeps its 28 bytes of header - the block, the place, the length - on the Download Play's network and in a study build too: 1440 bytes of the
+// game's own file each, about 33 MB for one Island Tour, and the log is shared. Every other frame is as before. The fragments here are made by
+// the test (no Nintendo data).
+std::vector<u8> ChildFragment(u32 block, u16 place, u16 n, u8 type = 4, u8 first_of_constant = 0x01) {
+    std::vector<u8> v(28u + n, 0);
+    v[0] = type;
+    v[1] = 0x02;
+    v[4] = static_cast<u8>(v.size() >> 8);
+    v[5] = static_cast<u8>(v.size());
+    v[6] = 0x02;
+    v[0x10] = first_of_constant;
+    v[0x11] = 0x8A;
+    v[0x12] = 0x4A;
+    v[0x13] = 0xE3;
+    v[0x14] = static_cast<u8>(block >> 24);
+    v[0x15] = static_cast<u8>(block >> 16);
+    v[0x16] = static_cast<u8>(block >> 8);
+    v[0x17] = static_cast<u8>(block);
+    v[0x18] = static_cast<u8>(place >> 8);
+    v[0x19] = static_cast<u8>(place);
+    v[0x1A] = static_cast<u8>(n >> 8);
+    v[0x1B] = static_cast<u8>(n);
+    for (u32 i = 0; i < n; ++i) {
+        v[28 + i] = static_cast<u8>(i * 13 + 5);
+    }
+    return v;
+}
+
+std::string HexOf(const std::vector<u8>& v, std::size_t from, std::size_t count) {
+    std::string s;
+    for (std::size_t i = from; i < from + count && i < v.size(); ++i) {
+        s += Fmt("%02x", v[i]);
+    }
+    return s;
+}
+
+void TestChildFragmentDiet() {
+    std::printf("the diet of the child's fragments (1.1.5): 28 bytes of header, on the Download Play's network and in a study build too\n");
+    Fresh fresh;
+    const u32 start = NowMs();
+    auto body = [](const Popped& p) { return p.line.substr(p.line.find(' ', 6) + 1); };
+    const std::vector<u8> whole = ChildFragment(3, 181, 1440);                  // a fragment of 1440 bytes: 1468 on the wire
+    const std::vector<u8> last = ChildFragment(123, 117, 224);                  // the last one of a child, shorter
+    const std::vector<u8> bare = ChildFragment(0, 0, 0);                        // its header alone: nothing to cut
+    const std::vector<u8> finish = ChildFragment(3, 181, 1440, 5);              // another type with the same bytes
+    const std::vector<u8> other = ChildFragment(3, 181, 1440, 4, 0x02);         // another constant at +0x10
+    const std::string child_bytes = HexOf(whole, 28, 32);                       // the child's own bytes: never in the capture
+    CHECK_EQ(whole.size(), std::size_t(1468));
+    DebugFrame(kDirTx | kDirWhole, 1, 2, 2, whole.data(), static_cast<u32>(whole.size()));
+    DebugFrame(kDirRx | kDirWhole, 1, 2, 2, last.data(), static_cast<u32>(last.size()));
+    DebugFrame(kDirTx | kDirWhole, 1, 2, 2, bare.data(), static_cast<u32>(bare.size()));
+    DebugFrame(kDirTx | kDirWhole, 1, 2, 2, finish.data(), static_cast<u32>(finish.size()));
+    DebugFrame(kDirTx | kDirWhole, 1, 2, 2, other.data(), static_cast<u32>(other.size()));
+    DebugFrame(kDirTx, 2, 3, 243, whole.data(), static_cast<u32>(whole.size()));  // a game's own frame that looks like one: the game's diet
+    std::vector<Popped> all = Drain(start);
+    CHECK_EQ(all.size(), std::size_t(6));
+    if (all.size() == 6) {
+        CHECK_EQ(body(all[0]), "FRAME tx    1>2 ch2 1468B (cut): " + HexOf(whole, 0, 28) + "\n");
+        CHECK_EQ(static_cast<u32>(all[0].rec.stored), 28u);   // what the ring held: 16 + 28 bytes, not 16 + 1468
+        CHECK_EQ(static_cast<u32>(all[0].rec.size), 1468u);   // ... and the length is the fragment's
+        CHECK_EQ(body(all[1]), "FRAME rx    1>2 ch2 252B (cut): " + HexOf(last, 0, 28) + "\n");
+        CHECK_EQ(static_cast<u32>(all[1].rec.stored), 28u);
+        CHECK_EQ(body(all[2]), "FRAME tx    1>2 ch2 28B: " + HexOf(bare, 0, 28) + "\n");
+        CHECK_EQ(body(all[3]), "FRAME tx    1>2 ch2 1468B: " + HexOf(finish, 0, finish.size()) + "\n");
+        CHECK_EQ(body(all[4]), "FRAME tx    1>2 ch2 1468B: " + HexOf(other, 0, other.size()) + "\n");
+        CHECK_EQ(body(all[5]), "FRAME tx    2>3 ch243 1468B (cut): " + HexOf(whole, 0, kDebugFrameHead) + "\n");
+        CHECK_EQ(static_cast<u32>(all[5].rec.stored), kDebugFrameHead);
+        for (std::size_t i = 0; i < 3; ++i) {
+            CHECK(all[i].line.find(child_bytes) == std::string::npos);
+        }
+    }
+    // a study build keeps every frame whole, but never the child's bytes
+    g_debug_whole = true;
+    DebugFrame(kDirTx | kDirWhole, 1, 2, 2, whole.data(), static_cast<u32>(whole.size()));
+    DebugFrame(kDirRx | kDirWhole, 1, 2, 2, last.data(), static_cast<u32>(last.size()));
+    DebugFrame(kDirTx | kDirWhole, 1, 2, 2, finish.data(), static_cast<u32>(finish.size()));
+    g_debug_whole = false;
+    all = Drain(start);
+    CHECK_EQ(all.size(), std::size_t(3));
+    if (all.size() == 3) {
+        CHECK_EQ(body(all[0]), "FRAME tx    1>2 ch2 1468B (cut): " + HexOf(whole, 0, 28) + "\n");
+        CHECK_EQ(body(all[1]), "FRAME rx    1>2 ch2 252B (cut): " + HexOf(last, 0, 28) + "\n");
+        CHECK_EQ(body(all[2]), "FRAME tx    1>2 ch2 1468B: " + HexOf(finish, 0, finish.size()) + "\n");
+        CHECK(all[0].line.find(child_bytes) == std::string::npos);
+    }
+    // What it is for: a block of 182 fragments is 182 x (16 + 28) bytes in the ring, not 182 x 1484 (more than half of the ring for ONE block)
+    DebugReset();
+    for (int f = 0; f < 182; ++f) {
+        DebugFrame(kDirTx | kDirWhole, 1, 2, 2, whole.data(), static_cast<u32>(whole.size()));
+    }
+    const CaptureTotals t = DebugCaptureTotals();
+    CHECK_EQ(t.records[kLaneHeavy], 182u);
+    CHECK_EQ(t.lost_full[kLaneHeavy], 0u);
+    CHECK_EQ(DebugBytesQueued(), 182u * (16u + 28u));
+}
+
 // ---- 5c. the diet of the commands a game polls (1.1.4) -------------------------------------------------------------------------
 // A PullPacket that gave a frame, a SendTo that succeeded, a status or node read with the same words: ONE whole line a second and
 // kind, then a count line a second, from a table of their own. A failure, a command of the control lane, ndm:u and a study build:
@@ -1291,6 +1389,7 @@ int main() {
     TestCommandRecords();
     TestFrameLines();
     TestFrameDiet();
+    TestChildFragmentDiet();
     TestCommandDiet();
     TestPopWhilePushing();
     TestBeaconFold();

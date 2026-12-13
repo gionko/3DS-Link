@@ -1,7 +1,7 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 """Draws the HOME-menu banner art of "3DS Link": banner.png (256x128) and jingle.wav (the 2.4 s tune of the banner).
 
-Usage: python make_banner.py [output folder]     (default: the folder of this script; Pillow only, Windows fonts)
+Usage: python make_banner.py [output folder]     (default: the folder of this script; Pillow only, Windows fonts: FONT_DIRS; python3 on Linux)
 
 What the HOME menu shows: when a title is selected, the top screen plays the banner: a small 3D box whose front face carries this 256x128 picture, and
 the tune. bannertool (DlpLink/tools/bannertool, MIT, Steveice10) turns banner.png and jingle.wav into banner.bnr, which makerom puts in the CIA
@@ -38,6 +38,26 @@ CLAIM = "Connect, share, play together"     # the claim of 3DS Link (chosen by t
 FONTS_BLACK = ["ariblk.ttf", "arialbd.ttf", "segoeuib.ttf"]
 FONTS_TEXT = ["segoeuisb.ttf", "segoeui.ttf", "arial.ttf"]
 FONT_DIR = r"C:\Windows\Fonts"
+# Windows: the fonts of C:\Windows\Fonts. Linux (or any other system): the SAME font files, never look-alikes (the picture is committed): Arial, Arial Black and
+# Verdana come with ttf-mscorefonts-installer (/usr/share/fonts/truetype/msttcorefonts); the Segoe UI files can only be copied from a Windows PC, into a folder
+# named by AZL_FONT_DIR (which is looked at first, on every system).
+FONT_DIRS = [d for d in [os.environ.get("AZL_FONT_DIR", "")] if d] + ([FONT_DIR] if os.name == "nt" else [
+    "/usr/share/fonts/truetype/msttcorefonts", os.path.expanduser("~/.local/share/fonts"), os.path.expanduser("~/.fonts")])
+
+
+def font_path(name):
+    """The file of a font by its Windows file name, in FONT_DIRS (case-insensitive, as Windows is), or None."""
+    for d in FONT_DIRS:
+        p = os.path.join(d, name)
+        if os.path.exists(p):
+            return p
+        try:
+            for f in sorted(os.listdir(d)):
+                if f.lower() == name.lower():
+                    return os.path.join(d, f)
+        except OSError:
+            pass
+    return None
 
 RING_W, RING_H, STROKE = 56, 46, 9     # one ring, outer size and stroke (px)
 OVERLAP = 18                           # how far the two rings overlap
@@ -47,10 +67,12 @@ GAP_LOGO = 12                          # between the rings and the name
 
 def font(names, size):
     for n in names:
-        p = os.path.join(FONT_DIR, n)
-        if os.path.exists(p):
+        p = font_path(n)
+        if p:
+            if n != names[0]:
+                sys.stderr.write("note: %s not found, %s used: the banner is not the committed one\n" % (names[0], p))
             return ImageFont.truetype(p, size)
-    raise SystemExit("no font found: " + ", ".join(names))
+    raise SystemExit("no font found: " + ", ".join(names) + " in " + ", ".join(FONT_DIRS) + " (Linux: apt install ttf-mscorefonts-installer, or AZL_FONT_DIR)")
 
 
 def snap(img):

@@ -105,7 +105,7 @@ void SetCurrentPaths(const Paths& paths);
 bool MakeDirs(const std::string& path);
 
 // The app has started before when its config file is in the data folder: until then it is the first start (the app has asked its
-// question, scanned and checked, and written the file at the end).
+// question, scanned and checked, and written the file at the end). Its .bak alone (a save cut between its renames) counts as the file.
 bool IsFirstStart(const Paths& paths);
 
 // ---------------------------------------------------------------------------------------------

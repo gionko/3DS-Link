@@ -1414,7 +1414,7 @@ void ListPage::Update(const Input& in) {
     const Footer footer = BuildFooter();
     const FooterRects buttons = LayoutFooter(footer);
     if (footer.start && footer.start_enabled && ((in.down & KEY_START) || Tapped(in, buttons.start))) {
-        if (g.plugin_pass_open && setup::CopyWorker::Get().PendingCount() > 0) {
+        if (g.plugin_pass_open && setup::CopyWorker::Get().PendingCount() > 0 && AsksBeforeLeavingDuringPluginPass()) {
             AskLeaveDuringPluginPass(); // (the pass over the games is not over: say so, and let the user choose)
             return;
         }

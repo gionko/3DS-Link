@@ -140,11 +140,15 @@ int main(int argc, char** argv) {
             g.titles_health_applied = true;
             g.RefreshInstall();
         }
-        // The quiet looks at the copies are over: 3DSLink.cfg remembers which plugin file they were made for (the next start skips them).
+        // The quiet looks at the copies are over: 3DSLink.cfg remembers which plugin file they were made for (the next start skips them) - only when
+        // every look was made and none failed (2026-12-03: a full card or a Leave in the middle used to be remembered as done, and no start made the
+        // pass again; the games kept the old plugin).
         if (!g.plugin_stamp_pending.empty() && setup::CopyWorker::Get().PendingCount() == 0) {
-            g.app_cfg.plugin_stamp = g.plugin_stamp_pending;
+            if (setup::CopyWorker::Get().RefreshesWhole()) {
+                g.app_cfg.plugin_stamp = g.plugin_stamp_pending;
+                g.SaveAppConfig();
+            }
             g.plugin_stamp_pending.clear();
-            g.SaveAppConfig();
         }
         // While the plugin is being copied into the folders of the titles HOME does nothing (a press in the middle of a copy on a slow card
         // would leave a half file), and the bar says so.
@@ -208,15 +212,16 @@ int main(int argc, char** argv) {
     // The update was installed: the system starts the title again when the app has ended (aptExit), from its new files. On a console the HOME Menu makes that jump. Without it (an
     // emulator that was given the title directly) libctru's way out needs Luma3DS and leaves a black screen: a plain exit then, and the words already said to open it by hand.
     // 1.1.4, route B (specifiche/8-INGRESSO-DA-3DSLINK.md D-B3): the Download Play page handed a game over - ns:s holds its 16 bytes - and the app
-    // ends into the hidden prepared child, the same jump of libctru's way out as the relaunch below (aptExit: PrepareToDoApplicationJump +
+    // ends into the prepared child (listed in HOME as "[Child] <game>"), the same jump of libctru's way out as the relaunch below (aptExit: PrepareToDoApplicationJump +
     // DoApplicationJump, what dlplay does). Only a prepared title of ours on the SD card, only from the installed app and with the HOME Menu there.
     bool home_menu = false;
     if (azl::title_rules::IsPreparedId(g.child_jump) && g.child_jump != azl::title_rules::kAppTid && dlpguest::IsOwnedGuestTid(g.child_jump) &&
         dlpguest::Jumpable(dlpguest::FormOf(g.child_jump)) && !envIsHomebrew() && R_SUCCEEDED(APT_IsRegistered(aptGetMenuAppID(), &home_menu)) &&
         home_menu) {
-        // (the build 2f) the id AM has the child by (AmTitleOf: 000400010F8... in the form M3c1, DPAPP-2j): the registry only, no I/O. g.child_jump
-        // stays the key - the guards above. Never a child of the system form of the build 2h (no console has it; Azahar falls on it). The closed game
-        // pm keeps of an M3c1 child is freed at the next start of 3DS Link (zombie_free.cpp), and the Join's gate refuses the jump while one is there
+        // (the build 2f) the id AM has the child by (AmTitleOf: the key itself in the application form made now - DPAPP-visible -, 000400010F8... for an
+        // M3c1 child of the builds before): the registry only, no I/O. g.child_jump stays the key - the guards above. Never a child of the system form of
+        // the build 2h (no console has it; Azahar falls on it). A child of the application form closes like any game; the closed game pm keeps of an M3c1
+        // child is freed at the next start of 3DS Link (zombie_free.cpp), and the Join's gate refuses the jump while one is there
         aptSetChainloader(dlpguest::AmTitleOf(g.child_jump), MEDIATYPE_SD);  // (1.1.4, route B: the prepared Download Play child; ns:s holds its 16 bytes)
         dlpjoin::AppendLog(g.paths.datadir, ui::Fmt("dlp: from the room exit to the jump %lu ms (title %016llX on the SD card)",
                                                     static_cast<unsigned long>(g.child_jump_left_ms != 0 ? azl::platform::NowMs() - g.child_jump_left_ms : 0),

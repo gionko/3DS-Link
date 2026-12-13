@@ -7,9 +7,6 @@
 #include <cstdio>
 #include <string>
 
-#include "azl/dlp_mode.hpp"
-#include "azl/title_rules.hpp"
-
 namespace dlp {
 
 // The version of the child as its TMD holds it, a u16 of major << 10 | minor << 4 | micro: 1024 is "1.0.0". 0 (no child read) is "".
@@ -121,6 +118,13 @@ constexpr const char* kCloseQuestion = "A console that has not finished will sto
 // Why the room is not open (or why the package it hands out could not be made first). The title is one line, the text what to do about it.
 enum class Failure { None, NoChild, BadChild, NoMac, Wireless, Library, Room, Thread, NoBoot9, NoModel, NoPlugin, NoSource, NoKeys, BadAppFile, Prepare };
 
+/// Whether the page offers "Try again" (A) for this failure: a package the library refused, a work another try can change (`prep_can_retry`), and - 12/12 -
+/// a wireless that was off when the page opened: the user switches it on and presses A (before, the page said so and offered only Back: one had to leave and
+/// enter again). The wireless that stops while the page is open is another case, and comes back by itself (the recovery of the wireless).
+inline bool FailureCanTryAgain(Failure f, bool prep_can_retry) {
+    return f == Failure::BadChild || f == Failure::Wireless || (f == Failure::Prepare && prep_can_retry);
+}
+
 inline const char* FailureTitle(Failure f) {
     switch (f) {
     case Failure::NoChild:
@@ -205,7 +209,7 @@ inline std::string FailureText(Failure f, const std::string& detail) {
         text = "The wireless address of this console could not be read, and without it no console can see the room.";
         break;
     case Failure::Wireless:
-        text = "The local wireless could not be started. Is the Wi-Fi switched on? It is the switch on the side of the console.";
+        text = "The local wireless could not be started. Is the Wi-Fi switched on? It is the switch on the side of the console. A tries again.";
         break;
     case Failure::Library:
         text = "The room could not be prepared.";
@@ -325,15 +329,8 @@ inline std::string PrepareFailedText(const std::string& sentence, const std::str
     return sentence.empty() ? advice : (advice.empty() ? sentence : sentence + " " + advice);
 }
 
-// (the build 2f, B2 of analysis/piano-1.1.4-2026-11-15/prova-2e-2026-11-19/ANALISI.md 4) Who can host the Download Play of `game` for a console
-// that joins with its prepared guest: a console with 3DS Link hosts it only for the games whose row of azl/title_rules.hpp carries the real
-// Download Play (DlpOf: the application's row, read only); for every other game only Azahar does. The guest is made all the same: with an Azahar
-// host it is what joins. Download Play > Enable games says it on the sheet of a game that is on, and at the end of a preparation (one line of the
-// sheet: short on purpose).
-inline const char* HostsNote(std::uint64_t game) {
-    return azl::title_rules::DlpOf(game).mode == azl::DlpGameMode::RealDlp
-               ? "Hosts: a console with 3DS Link, or Azahar."
-               : "Hosts: Azahar only, not a console with 3DS Link yet.";
-}
+// (2026-12-11) Nothing here says who can host a game's Download Play. The sheets of Enable games used to say it, read from the Download Play column
+// of azl/title_rules.hpp as if it were a permission; the column only tells how the plugin serves a game's Download Play services in the room, and
+// any console with 3DS Link can host. That note was taken out (Tests/policy_check.sh keeps it out).
 
 } // namespace dlp

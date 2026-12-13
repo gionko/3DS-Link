@@ -149,8 +149,11 @@ size_t ts_pack_state(uint8_t* out, size_t cap, uint32_t session, uint8_t title, 
 int ts_unpack_state(const uint8_t* in, size_t n, uint8_t* title, uint16_t* gen, uint8_t* nRecv);
 
 // READY con spazio libero (MiB) dopo la mappa di bit; i vecchi lettori ignorano la coda. ts_unpack_free_mib: 0xFFFFFFFF se manca.
-size_t ts_pack_ready(uint8_t* out, size_t cap, uint8_t flags, uint32_t session, uint16_t token, int count, const uint8_t* bits, uint32_t freeMiB);
+// In coda allo spazio libero, un byte "classe" SOLO se non e' zero (bit 0 = console lenta). ts_unpack_ready_class: 0 se manca.
+#define TS_CLASS_SLOW 1 // bit 0 del byte "classe" in coda al READY: console lenta (Old 3DS / 2DS)
+size_t ts_pack_ready(uint8_t* out, size_t cap, uint8_t flags, uint32_t session, uint16_t token, int count, const uint8_t* bits, uint32_t freeMiB, uint8_t cls);
 uint32_t ts_unpack_free_mib(const uint8_t* in, size_t n);
+uint8_t ts_unpack_ready_class(const uint8_t* in, size_t n);
 
 // Intervalli di blocchi dei titoli NON presenti in `bits` (nessuno li vuole): non vanno inviati. Intervalli adiacenti
 // vengono uniti. Ritorna il numero di intervalli scritti (al massimo max).

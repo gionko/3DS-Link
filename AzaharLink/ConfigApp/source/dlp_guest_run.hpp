@@ -3,9 +3,10 @@
 //   Prepare: the record (Preparing) is written BEFORE any call to AM; the child is composed into <prepared>.part; AM is asked to install it (nothing is
 //            deleted before: AM keeps the old title until its Finish, and a cut leaves it as it was); the work file goes on every way out; then the
 //            plugin's copy (through the CopyWorker, the one thread that writes AzaharLink.3gx.part), the block, the record (Installed), the index.
-//            The build 2h: in the system form (ONE id 00040010|low, dlp_guest_store.hpp); a child of another form is migrated (its old title goes
-//            only AFTER the new one is on the SD card, its old folder after the new one); the system that refuses it gets the old one (D2:
-//            kErrShownInHome). Before EVERY write the ids of the slot are read again from the console and judged (dlp_guest_ids.hpp, R0-R8).
+//            DPAPP-visible (2026-11-23): in the application form (ONE id 00040000|low, dlp_guest_store.hpp: a normal application, listed in HOME as
+//            "[Child] <game>"); a child of another form (M3c1, the system form) is migrated (its old title goes only AFTER the new one is on the SD
+//            card, its old folder after the new one); a refusal of AM is a refusal, said with its Result - no other form to fall to. Before EVERY write
+//            the ids of the slot are read again from the console and judged (dlp_guest_ids.hpp, R0-R8).
 //   Remove:  the record (Removing), the index without the row, the plugin's copy, the title (only when it is still OURS: same product code), the block,
 //            the record last.
 //   Disown:  a title that is not ours any more: the plugin's copy, the block, the record. AM is never asked anything about it.
@@ -94,9 +95,8 @@ struct RunIn {
     FirmFn firm = nullptr;        ///< (the build 2e slot25) boot.firm for a child of method 1, read once per run, read only (dlp_guest.cpp FirmOf)
     void* fctx = nullptr;
     ClockFn clock_ms = nullptr;   ///< the time of the search in boot.firm, for the line of the log
-    /// (the build 2f) the memo of the session: the system refused the hidden form once (the controller's, dlp_guest.cpp): the next children of the
-    /// session go to the old form at once (D2), with the line "hidden form skipped". Null: no memo (the tests that do not ask).
-    std::atomic<bool>* hidden_refused = nullptr;
+    const u8* banner = nullptr;   ///< (DPAPP-visible-2) 3DS Link's banner (the resource data/banner.bin): the compositor puts it in the ExeFS of every child; null: none
+    std::size_t banner_size = 0;
     /// (the build 2h) the cache of the ids (dlp_guest_ids.hpp): what the look saw. Before every write the console is read again and the slot held
     /// against it (R8: a difference stops the job, kErrIdStale, and the cache takes what the console says); after every write of the run it takes
     /// the console's ids again (the run's own writes are not a difference). Null: no cache to hold against (the R1-R7 still are).
@@ -108,6 +108,8 @@ struct JobNote {
     Route route = Route::None;
     bool card_checked = false; ///< (Check, Prepare of a card) the child of the card in the slot was read this session
     bool remade = false;       ///< (Check) the child changed: the record is made again by the next look
+    bool old_removed = false;    ///< (DPAPP-visible-3) the install over a child that was there failed AFTER that child was deleted: there is no guest now - the page says so
+    std::uint32_t am_result = 0; ///< (1.1.5) the Result of AM or FS that a failed install gave (0: none): the page says it ("AM 0x...")
 };
 
 /// Runs one job: 0, or a kErr* of dlp_guest_logic.hpp (kErrNoMovable: route F refused and route K without movable.sed or before the scan, K9.4).

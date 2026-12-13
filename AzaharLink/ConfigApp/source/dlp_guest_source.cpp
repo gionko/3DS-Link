@@ -25,6 +25,7 @@ int ContentSource::Open(u64 game, bool card, const Keys* keys, Route* route) {
     u32 file_path[5] = {0 /* NCCH data */, kChildContentPath, 0 /* its RomFS */, 0, 0};
     const FS_Path archive = {PATH_BINARY, sizeof(archive_path), archive_path};
     const FS_Path file = {PATH_BINARY, sizeof(file_path), file_path};
+    why_[0] = 0;
     f_rc_ = FSUSER_OpenFileDirectly(&file_, ARCHIVE_SAVEDATA_AND_CONTENT, archive, file, FS_OPEN_READ, 0);
     if (R_SUCCEEDED(f_rc_)) {
         *route = Route::System;
@@ -40,8 +41,7 @@ int ContentSource::Open(u64 game, bool card, const Keys* keys, Route* route) {
         return kErrNoBoot9;
     }
     u64 size = 0;
-    char why[160];
-    k_rc_ = dl_cia_open(game, &size, why, sizeof(why));
+    k_rc_ = dl_cia_open(game, &size, why_, sizeof(why_)); // (the module's reason is kept: the worker's log says it)
     if (k_rc_ != DL_CIA_OK) {
         dl_cia_close();
         switch (k_rc_) {

@@ -18,7 +18,9 @@ cp "$PLUGIN/ConfigApp/dlph/dlph_wire.c" "$PLUGIN/ConfigApp/dlph/dlph_wire.h" "$W
 # the one change: the flag (the product Makefile keeps its own line)
 sed -i 's/-DAZL_USE_CTRPF/-DAZL_USE_CTRPF -DAZL_BOOT_DIAG/' "$WORK/Makefile"
 grep -q -- '-DAZL_BOOT_DIAG' "$WORK/Makefile" || { echo "the flag did not go into the copy of the Makefile" >&2; exit 1; }
-MSYS_NO_PATHCONV=1 docker run --rm -v "$(cd "$WORK" && pwd -W 2>/dev/null || pwd):/src" -w /src pablomk7/libctrpf:0.8.0 make 2>&1 | grep -E "warning|error|Error|3gx" | tail -12 || true
+# (Linux, native Docker: the container runs as the caller, otherwise work/Build would belong to root and the next run's rm -rf "$WORK" would fail; Docker Desktop on Windows needs nothing)
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) DOCKER_USER=() ;; *) DOCKER_USER=(--user "$(id -u):$(id -g)") ;; esac
+MSYS_NO_PATHCONV=1 docker run --rm ${DOCKER_USER[@]+"${DOCKER_USER[@]}"} -v "$(cd "$WORK" && pwd -W 2>/dev/null || pwd):/src" -w /src pablomk7/libctrpf:0.8.0 make 2>&1 | grep -E "warning|error|Error|3gx" | tail -12 || true
 test -s "$WORK/AzaharLink.3gx" || { echo "no AzaharLink.3gx: the build failed" >&2; exit 1; }
 cp "$WORK/AzaharLink.3gx" "$HERE/AzaharLink-diag.3gx"
 grep -q "DIAGNOSTIC build" "$HERE/AzaharLink-diag.3gx" || { echo "the diagnostic text is not in the plugin: the flag did not reach the sources" >&2; exit 1; }

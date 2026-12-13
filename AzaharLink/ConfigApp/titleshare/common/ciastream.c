@@ -11,6 +11,7 @@
 #include <sys/types.h>
 
 #include "aes.h"
+#include "certsdb.h"
 #include "sdcrypt.h"
 
 #ifdef __3DS__
@@ -131,12 +132,15 @@ int cia_stream_open(cia_stream* s, uint64_t tid, const char* ctrRoot, const uint
 
     char cpName[64];
     uint8_t certs[CIA_CERT_SIZE];
+    certsdb_err cerr;
     int rc = 0;
     if(cia_tmd_cp_name(tmd, tmdSize, cpName) != 0) {
         seterr(s, "TMD non valido (chiavi sbagliate?)");
         rc = -4;
-    } else if(cia_find_certs(certsDb, certsDbSize, cpName, certs) != 0) {
-        snprintf(s->err, sizeof(s->err), "certificati %s non trovati in certs.db", cpName);
+    } else if((cerr = certsdb_retail_chain(certsDb, certsDbSize, cpName, certs, NULL)) != CERTSDB_OK) {
+        // The chain is read from certs.db as the DIFF container it is, and it must be the retail one (certsdb.h): never a chain made of bytes that
+        // are not a certificate of the system. The text is what the screens and the logs say.
+        snprintf(s->err, sizeof(s->err), "certs.db: %s (%s)", certsdb_strerror(cerr), cpName);
         rc = -5;
     } else if(cia_front_build(&s->front, tmd, tmdSize, certs) != 0) {
         seterr(s, "costruzione CIA fallita");

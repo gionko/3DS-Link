@@ -9,6 +9,7 @@
 
 #include "amsink.h"
 #include "catalog.h"
+#include "cia_tid.h"
 #include "hostcfg.h"
 #include "store.h"
 #include "log.h"
@@ -16,6 +17,8 @@
 #include "net.h"
 #include "parkgate.h"
 #include "power.h"
+#include "radio.h"
+#include "rx_batch.h"
 #include "win.h"
 
 int receiver_scan(udsNetworkScanInfo** nets, size_t* total) {
@@ -278,8 +281,15 @@ typedef struct {
     volatile uint32_t waitMs;              // tempo passato ad aspettare dati (installatore a secco)
     ts_amgate gate;                        // AM sta lavorando (raccolta + scrittura di un gruppo, apertura, chiusura) o ha scritto da meno di 150 ms: il parcheggio non deve contendergli la SD (vedi parkgate.h)
     volatile uint64_t fileBytes, winBytes; // byte consegnati dal file e dalla finestra
+    int slowSd;                            // R2 (2026-12-06): Old 3DS riconosciuta: il parcheggio non scrive sopra AM, nemmeno a coda piena, finche' un'operazione non e' impiccata (60 s)
     int wd; // id del watchdog dello scrittore (-1 = nessuno)
 } writer_t;
+
+// Dopo quanti ms dall'inizio un'operazione di AM non tiene piu' fermo il parcheggio: 20 s (60 s la prima scrittura di un titolo). Su una Old 60 s sempre: aprire (DeleteTitle della
+// versione vecchia), la prima scrittura e chiudere un titolo durano da 5 a 30 s e le scritture del parcheggio che li superavano li allungavano di 10-40 volte (prova W6, 6/12).
+static inline uint32_t am_limit_ms(const writer_t* wt, int firstWrite) {
+    return (wt->slowSd || firstWrite) ? TS_AM_STUCK_FIRST_MS : TS_AM_STUCK_MS;
+}
 
 // Lettura di un contatore a 64 bit scritto da un altro thread: su ARMv6K un LDRD non e' atomico, si rilegge finche' due letture coincidono.
 static inline uint64_t rd64(const volatile uint64_t* p) {
@@ -331,7 +341,7 @@ static void scrub_failed(writer_t* wt, u64 tid) {
         return;
     }
     ts_wd_beat(wt->wd, 6);
-    ts_amgate_begin(&wt->gate, (uint32_t) ts_now_ms(), TS_AM_STUCK_MS);
+    ts_amgate_begin(&wt->gate, (uint32_t) ts_now_ms(), am_limit_ms(wt, 0));
     Result rt = AM_DeleteTitle(dest, tid);
     Result rk = AM_DeleteTicket(tid);
     Result rp = AM_DeletePendingTitle(dest, tid);
@@ -367,6 +377,10 @@ static void writer_fn(void* arg) {
     uint64_t waitHint0 = ts_now_ms(), winT0 = 0;
     uint32_t waitAcc = 0;
     int everPicked = 0, starvedFlag = 0;
+    // (3DS Link) what the first write of a title has gathered and holds back until it reaches the CIA's own title ids (cia_tid.h, below)
+    size_t heldBytes = 0;
+    uint64_t heldFileB = 0, heldWinB = 0;
+    int heldNb = 0;
 
     while(!wt->stop) {
         ts_wd_beat(wt->wd, 1);
@@ -401,7 +415,7 @@ static void writer_fn(void* arg) {
             tTitle0 = b0;
             sdBefore = sd_free_gib();
             ts_wd_beat(wt->wd, 2);
-            ts_amgate_begin(&wt->gate, (uint32_t) ts_now_ms(), TS_AM_STUCK_MS);
+            ts_amgate_begin(&wt->gate, (uint32_t) ts_now_ms(), am_limit_ms(wt, 0));
             // (3DS Link) never a title of the NAND: ts_am_begin deletes the title and its ticket before it reads the CIA (titleshare_host/recv_filter.h)
             Result r = ts_title_dest(m->t[p].tid) == MEDIATYPE_SD ? ts_am_begin(m->t[p].tid, wt->exists[p], &h) : (Result) 0xC8604C04;
             // con la coda di 150 ms: fra la fine di ts_am_begin e la raccolta del primo gruppo il thread scrive due righe di registro e legge lo spazio libero
@@ -446,15 +460,18 @@ static void writer_fn(void* arg) {
         // Si raccolgono piu' corse (finestra e file) fino a TS_AM_AGG blocchi prima di scrivere: una scrittura AM costa ~12 ms fissi + ~0,45 ms per blocco, quindi con
         // corse da 8-20 KB (file frammentato) AM andava a 0,2-0,5 MiB/s e con 64+ blocchi a ~2 MiB/s (prova difficolta-2). Non si aspetta nessun dato: si
         // concatena solo cio' che e' gia' disponibile.
-        size_t bytes = 0;
-        uint64_t fileB = 0, winB = 0;
-        int nb = 0, rdErr = 0;
+        size_t bytes = heldBytes;
+        uint64_t fileB = heldFileB, winB = heldWinB;
+        int nb = heldNb, rdErr = 0;
+        heldBytes = 0;
+        heldFileB = heldWinB = 0;
+        heldNb = 0;
         ts_wd_beat(wt->wd, 5);
         // Da qui AM "lavora": il parcheggio sta fermo da quando si comincia a raccogliere il gruppo (le letture dal file sono SD) fino a 150 ms dopo la fine
         // di ts_am_write. Se la raccolta non porta niente (installatore a secco) lo stato si spegne subito: la SD e' libera e il parcheggio puo' scrivere.
         // La clausola dei 20 s (operazione di AM impiccata) vale 60 s se nel gruppo c'e' la prima scrittura del titolo: AM prepara tutto lo spazio e per un titolo
         // da GiB dura normalmente fino a ~22 s (registri difficolta-3).
-        ts_amgate_begin(&wt->gate, (uint32_t) ts_now_ms(), firstWrite ? TS_AM_STUCK_FIRST_MS : TS_AM_STUCK_MS);
+        ts_amgate_begin(&wt->gate, (uint32_t) ts_now_ms(), am_limit_ms(wt, firstWrite));
         while(nb < TS_AM_AGG) {
             // una raccolta fatta di molte letture dal file non e' un blocco del thread: il watchdog segnala solo una singola chiamata che non torna
             ts_wd_beat(wt->wd, 5);
@@ -493,6 +510,41 @@ static void writer_fn(void* arg) {
             cur = -1;
             wt->curTitle = -1;
             continue;
+        }
+
+        if(nb > 0 && instOff == 0) {
+            // (3DS Link, 2026-12-04) The first byte of a title goes to AM only once the CIA's own ticket and TMD are seen to name the title the offer
+            // announced (every guard judged that id: recv_filter.h, ts_title_dest): AM installs what the CIA names. Until the TMD's id is there what was
+            // gathered is held, as dry as a gathering that brought nothing (the park may write); another id, or a CIA that cannot be read, and the title
+            // ends with nothing given to AM - and the id the CIA names is never deleted (it may be a title the user has).
+            uint64_t tikTid = 0, tmdTid = 0;
+            int ck = cia_tid_check(stage, bytes, (size_t) TS_AM_AGG * TS_BLOCK, m->t[cur].tid, &tikTid, &tmdTid);
+            if(ck == CIA_TID_MORE && !rdErr && nb < TS_AM_AGG && !store_active_complete(S)) {
+                heldBytes = bytes;
+                heldFileB = fileB;
+                heldWinB = winB;
+                heldNb = nb;
+                ts_amgate_end(&wt->gate, (uint32_t) ts_now_ms(), 0);
+                uint64_t sl0 = ts_now_ms();
+                svcSleepThread(1000000);
+                uint32_t slept = (uint32_t) (ts_now_ms() - sl0);
+                wt->waitMs += slept;
+                waitAcc += slept;
+                continue;
+            }
+
+            if(ck != CIA_TID_MATCH) {
+                ts_am_cancel(h);
+                ts_amgate_end(&wt->gate, (uint32_t) ts_now_ms(), TS_AM_TAIL_MS);
+                ts_log("titolo %d (%016llx): il CIA dice ticket %016llx, TMD %016llx (controllo %d, %d blocchi): nulla scritto in AM, il titolo si annulla", cur,
+                       (unsigned long long) m->t[cur].tid, (unsigned long long) tikTid, (unsigned long long) tmdTid, ck, nb);
+                wt->result[cur] = TS_RES_ERROR;
+                wt->err[cur] = (rdErr && ck == CIA_TID_MORE) ? 0xC8604C02 : 0xC8604C05; // (not the announced title: the result page says it in words)
+                store_finish(S, cur, 0);
+                cur = -1;
+                wt->curTitle = -1;
+                continue;
+            }
         }
 
         if(nb == 0) {
@@ -566,7 +618,7 @@ static void writer_fn(void* arg) {
         if(store_active_complete(S)) {
             uint64_t f0 = ts_now_ms();
             ts_wd_beat(wt->wd, 4);
-            ts_amgate_begin(&wt->gate, (uint32_t) ts_now_ms(), TS_AM_STUCK_MS);
+            ts_amgate_begin(&wt->gate, (uint32_t) ts_now_ms(), am_limit_ms(wt, 0));
             Result r = ts_am_finish(h, &m->t[cur]);
             ts_amgate_end(&wt->gate, (uint32_t) ts_now_ms(), TS_AM_TAIL_MS); // come dopo begin: coprono le righe di registro che seguono (non la remove() del file in store_finish)
             ts_log("titolo %d: AM_FinishCiaInstall -> 0x%08x in %llu ms", cur, (unsigned int) r, (unsigned long long) (ts_now_ms() - f0));
@@ -624,7 +676,8 @@ typedef struct {
     volatile uint64_t tkBusy;
     // strumentazione (solo registro, scritti dal solo thread di parcheggio): giri in cui il blocco lo ha tenuto fermo (uno ogni ~5 ms di fermo) e passi fatti comunque
     // mentre il blocco era acceso, per valvola (coda al 75%) o per clausola (operazione di AM oltre 20 s, 60 s la prima scrittura)
-    volatile uint32_t nHold, nValve, nClause;
+    volatile uint32_t nHold, nValve, nClause, nValveHeld; // nValveHeld (R2): giri in cui la valvola avrebbe fatto scrivere e su una Old si e' tenuto fermo
+    int slowSd;                     // R2: Old 3DS riconosciuta: la valvola (coda al 75%) non permette di scrivere sopra AM; la coda piena scarta (store_offer)
     int wd;
 } parker_t;
 
@@ -642,6 +695,11 @@ static void parker_fn(void* arg) {
         // (60 s la prima scrittura di un titolo), misurati dal suo inizio; vedi ts_amgate_hold. Prova C1: con il parcheggio in parallelo la prima scrittura AM
         // di un titolo da 0,1 MiB e' durata fino a 10 s e AM e' sceso a 0,5 MiB/s.
         int gate = ts_amgate_check(&pk->wt->gate, (uint32_t) now, store_park_queued(pk->store), pk->parkSlots);
+        if(pk->slowSd && gate == TS_GATE_VALVE) {
+            gate = TS_GATE_HELD; // R2: su una Old la valvola non esiste: con la coda piena si scarta, non si scrive sopra AM
+            pk->nValveHeld++;
+        }
+
         int hold = gate == TS_GATE_HELD;
 
         // Lo spazio libero della SD (una richiesta al servizio FS) si rinnova ogni 3 s quando il parcheggio puo' lavorare, ma solo ogni 30 s mentre e' fermo per AM:
@@ -660,6 +718,10 @@ static void parker_fn(void* arg) {
 
             now = ts_now_ms();
             gate = ts_amgate_check(&pk->wt->gate, (uint32_t) now, store_park_queued(pk->store), pk->parkSlots);
+            if(pk->slowSd && gate == TS_GATE_VALVE) {
+                gate = TS_GATE_HELD;
+            }
+
             hold = gate == TS_GATE_HELD;
         }
 
@@ -738,6 +800,57 @@ static uint32_t now_ms(uint64_t t0) {
     return (uint32_t) (ts_now_ms() - t0) + 1;
 }
 
+// Un tentativo di ritrovare il mittente e rientrare nella sua stanza (il `build` del recupero comune, titleshare_host/radio.h): lo usano il
+// thread di rete e l'attesa prima dell'avvio.
+typedef struct {
+    udsBindContext* bind;
+    uint8_t hostMac[6];                     // indirizzo del mittente a cui eravamo collegati: si cerca solo quello (ce ne possono essere altri)
+    volatile int full, nodes, max, channel; // cio' che dice il beacon della stanza trovata (nodes/max: riceventi presenti / massimo, 0 = non noto)
+    uint32_t scans;
+} rejoin_t;
+
+static int rejoin_try(void* arg) {
+    rejoin_t* j = (rejoin_t*) arg;
+    udsNetworkScanInfo* nets = NULL;
+    size_t total = 0;
+    int back = 0;
+    const int sr = receiver_scan_host(&nets, &total, j->hostMac);
+    j->scans++;
+    if(sr != 0) {
+        j->full = 0;
+        radio_failed("ricevente: ricerca", (Result) sr);
+    } else if(total == 0) {
+        j->full = 0;
+        radio_worked();
+        if(j->scans % 20 == 1) {
+            ts_log("riconnessione: il mittente non si vede (ricerca n.%u)", (unsigned int) j->scans);
+        }
+    } else {
+        // the room is there: its beacon says how many are in it
+        const int inRoom = nets[0].network.total_nodes > 0 ? (int) nets[0].network.total_nodes - 1 : 0;
+        const int maxRoom = nets[0].network.max_nodes > 0 ? (int) nets[0].network.max_nodes - 1 : 0;
+        j->nodes = inRoom;
+        j->max = maxRoom;
+        j->full = maxRoom > 0 && inRoom >= maxRoom; // (said at once: the connect that follows may take seconds)
+        const Result cr = udsConnectNetwork(&nets[0].network, TS_PASSPHRASE, sizeof(TS_PASSPHRASE), j->bind, UDS_BROADCAST_NETWORKNODEID, UDSCONTYPE_Client, TS_DATA_CHANNEL,
+                                            TS_CLIENT_RECV_BUF);
+        back = R_SUCCEEDED(cr);
+        if(back) {
+            j->channel = (int) nets[0].network.channel;
+            j->full = 0;
+        } else {
+            // found but not joined: with the room full that is the reason; otherwise it is the radio and the text stays "connection lost"
+            ts_log("riconnessione: udsConnectNetwork 0x%08x (stanza trovata: %d riceventi su %d%s)", (unsigned int) cr, inRoom, maxRoom, j->full ? ", piena" : "");
+            if((uint32_t) cr == RL_RC_RADIO_OFF) {
+                radio_failed("ricevente: rientro", cr);
+            }
+        }
+    }
+
+    free(nets);
+    return back;
+}
+
 // Stato condiviso fra il thread di rete e quello principale (interfaccia e registro). Il thread di rete non tocca mai la SD
 // ne' lo schermo: svuota la coda UDS, manda i riscontri, segue il collegamento e lo riprende se cade.
 typedef struct {
@@ -750,7 +863,6 @@ typedef struct {
     uint32_t session, total;
     uint16_t token;
     uint32_t winBlocks; // finestra del ricevente: si dichiara nel READY (flags = blocchi / TS_WIN_UNIT)
-    uint8_t hostMac[6]; // indirizzo del mittente a cui siamo collegati: la riconnessione cerca solo quello (ce ne possono essere altri)
     uint16_t ident; // identificativo stabile di questa console (dall'ID0): il mittente riconosce un riavvio
     uint64_t t0;
     int wd;
@@ -761,12 +873,10 @@ typedef struct {
     volatile int linkFailed;
     char failMsg[64];
     volatile int reconnecting;
-    volatile int reconnFull;                             // durante la ricerca: la stanza c'e' (la scansione la trova) ma e' piena
-    volatile int reconnNodes, reconnMax;                 // riceventi presenti / massimo, dal beacon trovato (0 = non noto)
+    rejoin_t rj;                                         // la ricerca del mittente (e cio' che dice il suo beacon)
     volatile uint32_t reconnAttempts;                    // tentativi di rientro (reconnects conta solo quelli riusciti)
     volatile int sessionLost;   // il mittente e' ripartito con una sessione nuova: questa non esiste piu'
     uint32_t otherSessN, otherSessAt;
-    volatile int unbound; // 1 se la riconnessione ha sganciato il collegamento e non e' ancora tornata
     volatile uint32_t reconnStartMs;
     volatile int reconnects;
     volatile uint32_t lastData, lastUseful;
@@ -774,6 +884,9 @@ typedef struct {
     volatile uint32_t reconnTotalMs;                     // tempo totale passato a riconnettersi
     volatile uint64_t tkBusy;                            // tick in cui il thread di rete lavora (fuori dall'attesa di nuovi frame)
     volatile uint32_t maxBatch;                          // massimo di frame svuotati dalla coda UDS in un giro (vicino a ~130 = coda piena)
+    uint8_t cls;                                         // (2026-12-06) S1: classe dichiarata nel READY (TS_CLASS_SLOW su una Old riconosciuta, 0 altrimenti: il READY di una New e' quello di sempre)
+    int rxLimit;                                         // (2026-12-06) Old 3DS: un giro di ricezione esce dopo TS_RX_BATCH frame o TS_RX_MS ms (titleshare_host/rx_batch.h)
+    volatile uint32_t rxLimited;                         // giri usciti per il limite (azzerato a ogni riga di registro)
     volatile uint64_t tkAck;                             // tick spesi a comporre i riscontri
     volatile uint32_t maxAckMs;
     volatile int32_t clockOff;                           // orologio del mittente meno il mio (ms), dal riepilogo
@@ -811,6 +924,7 @@ static void net_fn(void* arg) {
     }
 
     uint32_t lastAck = 0, lastLink = 0, lostSince = 0, rosterBad = 0, lastForce = 0, lastFrame = 0, lastReady = 0;
+    uint32_t foreignN = 0; // (3DS Link) frames that came from another node than the sender's: dropped
     uint32_t startedAt = now_ms(n->t0);
     int forceRe = 0;
     n->lastData = n->lastUseful = startedAt;
@@ -822,11 +936,22 @@ static void net_fn(void* arg) {
         uint32_t now = now_ms(n->t0);
         uint64_t tkTop = svcGetSystemTick();
         uint32_t batch = 0;
+        int more = 0; // (Old 3DS) the round left at the limit: the queue may hold more, the next round starts at once
         ts_wd_beat(n->wd, 1);
 
         // ---- ricezione dei frame
         int haveRoster = 0;
         for(;;) {
+            if(n->rxLimit && batch > 0) {
+                // (2026-12-06, Old 3DS only) a round must come back to the acknowledgements: 64 frames or 20 ms, the clock read every 16 frames
+                uint32_t elapsed = rx_batch_clock_due(batch) ? now_ms(n->t0) - now : 0;
+                if(rx_batch_leave(1, batch, elapsed)) {
+                    more = 1;
+                    n->rxLimited++;
+                    break;
+                }
+            }
+
             size_t actual = 0;
             u16 src = 0;
             Result pr = udsPullPacket(bind, rx, UDS_DATAFRAME_MAXSIZE, &actual, &src);
@@ -846,7 +971,16 @@ static void net_fn(void* arg) {
             uint8_t type, flags;
             uint32_t sess;
             uint16_t tk;
-            (void) src;
+            if(src != UDS_HOST_NETWORKNODEID) {
+                // (3DS Link) every frame a receiver reads comes from the sender, the host of the room (node 1, on the console and on Azahar); the other
+                // receivers speak to the host only. A frame from another node could end, restart or fill with false blocks the receiving of everyone.
+                if(++foreignN <= 3) {
+                    ts_log("frame dal nodo %u, non dal mittente: scartato", (unsigned int) src);
+                }
+
+                continue;
+            }
+
             if(!ts_parse_hdr(rx, actual, &type, &flags, &sess, &tk)) {
                 continue;
             }
@@ -1039,7 +1173,7 @@ static void net_fn(void* arg) {
         // ---- READY: il mittente puo' non conoscermi (e' ripartito, o ha perso il primo): lo ripeto ogni secondo, porta cio' che voglio e lo spazio libero
         if(now - lastReady >= 1000) {
             lastReady = now;
-            size_t rn = ts_pack_ready(frame, UDS_DATAFRAME_MAXSIZE, (uint8_t) (n->winBlocks / TS_WIN_UNIT), n->session, n->token, n->m->count, wt->want, n->pk->freeMiB);
+            size_t rn = ts_pack_ready(frame, UDS_DATAFRAME_MAXSIZE, (uint8_t) (n->winBlocks / TS_WIN_UNIT), n->session, n->token, n->m->count, wt->want, n->pk->freeMiB, n->cls);
             if(rn > 0) {
                 ts_set_hdr_ident(frame, n->ident);
                 udsSendTo(UDS_HOST_NETWORKNODEID, TS_DATA_CHANNEL, UDS_SENDFLAG_Default, frame, rn);
@@ -1051,61 +1185,41 @@ static void net_fn(void* arg) {
         if(!wt->finished && now - lastLink >= 50) {
             lastLink = now;
             udsConnectionStatus cs;
-            int okc = R_SUCCEEDED(udsGetConnectionStatus(&cs));
+            memset(&cs, 0, sizeof(cs));
+            const Result lr = udsGetConnectionStatus(&cs);
+            const int okc = R_SUCCEEDED(lr);
             n->nodes = okc ? (int) cs.total_nodes : -1;
             n->linkStatus = okc ? (uint32_t) cs.status : 0;
-            int linkOk = okc && cs.total_nodes >= 2;
-            if(linkOk) {
+            // lo dice lo stato, non il numero dei nodi: un servizio wireless fermato dal sistema (l'interruttore) tiene il numero che aveva
+            if(rl_client_up((int32_t) lr, cs.status, cs.total_nodes)) {
                 lostSince = 0;
             } else if(lostSince == 0) {
                 lostSince = now;
-                ts_log("collegamento perso (installati %llu blocchi, ultimo dato %u ms fa)", (unsigned long long) (wt->bytes / TS_BLOCK), (unsigned int) (now - n->lastData));
+                ts_log("collegamento perso (stato 0x%x, nodi %d, rc 0x%08x, installati %llu blocchi, ultimo dato %u ms fa)", (unsigned int) cs.status, (int) cs.total_nodes, (unsigned int) lr,
+                       (unsigned long long) (wt->bytes / TS_BLOCK), (unsigned int) (now - n->lastData));
             }
 
-            if((lostSince != 0 && now - lostSince > 1500) || forceRe) {
+            if((lostSince != 0 && now - lostSince > RL_CLIENT_GRACE_MS) || forceRe) {
                 forceRe = 0;
                 n->reconnAttempts++;
                 n->reconnStartMs = lostSince != 0 ? lostSince : now; // the seconds that are shown count from the real drop, not from when the search began
+                n->rj.full = 0;
                 n->reconnecting = 1;
-                n->reconnFull = 0;
                 int back = 0;
                 uint64_t tr = ts_now_ms();
-                udsDisconnectNetwork();
-                udsUnbind(bind);
-                n->unbound = 1; // il contesto non e' piu' valido: alla chiusura non si sgancia una seconda volta (chiuderebbe un handle gia' chiuso)
+                radio_link link = {.who = "ricevente", .bind = bind, .host = 0, .retry_ms = 50, .build = rejoin_try, .arg = &n->rj};
+                radio_link_drop(&link);
                 ts_log("riconnessione n.%u", (unsigned int) n->reconnAttempts);
                 while(!back && !n->stop && ts_now_ms() - tr < TS_RECONNECT_MAX_MS) {
                     ts_wd_beat(n->wd, 20);
-                    udsNetworkScanInfo* nets = NULL;
-                    size_t total = 0;
-                    if(receiver_scan_host(&nets, &total, n->hostMac) == 0 && total > 0) {
-                        // the room is there: its beacon says how many are in it
-                        const int inRoom = nets[0].network.total_nodes > 0 ? (int) nets[0].network.total_nodes - 1 : 0;
-                        const int maxRoom = nets[0].network.max_nodes > 0 ? (int) nets[0].network.max_nodes - 1 : 0;
-                        n->reconnNodes = inRoom;
-                        n->reconnMax = maxRoom;
-                        n->reconnFull = maxRoom > 0 && inRoom >= maxRoom; // (said at once: the connect that follows may take seconds)
-                        Result cr = udsConnectNetwork(&nets[0].network, TS_PASSPHRASE, sizeof(TS_PASSPHRASE), bind, UDS_BROADCAST_NETWORKNODEID, UDSCONTYPE_Client, TS_DATA_CHANNEL,
-                                                      TS_CLIENT_RECV_BUF);
-                        back = R_SUCCEEDED(cr);
-                        if(back) {
-                            n->unbound = 0;
-                        } else {
-                            // found but not joined: with the room full that is the reason; otherwise it is the radio and the text stays "connection lost"
-                            ts_log("riconnessione: udsConnectNetwork 0x%08x (stanza trovata: %d riceventi su %d%s)", (unsigned int) cr, inRoom, maxRoom, n->reconnFull ? ", piena" : "");
-                        }
-                    } else {
-                        n->reconnFull = 0;
-                    }
-
-                    free(nets);
+                    back = radio_link_step(&link);
                     if(!back) {
                         svcSleepThread(50ULL * 1000000ULL);
                     }
                 }
 
                 n->reconnecting = 0;
-                n->reconnFull = 0;
+                n->rj.full = 0;
                 if(!back) {
                     snprintf(n->failMsg, sizeof(n->failMsg), "%s", n->stop ? "annullato" : "mittente non ritrovato");
                     n->reconnTotalMs += (uint32_t) (ts_now_ms() - tr);
@@ -1132,7 +1246,9 @@ static void net_fn(void* arg) {
             n->maxBatch = batch;
         }
 
-        svcWaitSynchronization(bind->event, 1000000);
+        if(!more) {
+            svcWaitSynchronization(bind->event, 1000000);
+        }
     }
 
     free(rx);
@@ -1145,11 +1261,11 @@ static void net_fn(void* arg) {
 static void log_misure(const ts_store_stats* ss, const parkio_t* pio, const parker_t* pk, int final) {
     uint32_t rd = pio->nReads;
     uint32_t ms = pio->readMsTotal, blk = pio->readBlocks;
-    ts_log("misure: %sparkByAge=%llu parkByValve=%llu parkByIdle=%llu parkAgeMax=%u queueBlocks=%llu qscanCalls=%llu qscanElems=%llu qscanMax=%u fileRd=%u fileRdMs=%u fileRdMax=%u fileRdBlk=%u msPerRd=%.1f blkPerRd=%.1f gateHold=%u gateValve=%u gateClause=%u",
+    ts_log("misure: %sparkByAge=%llu parkByValve=%llu parkByIdle=%llu parkAgeMax=%u queueBlocks=%llu qscanCalls=%llu qscanElems=%llu qscanMax=%u fileRd=%u fileRdMs=%u fileRdMax=%u fileRdBlk=%u msPerRd=%.1f blkPerRd=%.1f gateHold=%u gateValve=%u gateClause=%u gateValveHeld=%u",
            final ? "finale " : "", (unsigned long long) ss->parkByAge, (unsigned long long) ss->parkByValve, (unsigned long long) ss->parkByIdle, (unsigned int) ss->parkAgeMax,
            (unsigned long long) ss->queueBlocks, (unsigned long long) ss->qscanCalls, (unsigned long long) ss->qscanElems, (unsigned int) ss->qscanMax, (unsigned int) rd, (unsigned int) ms,
            (unsigned int) pio->readMsMax, (unsigned int) blk, rd ? (double) ms / (double) rd : 0.0, rd ? (double) blk / (double) rd : 0.0, (unsigned int) pk->nHold, (unsigned int) pk->nValve,
-           (unsigned int) pk->nClause);
+           (unsigned int) pk->nClause, (unsigned int) pk->nValveHeld);
 }
 
 int receiver_run(ts_ctx* c, const udsNetworkScanInfo* net, int (*ui)(void* arg, ts_recv_stats* st), void* uiArg) {
@@ -1169,11 +1285,15 @@ int receiver_run(ts_ctx* c, const udsNetworkScanInfo* net, int (*ui)(void* arg, 
     park_cleanup();
 
     udsBindContext bind;
+    memset(&bind, 0, sizeof(bind));
     Result r = -1;
     int connected = 0;
     for(int i = 0; i < 10 && !connected; i++) {
         r = udsConnectNetwork(&net->network, TS_PASSPHRASE, sizeof(TS_PASSPHRASE), &bind, UDS_BROADCAST_NETWORKNODEID, UDSCONTYPE_Client, TS_DATA_CHANNEL, TS_CLIENT_RECV_BUF);
         connected = R_SUCCEEDED(r);
+        if(!connected) {
+            radio_free_bind(&bind); // (a failed attempt can leave its bind slot taken)
+        }
     }
 
     if(!connected) {
@@ -1199,6 +1319,7 @@ int receiver_run(ts_ctx* c, const udsNetworkScanInfo* net, int (*ui)(void* arg, 
     ts_amgate_init(&wt.gate, (uint32_t) ts_now_ms());
     wt.wd = -1;
     wt.curTitle = wt.hintTitle = wt.stateTitle = -1;
+    int oldKnown = 0; // (2026-12-06) APT_CheckNew3DS riuscita e "non New": mai !isNew (vedi la zona dove si crea lo scrittore)
     static parker_t pk;
     memset(&pk, 0, sizeof(pk));
     pk.wd = -1;
@@ -1210,6 +1331,7 @@ int receiver_run(ts_ctx* c, const udsNetworkScanInfo* net, int (*ui)(void* arg, 
     Thread th = NULL, thNet = NULL, thPark = NULL;
     int result = -1;
     int started = 0, decided = 0;
+    int sysQuit = 0; // (the system asked to close: the app is going away, the result page is not drawn again)
     int wdUi = ts_wd_add("interfaccia");
     uint32_t session = 0;
     uint64_t t0 = ts_now_ms();
@@ -1220,6 +1342,7 @@ int receiver_run(ts_ctx* c, const udsNetworkScanInfo* net, int (*ui)(void* arg, 
 
     uint32_t otherSessN = 0, otherSessAt = 0;
     uint32_t lastUi = 0, doneAt = 0, lastLog = 0, pullErrPre = 0, lastDetail = 0, startedAtMs = 0;
+    uint32_t foreignPre = 0; // (3DS Link) frames of the waiting phase that came from another node than the sender's: dropped
     uint64_t lastFramesIn = 0, lastInstBytes = 0, lastNetBusy = 0, lastAckTk = 0, lastParkBusy = 0;
     double ownRate = 0; // blocchi al secondo consegnati ad AM, media mobile
     uint64_t etaBytes = 0;
@@ -1227,6 +1350,14 @@ int receiver_run(ts_ctx* c, const udsNetworkScanInfo* net, int (*ui)(void* arg, 
     uint32_t rateT = 0;
     uint64_t rateBytes = 0;
     uint32_t needTotal = 0, parkSlots = 0, heldBlocks = 0, lastHeld = 0, lastMisure = 0;
+    // il collegamento prima dell'avvio: si guarda anche li', e se cade si ritrova in un thread a parte mentre questo tiene lo schermo
+    static rejoin_t preRj;
+    memset(&preRj, 0, sizeof(preRj));
+    preRj.bind = &bind;
+    memcpy(preRj.hostMac, net->network.host_macaddress, 6);
+    radio_link preLink = {.who = "ricevente, prima dell'avvio", .bind = &bind, .host = 0, .retry_ms = 50, .build = rejoin_try, .arg = &preRj};
+    uint32_t preSince = 0, preCheck = 0;
+    int preDown = 0, prePhase = TS_R_WAIT_MANIFEST;
 
     if(rx == NULL || frame == NULL) {
         goto cleanup;
@@ -1241,7 +1372,68 @@ int receiver_run(ts_ctx* c, const udsNetworkScanInfo* net, int (*ui)(void* arg, 
         ts_wd_beat(wdUi, 10);
         if(!ts_power_poll()) {
             snprintf(st.msg, sizeof(st.msg), "il sistema chiede di chiudere");
+            sysQuit = 1;
             goto finish;
+        }
+
+        if(!preDown && now - preCheck >= 100) {
+            preCheck = now;
+            udsConnectionStatus cs;
+            memset(&cs, 0, sizeof(cs));
+            const Result lr = udsGetConnectionStatus(&cs);
+            if(rl_client_up((int32_t) lr, cs.status, cs.total_nodes)) {
+                preSince = 0;
+            } else if(preSince == 0) {
+                preSince = now;
+                ts_log("collegamento perso prima dell'avvio (stato 0x%x, nodi %d, rc 0x%08x)", (unsigned int) cs.status, (int) cs.total_nodes, (unsigned int) lr);
+            } else if(now - preSince > RL_CLIENT_GRACE_MS) {
+                preDown = 1;
+                prePhase = st.phase;
+                st.phase = TS_R_CONNECT; // (the waiting page: it says what is going on and B leaves)
+                st.reconnecting = 1;     // (the app asks the wireless service nothing meanwhile)
+                preRj.full = 0;
+                radio_link_drop(&preLink);
+                radio_link_start(&preLink);
+            }
+        }
+
+        if(preDown) {
+            const unsigned int lostSecs = (unsigned int) ((now - preSince) / 1000);
+            if(radio_link_poll(&preLink)) {
+                preDown = 0;
+                preSince = 0;
+                otherSessN = 0;
+                st.phase = prePhase;
+                st.reconnecting = 0;
+                st.channel = preRj.channel;
+                snprintf(st.msg, sizeof(st.msg), "%s", st.haveManifest ? "scegli cosa ricevere" : "attendo l'elenco dei titoli...");
+                ts_log("riconnesso prima dell'avvio dopo %u s", lostSecs);
+                lastUi = 0;
+            } else {
+                if(now - preSince > TS_RECONNECT_MAX_MS) {
+                    snprintf(st.msg, sizeof(st.msg), "mittente non ritrovato");
+                    goto finish;
+                }
+
+                if(radio_down()) {
+                    snprintf(st.msg, sizeof(st.msg), "collegamento perso, wireless fermo (%u s): e' acceso? B = rinuncia", lostSecs);
+                } else if(preRj.full) {
+                    snprintf(st.msg, sizeof(st.msg), "stanza piena (%d/%d): riprovo (%u s) B = rinuncia", (int) preRj.nodes, (int) preRj.max, lostSecs);
+                } else {
+                    snprintf(st.msg, sizeof(st.msg), "collegamento perso: cerco il mittente... (%u s) B = rinuncia", lostSecs);
+                }
+
+                if(now - lastUi >= 100) {
+                    lastUi = now;
+                    if(ui(uiArg, &st) == TS_RUI_CANCEL) {
+                        snprintf(st.msg, sizeof(st.msg), "annullato");
+                        goto finish;
+                    }
+                }
+
+                svcSleepThread(20ULL * 1000000ULL);
+                continue;
+            }
         }
 
         for(;;) {
@@ -1263,7 +1455,15 @@ int receiver_run(ts_ctx* c, const udsNetworkScanInfo* net, int (*ui)(void* arg, 
             uint8_t type, flags;
             uint32_t sess;
             uint16_t tk;
-            (void) src;
+            if(src != UDS_HOST_NETWORKNODEID) {
+                // (3DS Link) only the sender's frames (see the network thread): the first MANIFEST too
+                if(++foreignPre <= 3) {
+                    ts_log("frame dal nodo %u, non dal mittente: scartato", (unsigned int) src);
+                }
+
+                continue;
+            }
+
             if(!ts_parse_hdr(rx, actual, &type, &flags, &sess, &tk)) {
                 continue;
             }
@@ -1324,6 +1524,18 @@ int receiver_run(ts_ctx* c, const udsNetworkScanInfo* net, int (*ui)(void* arg, 
                     }
                 }
 
+                {
+                    // (2026-12-06) ONE recognition of an Old 3DS for everything that is Old-only (R1 bound of a round, R2 no parking over AM, S1 class in the READY): the system
+                    // said the console is not a New one. The call failing, or ctx's isNew (left at 0 by a failed call), never makes a New console an Old
+                    bool isNewNow = false;
+                    Result newRc = APT_CheckNew3DS(&isNewNow);
+                    oldKnown = rx_is_old(R_SUCCEEDED(newRc), isNewNow);
+                    store_set_slow_sd(store, oldKnown);
+                    wt.slowSd = oldKnown;
+                    pk.slowSd = oldKnown;
+                    ts_log("Old 3DS: %s", oldKnown ? "riconosciuta (R1: giro di ricezione limitato; R2: niente scritture di parcheggio sopra AM, i blocchi degli altri titoli si scartano mentre AM lavora; S1: dichiara la classe lenta nel READY)" : "non riconosciuta: nessuna regola per le Old");
+                }
+
                 wt.store = store;
                 wt.m = &st.m;
                 memcpy(wt.want, st.want, TS_BITMAP_BYTES);
@@ -1374,8 +1586,12 @@ int receiver_run(ts_ctx* c, const udsNetworkScanInfo* net, int (*ui)(void* arg, 
                 nt.total = st.total;
                 nt.token = token;
                 nt.winBlocks = win.W;
-                memcpy(nt.hostMac, net->network.host_macaddress, 6);
+                nt.rj.bind = &bind;
+                memcpy(nt.rj.hostMac, net->network.host_macaddress, 6);
                 nt.t0 = t0;
+                nt.rxLimit = oldKnown; // (2026-12-06) the receive round is bounded on an Old 3DS only (rx_batch.h)
+                nt.cls = oldKnown ? TS_CLASS_SLOW : 0;
+                ts_log("ricezione: %s", nt.rxLimit ? "console Old riconosciuta: un giro di ricezione esce dopo 64 frame o 20 ms" : "nessun limite al giro di ricezione (non e' una Old riconosciuta)");
                 nt.wd = ts_wd_add("rete");
                 thNet = threadCreate(net_fn, &nt, 64 * 1024, prio > 0x1A ? prio - 2 : prio - 1, -2, false);
                 if(thNet == NULL) {
@@ -1411,6 +1627,7 @@ int receiver_run(ts_ctx* c, const udsNetworkScanInfo* net, int (*ui)(void* arg, 
         ts_wd_beat(wdUi, 20);
         if(!ts_power_poll()) {
             snprintf(st.msg, sizeof(st.msg), "il sistema chiede di chiudere");
+            sysQuit = 1;
             result = -1;
             break;
         }
@@ -1443,9 +1660,9 @@ int receiver_run(ts_ctx* c, const udsNetworkScanInfo* net, int (*ui)(void* arg, 
             lastLog = now;
             ts_store_stats ss;
             store_stats(store, &ss);
-            ts_log("stato: installato %llu/%u blocchi (titolo %d, suggerito %d, mittente su %d) | offerti %llu finestra %llu parcheggiati %llu doppi %llu scartati: coda piena %llu non accettati %llu oltre finestra %llu | file: blocchi scritti %llu letti %llu errori %llu | coda %u picco %u | ultimo dato %u ms fa utile %u ms fa | riscontri %u err %u letture KO %u | nodi %d stato 0x%x | roster eta' %d ds | AM ultimo %u max %u ms | SD libera %u MiB%s",
+            ts_log("stato: installato %llu/%u blocchi (titolo %d, suggerito %d, mittente su %d) | offerti %llu finestra %llu parcheggiati %llu doppi %llu scartati: coda piena %llu non accettati %llu oltre finestra %llu SD occupata %llu | file: blocchi scritti %llu letti %llu errori %llu | coda %u picco %u | ultimo dato %u ms fa utile %u ms fa | riscontri %u err %u letture KO %u | nodi %d stato 0x%x | roster eta' %d ds | AM ultimo %u max %u ms | SD libera %u MiB%s",
                    (unsigned long long) (wt.bytes / TS_BLOCK), (unsigned int) needTotal, (int) wt.curTitle, (int) wt.hintTitle, (int) wt.stateTitle, (unsigned long long) ss.offered,
-                   (unsigned long long) ss.win, (unsigned long long) ss.parked, (unsigned long long) ss.dup, (unsigned long long) ss.dropFull, (unsigned long long) ss.dropNoAccept, (unsigned long long) ss.dropWin,
+                   (unsigned long long) ss.win, (unsigned long long) ss.parked, (unsigned long long) ss.dup, (unsigned long long) ss.dropFull, (unsigned long long) ss.dropNoAccept, (unsigned long long) ss.dropWin, (unsigned long long) ss.dropBusy,
                    (unsigned long long) ss.fileBlocks, (unsigned long long) ss.fileReads, (unsigned long long) ss.parkErrors, (unsigned int) store_park_queued(store), (unsigned int) ss.parkPeak,
                    (unsigned int) age_ms(now, nt.lastData), (unsigned int) age_ms(now, nt.lastUseful), (unsigned int) nt.ackSent, (unsigned int) nt.ackErr, (unsigned int) nt.pullErr, nt.nodes,
                    (unsigned int) nt.linkStatus, nt.rosterAgeDs, (unsigned int) wt.amLastMs, (unsigned int) wt.amMaxMs, (unsigned int) pk.freeMiB, wt.finished ? " (installazione finita)" : "");
@@ -1474,11 +1691,11 @@ int receiver_run(ts_ctx* c, const udsNetworkScanInfo* net, int (*ui)(void* arg, 
                    (double) (nt.framesIn - lastFramesIn) / dtl, (unsigned int) nt.maxFrameGapMs, (unsigned int) nt.nGap100, (unsigned int) nt.nGap500, (unsigned int) wt.amWrites,
                    (unsigned int) wt.amTotalMs, (unsigned int) wt.waitMs, (double) (wt.bytes - lastInstBytes) / 1048576.0 / dtl, (double) wt.fileBytes / 1048576.0, (double) wt.winBytes / 1048576.0,
                    nt.reconnects, (unsigned int) nt.reconnTotalMs, (unsigned int) osGetWifiStrength(), nt.haveClockOff ? "" : "n.d. ", nt.haveClockOff ? (int) nt.clockOff : 0);
-            ts_log("    rete e AM: AM %.2f MiB/s mentre scrive (media %.1f ms/scrittura), durata scritture <20 ms: %u, 20-50: %u, 50-100: %u, 100-500: %u, >=500: %u | thread di rete occupato %.0f%% (riscontri %.1f%%, max %u ms), frame max per giro %u (coda UDS ~130) | parcheggio occupato %.0f%%, scritture file %u (max %u ms), letture file %u (max %u ms) | blocchi per scrittura AM <8: %u, 8-15: %u, 16-31: %u, 32-63: %u, >=64: %u",
+            ts_log("    rete e AM: AM %.2f MiB/s mentre scrive (media %.1f ms/scrittura), durata scritture <20 ms: %u, 20-50: %u, 50-100: %u, 100-500: %u, >=500: %u | thread di rete occupato %.0f%% (riscontri %.1f%%, max %u ms), frame max per giro %u (coda UDS ~130), giri al limite %u (%s) | parcheggio occupato %.0f%%, scritture file %u (max %u ms), letture file %u (max %u ms) | blocchi per scrittura AM <8: %u, 8-15: %u, 16-31: %u, 32-63: %u, >=64: %u",
                    wt.amTotalMs ? (double) wt.amBytes / 1048576.0 / ((double) wt.amTotalMs / 1000.0) : 0.0, wt.amWrites ? (double) wt.amTotalMs / (double) wt.amWrites : 0.0, (unsigned int) wt.amHist[0],
                    (unsigned int) wt.amHist[1], (unsigned int) wt.amHist[2], (unsigned int) wt.amHist[3], (unsigned int) wt.amHist[4],
                    100.0 * (double) (nt.tkBusy - lastNetBusy) / ((double) SYSCLOCK_ARM11 * dtl), 100.0 * (double) (nt.tkAck - lastAckTk) / ((double) SYSCLOCK_ARM11 * dtl), (unsigned int) nt.maxAckMs,
-                   (unsigned int) nt.maxBatch, 100.0 * (double) (pk.tkBusy - lastParkBusy) / ((double) SYSCLOCK_ARM11 * dtl), (unsigned int) pio.nWrites, (unsigned int) pio.maxWriteMs,
+                   (unsigned int) nt.maxBatch, (unsigned int) nt.rxLimited, nt.rxLimit ? "Old: limite 64 frame / 20 ms" : "nessun limite", 100.0 * (double) (pk.tkBusy - lastParkBusy) / ((double) SYSCLOCK_ARM11 * dtl), (unsigned int) pio.nWrites, (unsigned int) pio.maxWriteMs,
                    (unsigned int) pio.nReads, (unsigned int) pio.maxReadMs, (unsigned int) wt.amSizeHist[0], (unsigned int) wt.amSizeHist[1], (unsigned int) wt.amSizeHist[2],
                    (unsigned int) wt.amSizeHist[3], (unsigned int) wt.amSizeHist[4]);
             if(lastMisure == 0 || now - lastMisure >= 9000) {
@@ -1490,6 +1707,7 @@ int receiver_run(ts_ctx* c, const udsNetworkScanInfo* net, int (*ui)(void* arg, 
             lastAckTk = nt.tkAck;
             lastParkBusy = pk.tkBusy;
             nt.maxBatch = 0;
+            nt.rxLimited = 0;
             nt.maxAckMs = 0;
             pio.maxWriteMs = 0;
             pio.maxReadMs = 0;
@@ -1562,9 +1780,12 @@ int receiver_run(ts_ctx* c, const udsNetworkScanInfo* net, int (*ui)(void* arg, 
             st.freeMiB = pk.freeMiB;
             st.curInstBytes = wt.curBytes;
             st.reconnecting = nt.reconnecting;
-            st.roomFull = nt.reconnecting && nt.reconnFull;
-            st.roomNodes = nt.reconnNodes;
-            st.roomMax = nt.reconnMax;
+            st.roomFull = nt.reconnecting && nt.rj.full;
+            st.roomNodes = nt.rj.nodes;
+            st.roomMax = nt.rj.max;
+            if(nt.rj.channel > 0) {
+                st.channel = nt.rj.channel; // (the room that was found again may be on another channel)
+            }
             st.recv = ss.win + ss.parked;
             st.dups = ss.dup;
             st.outOfWindow = ss.dropFull + ss.dropNoAccept;
@@ -1584,8 +1805,10 @@ int receiver_run(ts_ctx* c, const udsNetworkScanInfo* net, int (*ui)(void* arg, 
 
             if(nt.reconnecting) {
                 const unsigned int lostSecs = (unsigned int) ((now - nt.reconnStartMs) / 1000);
-                if(nt.reconnFull) {
-                    snprintf(st.msg, sizeof(st.msg), "stanza piena (%d/%d): riprovo (%u s) B = rinuncia", (int) nt.reconnNodes, (int) nt.reconnMax, lostSecs);
+                if(radio_down()) {
+                    snprintf(st.msg, sizeof(st.msg), "collegamento perso, wireless fermo (%u s): e' acceso? B = rinuncia", lostSecs);
+                } else if(nt.rj.full) {
+                    snprintf(st.msg, sizeof(st.msg), "stanza piena (%d/%d): riprovo (%u s) B = rinuncia", (int) nt.rj.nodes, (int) nt.rj.max, lostSecs);
                 } else {
                     snprintf(st.msg, sizeof(st.msg), "collegamento perso: cerco il mittente... (%u s) B = rinuncia", lostSecs);
                 }
@@ -1641,6 +1864,7 @@ finish:
 
 cleanup:
     // prima si fermano i thread, poi si chiude il registro: cosi' ci sono anche le ultime righe
+    radio_link_cancel(&preLink);
     nt.stop = 1;
     if(thNet != NULL) {
         threadJoin(thNet, U64_MAX);
@@ -1651,9 +1875,9 @@ cleanup:
         ts_store_stats ss;
         store_stats(store, &ss);
         double secs = (double) (now_ms(t0) - startedAtMs) / 1000.0;
-        ts_log("riepilogo ricezione: durata %.1f s, installati %.1f MiB (%.2f MiB/s medi), blocchi offerti %llu in finestra %llu parcheggiati %llu doppi %llu scartati (coda piena %llu, non accettati %llu), su file %llu blocchi (%llu letti, %llu errori di scrittura), riconnessioni %d (%u ms in riconnessione), AM %u scritture %u ms, installatore a secco %u ms, consegnato da file %.1f MiB da finestra %.1f MiB",
+        ts_log("riepilogo ricezione: durata %.1f s, installati %.1f MiB (%.2f MiB/s medi), blocchi offerti %llu in finestra %llu parcheggiati %llu doppi %llu scartati (coda piena %llu, non accettati %llu, SD occupata %llu), su file %llu blocchi (%llu letti, %llu errori di scrittura), riconnessioni %d (%u ms in riconnessione), AM %u scritture %u ms, installatore a secco %u ms, consegnato da file %.1f MiB da finestra %.1f MiB",
                secs, (double) wt.bytes / 1048576.0, secs > 0 ? (double) wt.bytes / 1048576.0 / secs : 0.0, (unsigned long long) ss.offered, (unsigned long long) ss.win, (unsigned long long) ss.parked,
-               (unsigned long long) ss.dup, (unsigned long long) ss.dropFull, (unsigned long long) ss.dropNoAccept, (unsigned long long) ss.fileBlocks, (unsigned long long) ss.fileReads,
+               (unsigned long long) ss.dup, (unsigned long long) ss.dropFull, (unsigned long long) ss.dropNoAccept, (unsigned long long) ss.dropBusy, (unsigned long long) ss.fileBlocks, (unsigned long long) ss.fileReads,
                (unsigned long long) ss.parkErrors, nt.reconnects, (unsigned int) nt.reconnTotalMs, (unsigned int) wt.amWrites, (unsigned int) wt.amTotalMs, (unsigned int) wt.waitMs,
                (double) wt.fileBytes / 1048576.0, (double) wt.winBytes / 1048576.0);
         log_misure(&ss, &pio, &pk, 1);
@@ -1664,6 +1888,19 @@ cleanup:
         wt.stop = 1;
         threadJoin(th, U64_MAX);
         threadFree(th);
+    }
+
+    // The installing thread writes the result of a title it was stopped in the middle of (an error, 0xC8604C03) only when it stops, i.e. after
+    // the last look of `finish`: the interface gets the final results once more, so that the result page can say why that title is missing
+    // (and a title AM finished meanwhile is shown installed). Not when the system asked to close.
+    if(started && !sysQuit) {
+        st.cursor = (uint32_t) (wt.bytes / TS_BLOCK);
+        for(int i = 0; i < st.m.count; i++) {
+            st.result[i] = wt.result[i];
+            st.err[i] = wt.err[i];
+        }
+
+        ui(uiArg, &st); // (the phase is already done or error: the answer cannot cancel anything)
     }
 
     if(thPark != NULL) {
@@ -1713,9 +1950,7 @@ cleanup:
     ts_wd_beat(wdEnd, 3);
     ts_log("chiusura: scollegato, rilascio il collegamento...");
     ts_log_flush();
-    if(!nt.unbound) {
-        udsUnbind(&bind);
-    }
+    radio_free_bind(&bind); // (nothing to do when a search that did not end left no link)
 
     ts_wd_beat(wdEnd, 4);
     ts_log("chiusura: rete rilasciata, torno al menu");

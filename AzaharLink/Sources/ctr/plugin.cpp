@@ -749,8 +749,9 @@ bool ReadFileAt(void* ctx, u64 offset, u8* out, u32 size) {
     return R_SUCCEEDED(FSFILE_Read(*static_cast<Handle*>(ctx), &read, offset, out, size)) && read == size;
 }
 
-// (Out of line: LateInit, which every game runs, keeps the frame it had.)
-__attribute__((noinline)) void GiveAnnouncementItsTitle(RealDlpNet* real, u64 game_id, u8 language) {
+// (Out of line: LateInit, which every game runs, keeps the frame it had.) 1.1.5: `feed` is the plugin's feed of the child (null: the game sends
+// none), given the source of the child with the sizes - the package read here, on its media - before the announcement carries them.
+__attribute__((noinline)) void GiveAnnouncementItsTitle(RealDlpNet* real, dlp_real::ChildFeed* feed, u64 game_id, u8 language) {
     const u64 began_ms = platform::NowMs();
     dlp_real::TitleBlock* block = new (std::nothrow) dlp_real::TitleBlock;
     u8* smdh = new (std::nothrow) u8[dlp_real::kSmdhBytes];  // (14 KB, given back below)
@@ -856,11 +857,88 @@ __attribute__((noinline)) void GiveAnnouncementItsTitle(RealDlpNet* real, u64 ga
                       static_cast<unsigned long>(kDlpChildContent), sized_on);
         sizes = sized;
     }
+    if (feed != nullptr && sized_on >= 0) {
+        // 1.1.5 (PROGETTO, step 8): the source of the feed of the child - the CIA of the child 0 in this package, on the media it was read from,
+        // and the transfer_size the announcement carries from the next line on (an Azahar counts its fragments from it) - published once
+        feed->Publish(dlp_real::ChildFeed::Source{game_id, package.cia_at, block->transfer_size, block->child_tid_low, static_cast<u8>(sized_on)});
+        Log("dlp: an Azahar that asks for the child is sent it (1.1.5, one at a time): its CIA at 0x%llx of the package, 0x%08lx bytes in %lu"
+            " fragments", static_cast<unsigned long long>(package.cia_at), static_cast<unsigned long>(block->transfer_size),
+            static_cast<unsigned long>(dlp_real::FragmentsFor(block->transfer_size)));
+    }
     real->SetTitleBlock(block);  // (from here the adapter's: never freed, never changed - as the adapter and the hub themselves)
     Log("dlp: the announcement carries the game's name and icon from %s (language %lu, the names of entry %lu) and %s; %lu ms, %lu bytes kept",
         names_from != nullptr ? names_from : "NOWHERE (zeros: neither the package's nor the game's own icon was read)",
         static_cast<unsigned long>(language), names_entry, sizes, took_ms, static_cast<unsigned long>(sizeof(*block)));
 }
+
+// 1.1.5 (analysis/dlp-invio-figlio-2026-12-04/PROGETTO.md, step 8): the File of the feed of the child (azl/dlp_child_feed.hpp; `ctx` is the plugin's
+// ChildFile), on the plugin's thread only (Plugin::ServeChildFeed, from Tick): the CIA of the child in the RomFS of the running title's content 2, on
+// the media GiveAnnouncementItsTitle read it from, READ ONLY, with a session of the file system of its own for the time of one send. Every call to
+// the file system is inside the gate of the plugin's threads (azl/swap_gate.hpp): on an Old 3DS no call is under way when the plugin's memory goes
+// at the HOME menu - the thread waits at the gate meanwhile - and on a New 3DS the gate is one test of a flag. The ring is the plugin's heap, only
+// while a child travels (D4: no memory, no send: today's ejection).
+bool OpenChildFile(void* ctx, const dlp_real::ChildFeed::Source& src, u64* size) {
+    const SwapGateScope gate(kGateWriter);
+    ChildFile* const f = static_cast<ChildFile*>(ctx);
+    f->reads = 0;
+    f->read_us_max = 0;
+    f->began_ms = platform::NowMs();
+    f->failed = fsInit();
+    if (R_FAILED(f->failed)) {
+        return false;
+    }
+    u32 archive_words[4] = {static_cast<u32>(src.game_tid), static_cast<u32>(src.game_tid >> 32), static_cast<u32>(src.media), 0};
+    u32 content_words[5] = {0 /* NCCH data */, kDlpChildContent, 0 /* its RomFS */, 0, 0};
+    const FS_Path archive = {PATH_BINARY, sizeof(archive_words), archive_words};
+    const FS_Path content = {PATH_BINARY, sizeof(content_words), content_words};
+    Handle handle = 0;
+    f->failed = FSUSER_OpenFileDirectly(&handle, ARCHIVE_SAVEDATA_AND_CONTENT, archive, content, FS_OPEN_READ, 0);
+    if (R_SUCCEEDED(f->failed)) {
+        f->failed = FSFILE_GetSize(handle, size);
+        if (R_SUCCEEDED(f->failed)) {
+            f->handle = handle;
+            return true;
+        }
+        FSFILE_Close(handle);
+    }
+    fsExit();  // (a refused open cleans up itself: the feed closes only what opened)
+    return false;
+}
+
+bool ReadChildFile(void* ctx, u64 at, u8* out, u32 n) {
+    const SwapGateScope gate(kGateWriter);
+    ChildFile* const f = static_cast<ChildFile*>(ctx);
+    const u64 began_us = platform::NowUs();
+    u32 read = 0;
+    f->failed = FSFILE_Read(f->handle, &read, at, out, n);
+    const u64 took_us = platform::NowUs() - began_us;
+    ++f->reads;
+    if (took_us > f->read_us_max) {
+        f->read_us_max = took_us < 0xFFFFFFFFull ? static_cast<u32>(took_us) : 0xFFFFFFFFu;
+    }
+    return R_SUCCEEDED(f->failed) && read == n;  // (fewer bytes than asked is a failure)
+}
+
+void CloseChildFile(void* ctx) {
+    const SwapGateScope gate(kGateWriter);
+    ChildFile* const f = static_cast<ChildFile*>(ctx);
+    FSFILE_Close(f->handle);
+    f->handle = 0;
+    fsExit();
+}
+
+u8* AllocChildRing(void* ctx, u32 bytes) {
+    (void)ctx;
+    return new (std::nothrow) u8[bytes];
+}
+
+void ReleaseChildRing(void* ctx, u8* ring) {
+    (void)ctx;
+    delete[] ring;
+}
+
+/// The log says how far a send went every this many fragments (16 blocks of the client, about 4 MB).
+constexpr u32 kChildProgressFragments = 16 * dlp_real::kBlockFragments;
 
 /// 3DS Link's title id (DlpLink/tools/common.sh: UNIQUE_ID 0x0F83D1, variation 00: the app 000400000F83D100).
 constexpr u64 kAppTitleId = 0x000400000F83D100ull;
@@ -2464,6 +2542,10 @@ void Plugin::EarlyInit() {
         return;
     }
     initialized_ = true;
+    // The gate of the plugin's threads (Old 3DS) is set up here, before main(): the framework's keep-alive thread fetches no process event until it has
+    // started main(), so the first SWAP_ENTER finds the gate on and closes it. Set up in LateInit, a HOME pressed at the start could be served while
+    // LateInit ran: the close found the gate off, then it came on open, with the log's writer started next (one event, no other resource).
+    InitSwapGate(); // (before the threads that use it)
     start_ms_ = platform::NowMs();
     start_os_ms_ = osGetTime(); // (the trail's first line: when this launch's plugin started, by the console's clock)
     if (R_FAILED(svcGetProcessId(&process_id_, CUR_PROCESS_HANDLE))) {
@@ -2673,8 +2755,16 @@ void Plugin::EarlyInit() {
     engine_.reset(new UdsEngine(&kernel_, transport));
     hle_.reset(new UdsHle(engine_.get()));
     hle_->SetDlpProbeFake(AsksDlpOnlyForTheWireless(game_id_));
+    // 1.1.5 (issue 14): the rule of the HLE of the title's row (Culdcept): GetConnectionStatus gives the core up for that long before it answers. Read with
+    // rules_id_, not game_id_: a prepared Download Play child with its row of the index has its game's (NotePreparedChild, above). Once, before the hooks.
+    const u32 status_yield_ns = title_rules::RulesFor(rules_id_).status_yield_ns;
+    hle_->SetStatusYield(status_yield_ns);
+    if (status_yield_ns != 0) {
+        Log("uds: GetConnectionStatus (0x0B) gives the core up for %lu us before it answers, as the real service's IPC round does (the row of %s)",
+            static_cast<unsigned long>(status_yield_ns / 1000), title_rules::NameOf(rules_id_));
+    }
     if (DlpModeOf(game_id_) == DlpGameMode::Lobby && active_) {
-        // The Download Play lobby of the room, for the games that play over it (Kirby Triple Deluxe, Planet Robobot): the one new
+        // The Download Play lobby of the room, for the games that play over it (Kirby Triple Deluxe, Mario Tennis Open): the one new
         // allocation of the lobby; the other games never have one. It is made here, after the engine and the HLE and before the
         // hooks (below) and before the room is started (Connect, long after), and neither the pointer nor the hub is changed
         // from here on: the network thread's tick callback and the game's threads read them without a lock.
@@ -2697,13 +2787,22 @@ void Plugin::EarlyInit() {
             dlp_hub_ = MakeRealDlpHub(engine_.get(), &kernel_, game_id_, console_mac_, dlp_real_.get());
         }
         if (dlp_hub_) {
+            // 1.1.5 (PROGETTO, step 8): the feed of the child, for a host that sends it to an Azahar that asks for it (every RealDlp row while
+            // kSendChild is on, D2/D3), made with the hub, given to the adapter before the room starts, never replaced; LateInit publishes its
+            // source. No memory: no feed, today's ejection for every guest that asks for the content (D4).
+            if (dlp_real::SendsChild(game_id_)) {
+                child_feed_.reset(new (std::nothrow) dlp_real::ChildFeed());
+                dlp_real_->SetChildFeed(child_feed_.get());
+            }
             hle_->SetDlpHub(dlp_hub_.get());
             const u64 seed = Fnv1a64(console_mac_.data(), console_mac_.size());
             Log("dlp: the real Download Play is carried by the room for this game (title id %08lx%08lx): dlp:FKCL and dlp:SRVR are served by"
-                " the plugin and speak Azahar's Download Play, friend code seed %04lx... (cut: the log is shared), %lu bytes of hub and %lu of adapter",
+                " the plugin and speak Azahar's Download Play, friend code seed %04lx... (cut: the log is shared), %lu bytes of hub, %lu of adapter and"
+                " %lu of the child's feed%s",
                 static_cast<unsigned long>(game_id_ >> 32), static_cast<unsigned long>(game_id_),
                 static_cast<unsigned long>(seed >> 48), static_cast<unsigned long>(sizeof(DlpHub)),
-                static_cast<unsigned long>(sizeof(RealDlpNet)));
+                static_cast<unsigned long>(sizeof(RealDlpNet)), static_cast<unsigned long>(child_feed_ ? sizeof(dlp_real::ChildFeed) : 0u),
+                child_feed_ || !dlp_real::SendsChild(game_id_) ? "" : " (NO memory for it: an Azahar that asks for the game is not sent it)");
         } else {
             dlp_real_.reset();
             Log("dlp: no memory for the real Download Play: dlp:FKCL and dlp:SRVR stay the real services for this game");
@@ -2831,6 +2930,14 @@ void Plugin::EarlyInit() {
                 PostNotification(std::string("Room: ") + RoomClient::ErrorName(error));
             }
         }
+        // P17 (review of 2026-12-03): the room's first outcome starts the count of the prepared child's start signal where the child scans before the room is there
+        // (no early join: an Old 3DS, azl/child_home.hpp) - Joined, or an attempt that failed with an error the next attempt does not take back at once (a name, MAC
+        // or console id the room already had, or a full room: the room answered and the plugin tries again). Every other title: one load.
+        if (prepared_child_ && (state == RoomClient::State::Joined ||
+                                (state == RoomClient::State::Idle && error != RoomClient::Error::None && !left_joined && error != RoomClient::Error::NameCollision &&
+                                 error != RoomClient::Error::MacCollision && error != RoomClient::Error::ConsoleIdCollision && error != RoomClient::Error::RoomIsFull))) {
+            hle_->child_home().OnRoomOutcome(childhome::Clock(platform::NowMs()));
+        }
         if (g_debug_level > 0) {
             // State changes are what a post-mortem needs most: do not keep them in memory. The writer thread puts them on
             // the card within a moment; this thread - the network thread, or the main one - never waits for the SD card
@@ -2903,8 +3010,9 @@ void Plugin::EarlyInit() {
             EarlyConnect();  // (1.1.4, G4: the prepared child only)
         } else {
             Log("room: the prepared Download Play child does not join early (%s)", !active_ ? "the plugin is off"
-                : swap_console_ ? "an Old 3DS: the gate of the plugin's threads comes with LateInit, the room at the first frame"
+                : swap_console_ ? "an Old 3DS: the room at the first frame"
                                 : "the settings do not join a room by themselves, or were not read at the start");
+            hle_->child_home().WaitForRoom();  // (P17: the child scans before the room is there - its start signal counts from the room's outcome)
         }
     }
 #ifdef AZL_BOOT_DIAG
@@ -3185,7 +3293,7 @@ bool Plugin::OnRoomLeft(RoomClient::Error error) {
 }
 
 bool Plugin::OnRoomJoined() {
-    rejoin_.NoteJoined();
+    rejoin_.NoteJoined(room_->mac()); // (a room-assigned MAC is remembered: the attempts after a loss ask for it again)
     switch (guard_.OnJoined(room_->mac(), JoinedNickname(), platform::NowMs())) {
     case LossGuard::Outcome::Kept:
         StatsAdd(g_stats.loss_resumed);
@@ -3330,8 +3438,7 @@ void Plugin::LateInit() {
     // Open the log files and write what was recorded before the file system was usable. With debug=0 this does
     // nothing at all: no file is created.
     log_files_->Open();
-    InitSwapGate(); // (before the threads that use it)
-    StartLogWriter();
+    StartLogWriter(); // (the gate of the plugin's threads is on since EarlyInit)
 
     const bool loaded = LoadConfig();
     if (config_.debug > 0 && g_debug_level == 0) {
@@ -3400,9 +3507,9 @@ void Plugin::LateInit() {
     ResolveIdentity();
     ResolveGameName();
     if (dlp_real_ && dlp_hub_ && dlp_real::AnnouncesTitle(game_id_)) {
-        // (every game that has the hub of the real Download Play - Island Tour, Luigi's Mansion, Mario Kart 7, ...: the name, the icon and the
-        // sizes its host announces, read here once from its own copy; a game with no hub reads or keeps nothing)
-        GiveAnnouncementItsTitle(dlp_real_.get(), game_id_, language_);
+        // (every game that has the hub of the real Download Play - Island Tour, Luigi's Mansion, Mario Kart 7, ...: the name, the icon and the sizes its
+        // host announces, read here once from its own copy, and the source of the child its feed sends (1.1.5); a game with no hub reads or keeps nothing)
+        GiveAnnouncementItsTitle(dlp_real_.get(), child_feed_.get(), game_id_, language_);
     }
     if (clnt_room_) {
         LoadDlpChildren();  // (1.1.4, G1/G2.3: the Download Play application in the room only)
@@ -3614,7 +3721,7 @@ void Plugin::ServeDownloadPlayClient() {
                 " (route B)");
             PostNotification("3DS Link: join it from the 3DS Link app (Download Play page)");
         } else {
-            Log("dlp: the Download Play application asked to join a host whose child is %s on this console: refused (no download through the room)", VerdictText(v));
+            Log("dlp: the Download Play application asked to join a host whose child is %s on this console: refused (a console never receives a game through the room)", VerdictText(v));
             PostNotification(v == dlp_children::Verdict::Unknown ? std::string("3DS Link: still reading the prepared games, try again")
                                                                  : std::string("3DS Link: not ready") + dlp_children::TitleLongTail(v));
         }
@@ -3678,7 +3785,83 @@ void Plugin::NoteClntSeam() {
     }
 }
 
+void Plugin::ServeChildFeed() {
+    // (the open the adapter asked for, the reads ahead into the ring, the ring and the file given back when a send ends: the File above, in the gate)
+    const dlp_real::ChildFeed::File io = {&child_file_, &OpenChildFile, &ReadChildFile, &CloseChildFile, &AllocChildRing, &ReleaseChildRing};
+    child_feed_->Serve(io);
+    using Event = dlp_real::ChildFeed::Event;
+    using Cause = dlp_real::ChildFeed::Cause;
+    dlp_real::ChildFeed::Note n;
+    while (child_feed_->TakeNote(&n)) {
+        // (the log says the node, the counts and the file system's answer - never a MAC, never a name: the log is shared; the screen says the
+        // room's name, D9)
+        char failed[48] = "";
+        if (n.cause == Cause::Open || n.cause == Cause::Read) {
+            if (child_file_.failed != 0) {
+                std::snprintf(failed, sizeof(failed), " (the file system answered 0x%08lx)", static_cast<unsigned long>(child_file_.failed));
+            } else if (n.cause == Cause::Read) {
+                std::snprintf(failed, sizeof(failed), " (it gave fewer bytes than asked)");
+            }
+            child_file_.failed = 0;  // (taken by the note it explains; an open that never ran - the thread away - has none)
+        }
+        if (n.event == Event::Refuse) {
+            Log("dlp: node %u asked for the child and is not sent it: %s%s (ejected, as before 1.1.5)", static_cast<unsigned>(n.node),
+                dlp_real::CauseText(n.cause), failed);
+            continue;  // (the screen: H3 below names the guest ejected, once for the game's run)
+        }
+        std::string who;
+        {
+            platform::LockGuard lock(members_mutex_);
+            who = dlp_real::GuestName(room_members_, n.mac);
+        }
+        const char* const shown = who.empty() ? "the screen says 'a player' (the room does not list it)" : "the screen says its name";
+        const u64 ms = platform::NowMs() - child_file_.began_ms;
+        if (n.event == Event::Start) {
+            child_file_.node = n.node;
+            child_file_.total = n.total;
+            child_file_.told = 0;
+            Log("dlp: the child goes to node %u: %lu fragments (%lu KB), the others in line wait; %s", static_cast<unsigned>(n.node),
+                static_cast<unsigned long>(n.total), static_cast<unsigned long>(static_cast<u64>(n.total) * dlp_real::kFragmentBytes / 1024), shown);
+            PostNotification(dlp_real::SendStartText(who));
+        } else if (n.event == Event::End) {
+            child_file_.node = 0;
+            Log("dlp: the child reached node %u: %lu fragments in %lu s (%lu KB/s), %lu reads of its file, the longest %lu us; Azahar installs it only"
+                " with its system files (its answer is the same either way); %s", static_cast<unsigned>(n.node), static_cast<unsigned long>(n.fragments),
+                static_cast<unsigned long>(ms / 1000),
+                static_cast<unsigned long>(static_cast<u64>(n.fragments) * dlp_real::kFragmentBytes * 1000 / 1024 / (ms != 0 ? ms : 1)),
+                static_cast<unsigned long>(child_file_.reads), static_cast<unsigned long>(child_file_.read_us_max), shown);
+            PostNotification(dlp_real::SendEndText(who));
+        } else if (n.event == Event::Stop) {
+            // (the review of 2026-12-08, R2: a stop whose start this thread never saw - the send stopped before the file was opened for it - has
+            // no time and no reads of its own: those of child_file_ are the send's before it, or none)
+            const bool started = child_file_.node == n.node;
+            child_file_.node = 0;
+            if (started) {
+                Log("dlp: the child did not reach node %u: stopped at %lu of %lu fragments after %lu s: %s%s; %lu reads of its file, the longest %lu us; %s",
+                    static_cast<unsigned>(n.node), static_cast<unsigned long>(n.fragments), static_cast<unsigned long>(n.total),
+                    static_cast<unsigned long>(ms / 1000), dlp_real::CauseText(n.cause), failed, static_cast<unsigned long>(child_file_.reads),
+                    static_cast<unsigned long>(child_file_.read_us_max), shown);
+            } else {
+                Log("dlp: the child did not reach node %u: stopped before its start (%lu of %lu fragments): %s%s; %s", static_cast<unsigned>(n.node),
+                    static_cast<unsigned long>(n.fragments), static_cast<unsigned long>(n.total), dlp_real::CauseText(n.cause), failed, shown);
+            }
+            PostNotification(dlp_real::SendStopText(who, n.cause));
+        }
+    }
+    if (child_file_.node != 0) {
+        const u32 taken = child_feed_->taken();
+        if (taken - child_file_.told >= kChildProgressFragments && taken < child_file_.total) {
+            child_file_.told = taken;
+            Log("dlp: the child to node %u: %lu of %lu fragments in %lu s", static_cast<unsigned>(child_file_.node), static_cast<unsigned long>(taken),
+                static_cast<unsigned long>(child_file_.total), static_cast<unsigned long>((platform::NowMs() - child_file_.began_ms) / 1000));
+        }
+    }
+}
+
 void Plugin::NoteRealDlpHost() {
+    if (child_feed_) {
+        ServeChildFeed();  // (1.1.5: the feed of the child first - its open, its reads, its notes: a refusal's reason comes before H3's line below)
+    }
     dlp_real::ChildWait::End end;
     if (dlp_real_->TakeChildWaitEnd(&end)) {
         Log("dlp: the host waited %lu ms in its state 9 for the guests that went to start their child: %u back in the room, %u stayed in it (an"
@@ -3695,8 +3878,8 @@ void Plugin::NoteRealDlpHost() {
             platform::LockGuard lock(members_mutex_);
             name = dlp_real::GuestName(room_members_, guest);
         }
-        Log("dlp: a guest asked for the content of the child and was ejected (the child never travels through the room): its name is on the screen%s",
-            name.empty() ? " (the room does not list it)" : "");
+        Log("dlp: a guest asked for the content of the child and was ejected, not sent it (why: the line before, or the start's): its name is on the"
+            " screen%s", name.empty() ? " (the room does not list it)" : "");
         PostNotification(dlp_real::ContentNoticeText(name));
     }
 }
@@ -3714,6 +3897,7 @@ void Plugin::NotePreparedChild() {
     }
     rules_id_ = row.game;
     const char* const name = title_rules::NameOf(row.game);
+    child_notice_name_ = name;  // (DPAPP-visible-4: static text of the rows, kept as a pointer: nothing allocated)
     if (name[0] != '\0') {
         platform::LockGuard lock(name_mutex_);
         game_name_ = name;
@@ -3742,6 +3926,54 @@ void Plugin::NotePreparedChild() {
     }
     Log("dlp: the plugin loader's words for this launch (the 16 bytes of the jump): %s", !found ? "none"
         : loader_words_ ? "found, kept for the answer to GetWirelessRebootInfo and wiped from the header" : "found and wiped, no memory to keep them");
+}
+
+bool Plugin::ChildNoticeDue(bool can_open) {
+    if (!prepared_child_ || !active_ || !hle_ || !hle_->dlp_child()) {
+        return false; // (every other title: a few loads and out)
+    }
+    if (!want_connected_) {
+        hle_->child_home().StopWaiting();  // (P17: the plugin joins no room by itself - "Connect to room" off, or given up: the count runs from the first scan, as before)
+    }
+    const childhome::Snapshot snap = hle_->child_home().Look();
+    const u32 now = childhome::Clock(platform::NowMs());
+    const u32 base = static_cast<u32>(start_ms_);  // (the times of the log are after the plugin started, as the log's own are)
+    if (debug_level() > 0) {
+        if (snap.first_scan_ms != 0 && !(child_home_logged_ & 1)) {
+            child_home_logged_ |= 1;
+            Log("dlp: child start signal: its first scan for a host, %u ms after the plugin started", static_cast<unsigned>(snap.first_scan_ms - base));
+        }
+        if (snap.heard_host && !(child_home_logged_ & 2)) {
+            child_home_logged_ |= 2;
+            Log("dlp: child start signal: a scan heard a host at %u ms (after %u scans with none): the Join of 3DS Link started it, no notice",
+                static_cast<unsigned>(snap.hit_ms - base), static_cast<unsigned>(snap.zero_scans));
+        }
+        if (snap.wait_room && snap.room_ms != 0 && !(child_home_logged_ & 16)) {
+            child_home_logged_ |= 16;
+            Log("dlp: child start signal: the room's outcome at %u ms (no early join): the count starts there, the %u empty scans before it do not count",
+                static_cast<unsigned>(snap.room_ms - base), static_cast<unsigned>(snap.zero_before_room));
+        }
+        if (snap.connected && !(child_home_logged_ & 4)) {
+            child_home_logged_ |= 4;
+            Log("dlp: child start signal: ConnectToNetwork at %u ms (%u scans, %u with no host): the child chose a host, no notice", static_cast<unsigned>(snap.connect_ms - base),
+                static_cast<unsigned>(snap.scans), static_cast<unsigned>(snap.zero_scans));
+        }
+    }
+    if (childhome::Judge(snap, now) != childhome::Verdict::FromHome || !can_open) {
+        return false;
+    }
+    if (!(child_home_logged_ & 8)) {
+        child_home_logged_ |= 8;
+        Log("dlp: child start signal: %u scans over %u ms heard no host and tried no connection: started from HOME - the notice 'this is the Download Play child' is shown (once)",
+            static_cast<unsigned>(snap.zero_scans), static_cast<unsigned>(now - snap.first_scan_ms));
+    }
+    return true;
+}
+
+void Plugin::ChildNoticeDone() {
+    if (hle_ && hle_->dlp_child()) {
+        hle_->child_home().MarkShown();
+    }
 }
 
 void Plugin::EarlyConnect() {
@@ -3975,7 +4207,7 @@ bool Plugin::Connect() {
         joined_nickname_ = rc.nickname;
     }
     rc.password = config_.password;
-    rc.preferred_mac = real_mac ? console_mac_ : kNoPreferredMac;
+    rc.preferred_mac = rejoin_.PreferredMac(platform::NowMs(), console_mac_); // (the console's, the room's of before, or none)
     char id[32];
     std::snprintf(id, sizeof(id), "3ds-%02x%02x%02x%02x%02x%02x", console_mac_[0], console_mac_[1],
                   console_mac_[2], console_mac_[3], console_mac_[4], console_mac_[5]);
@@ -3983,7 +4215,7 @@ bool Plugin::Connect() {
     rc.game_name = GameName();
     rc.game_id = game_id_;
     Log("room: connecting to %s:%u as '%s' (%s MAC, game '%s')", rc.host.c_str(), rc.port,
-        rc.nickname.c_str(), real_mac ? "console's own" : "room-assigned",
+        rc.nickname.c_str(), real_mac ? "console's own" : rc.preferred_mac != kNoPreferredMac ? "the room's earlier" : "room-assigned",
         rc.game_name.c_str());
     return room_->Start(rc);
 }
@@ -4012,7 +4244,7 @@ bool Plugin::Tick(bool want_connected) {
         ServeDownloadPlayClient();  // (1.1.4, G1: the Download Play application in the room only; a load when nothing is asked)
         NoteClntSeam();  // (1.1.4, G1/K7: the seam to G3, read on this thread - where G3 jumps - without the hub's lock, room link or not)
     } else if (dlp_real_) {
-        NoteRealDlpHost();  // (1.1.4, H5/H3: a game that hosts the real Download Play only; two loads when nothing happened)
+        NoteRealDlpHost();  // (1.1.4, H5/H3: a game that hosts the real Download Play only; 1.1.5: the feed of the child first; a few loads when nothing happened)
     }
     if (config_.host.empty() && menu_off() && (last_hint_ms_ == 0 || now - last_hint_ms_ >= kHintIntervalMs)) {
         // With the in-game menu off the address can only come from the settings: say so, now and once a minute,

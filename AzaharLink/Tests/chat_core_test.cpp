@@ -237,6 +237,9 @@ static void TestSeqlock() {
     static chat::ChatReader reader;
     constexpr u32 kWrites = 200000;
     std::atomic<bool> done{false};
+    // (the reader's refreshes, counted: every 1024 lines the writer waits for two of them, so the two threads really overlap - on a busy
+    // machine the writer could otherwise write all its lines before the reader ran once, and the test would prove nothing and fail)
+    std::atomic<u32> refreshes{0};
     std::thread writer([&] {
         chat::Line line;
         for (u32 i = 1; i <= kWrites; ++i) {
@@ -253,6 +256,13 @@ static void TestSeqlock() {
             if ((i & 63) == 0) {
                 std::this_thread::yield(); // (windows for the reader: a writer that never pauses leaves it few whole copies)
             }
+            if ((i & 1023) == 0) {
+                // two refreshes: the second one began after the first was counted, so after this push - it sees line i or a newer one
+                const u32 seen = refreshes.load();
+                while (refreshes.load() - seen < 2) {
+                    std::this_thread::yield();
+                }
+            }
         }
         done.store(true);
     });
@@ -260,6 +270,7 @@ static void TestSeqlock() {
     while (!done.load() || reads == 0) {
         const chat::View& v = reader.Refresh(ring);
         ++reads;
+        refreshes.fetch_add(1);
         if (v.count == 0) {
             continue;
         }

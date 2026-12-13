@@ -66,6 +66,7 @@ struct Radio {
     std::atomic<bool> stop{false};
     std::atomic<bool> done{false}; // the thread is past its last call into the library
     std::atomic<int> channel{0};   // the radio channel of the room (1, 6 or 11), 0 until the wireless service says: the top screen shows it as "CH n"
+    std::atomic<bool> wireless_down{false}; // the system took the wireless away (the switch) and it has not come back yet
     LightLock lock;                // guards last_line
     char last_line[160] = "";      // the library's last line: what it says when it refuses to start
     std::string child_path;        // (the library keeps the pointer: it lives as long as the thread)
@@ -90,6 +91,12 @@ void OnEvent(dlph_event ev, int arg, void*) {
     dl_log_line(buf);
 }
 
+// The library asks before it makes a lost room again: the wireless service itself may have to be closed and opened (the shared recovery,
+// titleshare_host/radio.h). Called on the library's thread, which is RadioMain.
+bool OnRadioReady(void*, uint32_t failed) {
+    return dl_radio_ready(failed) != 0;
+}
+
 // The thread of the library. dlph_poll has to be called at least ten times a second and does not wait when there is nothing to do, so the thread
 // sleeps a little between two calls. It is a little more important than the screen (the radio keeps its rhythm while a frame is drawn).
 void RadioMain(void* arg) {
@@ -111,6 +118,7 @@ void RadioMain(void* arg) {
     int retry = 0;
     while (started && !radio->stop.load()) {
         dlph_poll();
+        radio->wireless_down.store(dl_radio_down() != 0);
         const dlph_stats s = dlph_get_stats();
         if (!s.remaking && (s.remade != seen_remade || (radio->channel.load() == 0 && ++retry >= 100))) {
             const int channel = dl_wifi_channel();
@@ -276,6 +284,8 @@ public:
             line = dlp::FailureTitle(failure_);
         } else if (starting) {
             line = "Opening the room...";
+        } else if (WirelessDown()) {
+            line = "The wireless stopped: is it switched on?";
         } else {
             line = dlph_state_text(s);
         }
@@ -332,8 +342,14 @@ public:
                 DrawSpinner(72.0f);
             }
         } else if (stats_.seat == 0) {
-            gfx::DrawText(160, 52, 0.5f, col::kText, stats_.remaking ? "Making the room again..." : "Waiting for a console", gfx::Align::Center);
-            DrawSpinner(70.0f);
+            if (WirelessDown()) {
+                gfx::DrawText(160, 46, 0.5f, col::kOff, "Waiting for the wireless", gfx::Align::Center);
+                gfx::DrawText(160, 61, 0.4f, col::kText, "Switch it on: the room comes back by itself.", gfx::Align::Center);
+                DrawSpinner(76.0f);
+            } else {
+                gfx::DrawText(160, 52, 0.5f, col::kText, stats_.remaking ? "Making the room again..." : "Waiting for a console", gfx::Align::Center);
+                DrawSpinner(70.0f);
+            }
         } else {
             gfx::FillRect(8, 32, 3, 56, StateColor(stats_));
             gfx::DrawFitted(22, 48, 0.52f, 0.4f, 170, col::kText, gfx::Clean(dlp::ConsoleName(stats_.client_name, stats_.seat)));
@@ -408,6 +424,10 @@ private:
                          s.state == DLPH_CLIENT_FINISHING ? "Sent. The console leaves to install 3DS Link, which this screen cannot see."
                                                           : "100% means sent: the installation is on the other console, which this screen cannot see.",
                          2);
+    }
+
+    bool WirelessDown() const {
+        return radio_ != nullptr && !failed_ && radio_->wireless_down.load();
     }
 
     // The thread is opening the room (or has just said it could not, and the page has not yet taken that in).
@@ -725,7 +745,7 @@ private:
     }
 
     bool RetryOffered() const {
-        return failure_ == dlp::Failure::BadChild || (failure_ == dlp::Failure::Prepare && prep_can_retry_);
+        return dlp::FailureCanTryAgain(failure_, prep_can_retry_);
     }
 
     void OpenGuide() {
@@ -860,6 +880,7 @@ private:
         cfg.gap_us = kGapUs;
         cfg.log = OnLog;
         cfg.event = OnEvent;
+        cfg.radio_ready = OnRadioReady;
         cfg.user = radio_;
         s32 prio = 0x30;
         svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);

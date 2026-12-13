@@ -18,10 +18,30 @@ cp "$OUT/3dslink.cia" "$STAGE/3dslink.cia"; cp "$PLUGIN_3GX" "$STAGE/AzaharLink.
 TID="00040001$TID_LO"
 # l'app che il figlio installera' e' valida (TMD, NCCH, SVC, icona, ...), con la TID e la versione del pacchetto
 python3 "$TOOLS/verify_cia.py" "$STAGE/3dslink.cia" --kind app --tid "00040000$TID_LO" --version "$VER16" --elf "$ELF_LINK" | tail -1
+# makerom does not sort the files of the RomFS: it takes them in the order the file system lists the folder, and that order ends up in the RomFS and in every hash above
+# it (NTFS lists by name; ext4 by a hash that is not the same on two disks; tmpfs newest first). The composer (dlpc.c) writes ONE order, so the oracle is the same file
+# only if makerom reads the files in that order. Found 2026-12-11 on a clean clone built on tmpfs: manifest.txt first, the composer's test said "NOT byte for byte"; on the
+# ext4 of the development PC the order had always come out right by chance. So makerom reads a copy of the stage made in /dev/shm (tmpfs lists in creation order or the
+# reverse, never by hash): each way is tried and the listing is read back before makerom runs. If no folder lists the three files in the composer's order the build stops
+# here, with the reason, and not later in the composer's test.
+ROMFS_ORDER="3dslink.cia AzaharLink.3gx manifest.txt"
+ROMFS_DIR=""
+for base in /dev/shm "${TMPDIR:-/tmp}" "$OUT"; do
+  [ -d "$base" ] && [ -w "$base" ] || continue
+  d="$(mktemp -d "$base/3dslink-romfs.XXXXXX")" || continue
+  for way in "$ROMFS_ORDER" "manifest.txt AzaharLink.3gx 3dslink.cia"; do
+    rm -f "$d"/*
+    for f in $way; do cp "$STAGE/$f" "$d/$f"; done
+    if [ "$(python3 -c 'import os,sys; print(" ".join(os.listdir(sys.argv[1])))' "$d")" = "$ROMFS_ORDER" ]; then ROMFS_DIR="$d"; break 2; fi
+  done
+  rm -rf "$d"
+done
+[ -n "$ROMFS_DIR" ] || { echo "ERROR: no folder lists the three files in the composer's order ($ROMFS_ORDER): makerom would put them in another order and the child could not be the same file as the composed one" >&2; exit 1; }
+trap 'rm -rf "$ROMFS_DIR"' EXIT
 rm -f "$OUT/3dslink-child.cia" "$OUT/3dslink-child.emu.cia"
 "$MAKEROM" -f cia -o "$OUT/3dslink-child.cia" -target t -exefslogo -desc dlpchild:1 -elf "$ELF_CHILD" -rsf "$PKG/rsf/dlpchild.rsf" \
   -icon "$SMDH_CHILD" -ver "$VER16" -DCHILD_TITLE="$CHILD_TITLE" -DCHILD_PRODUCT_CODE="$CHILD_PRODUCT_CODE" \
-  -DCHILD_UNIQUE_ID="$UNIQUE_ID" -DCHILD_ROMFS="$STAGE" 2>&1 | { grep -v "could not be loaded" || true; }
+  -DCHILD_UNIQUE_ID="$UNIQUE_ID" -DCHILD_ROMFS="$ROMFS_DIR" 2>&1 | { grep -v "could not be loaded" || true; }
 need "$OUT/3dslink-child.cia" "makerom non ha prodotto il file"
 cp "$OUT/3dslink-child.cia" "$OUT/3dslink-child.emu.cia"
 python3 "$TOOLS/version.py" patch "$OUT/3dslink-child.emu.cia"      # la copia per Azahar ha la stessa versione

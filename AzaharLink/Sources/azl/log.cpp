@@ -41,6 +41,9 @@ constexpr u32 kDebugRingBytes = 512 * 1024;
 constexpr u32 kControlReserveBytes = 32 * 1024;
 constexpr u32 kHeavyLimit = kDebugRingBytes - kControlReserveBytes;
 constexpr u32 kDebugMaxPayload = 1600; // a UDS data frame is at most 0x5C6 bytes
+// 1.1.5: what the capture keeps of a fragment of the Download Play child the host sends to an Azahar (DlpLink's dlph_pk_data, type 4): its header,
+// the block, the place in it and the length - never the 1440 bytes of the game's own file that follow (DebugFrame).
+constexpr u32 kChildFragmentHead = 0x1C;
 constexpr u32 kLostRecordBytes = 32;   // the header and four words
 // A producer that finds the ring's lock taken tries again this many times (about 30 us on the console: more than the copy
 // of a whole 1.6 KB frame by another producer, which is the longest the lock is held, and than the few instructions the
@@ -496,6 +499,12 @@ void DebugFrame(u8 dir, u16 src, u16 dest, u8 channel, const u8* payload, u32 si
     rec.size = static_cast<u16>(size > 0xFFFF ? 0xFFFF : size);
     rec.channel = channel;
     rec.stored = static_cast<u16>(payload ? std::min<u32>(size, keep) : 0);
+    // 1.1.5: a fragment of the child on the Download Play's network (type 4 and 01 8A 4A E3 at +0x10) keeps its header alone, in a study build
+    // too: the rest is the game's own file, 1440 bytes a fragment and about 33 MB for one Island Tour, and the log is shared
+    if ((dir & kDirWhole) != 0 && rec.stored > kChildFragmentHead && payload[0] == 4 && payload[0x10] == 0x01 && payload[0x11] == 0x8A &&
+        payload[0x12] == 0x4A && payload[0x13] == 0xE3) {
+        rec.stored = static_cast<u16>(kChildFragmentHead);
+    }
     DebugPush(rec, payload);
 }
 // <<< game-thread code

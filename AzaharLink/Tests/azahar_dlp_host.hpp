@@ -32,8 +32,19 @@
 // a vector), and the bytes of another capture: `wire` (AzaharDlpWire) names the announcement and the packets the model sends and the seed
 // of their checksums - Luigi's Mansion's capture when nothing is said, which is every test written before; `game_wlan_comm_id` is the game's
 // own network after the Download Play. What the model does with them is the same.
+// 2026-12-07 (step 1 of analysis/dlp-invio-figlio-2026-12-04/PROGETTO.md: the cross-check of the model of Azahar's CLIENT with the content):
+// with SetContent (before StartHosting) the model SENDS the child, as dlp_srvr.cpp:678-707, 776-801, 804-837 and 898-929 do (transcribed):
+// frame 0 announces transfer_size (+0x38) and the CIA's length (+0x3C); the ack of StartDistribution with BE16 0x20 at +0x14 makes the
+// client NeedsContent (state 7, Distributing): block 0, units_total = ceil(the CIA's WHOLE length / 1440) - NOT transfer_size, so in the last
+// block it sends past what the client counts -, the first block at once; then at every poll: a whole block of fragments (182, or up to
+// units_total) in unicast with default_resp_id, the block goes on, and ONE Finish (+0x14 BE32 next_req_ack) until its answer comes. An
+// answer that still needs content goes on only with seq_ack == the block (else "out of order": the Finish again); one that does not needs
+// it any more: DistributeDone. Without SetContent a client that asks for the content is a violation and stays NeedsContent, as before.
+// Faults (NOT Azahar's, for the client model's tests): `fault_skip` / `fault_twice` / `fault_broadcast` (a fragment's absolute index:
+// never sent / sent twice / sent to everybody), `fault_restart_after_blocks` (the StartDistribution sent again after that many blocks).
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -64,7 +75,7 @@ inline const AzaharDlpWire kAzaharDlpLuigiWire = {kDlpRealLuigiAnnounce,   &kDlp
 class AzaharDlpHost {
 public:
     // DLP_Srvr_State (dlp_srvr.h:17-25)
-    static constexpr u32 kInitialized = 1, kAccepting = 2, kWaitingForDistribution = 6, kNeedToSendPassphrase = 8, kComplete = 9;
+    static constexpr u32 kInitialized = 1, kAccepting = 2, kWaitingForDistribution = 6, kDistributing = 7, kNeedToSendPassphrase = 8, kComplete = 9;
     // ClientState (dlp_srvr.h:139-149)
     enum Cl : u8 { NotJoined, NeedsAuth, NeedsAuthAck, Accepted, NeedsDistributeAck, NeedsContent, DoesNotNeedContent, DistributeDone, SentPassphrase };
     static constexpr u32 kGameWlanCommId = 0x001D1A10;  // the game's own network after the Download Play (capture 1c, X:774.169)
@@ -105,6 +116,15 @@ public:
         return con.mac;
     }
 
+    /// The child this host sends (2026-12-07): `cia` whole, `transfer_size` announced (GetMetadataOffset: where its meta block starts).
+    /// Before StartHosting.
+    void SetContent(const std::vector<u8>& cia, u32 transfer_size) {
+        std::lock_guard<std::mutex> l(m_);
+        content_ = cia;
+        StoreBE32(frames_[0].data() + 0x38, transfer_size);
+        StoreBE32(frames_[0].data() + 0x3C, static_cast<u32>(cia.size()));  // (required_size = the child file's length)
+        dlp_real::Seal(wire_.seed, frames_[0].data(), frames_[0].size());
+    }
     /// StartHosting(manual, channel).
     void StartHosting(bool manual, u8 channel) {
         NetworkInfo ni;
@@ -251,6 +271,11 @@ public:
     u32 network_id = 0;
     u16 attributes = 0;
     std::atomic<u32> errors_not_ready{0}, already_sent{0}, begin_games{0}, size_skipped{0};
+    // the content (2026-12-07): fragments sent, Finishes sent to a client that downloads, answers "out of order" (the warning: finished but
+    // another block), answers to a Finish while a block was queued (the other warning); the faults (-1: none)
+    std::atomic<u32> fragments_sent{0}, content_finishes{0}, out_of_order{0}, finish_while_queued{0};
+    std::atomic<int> fault_skip{-1}, fault_twice{-1}, fault_broadcast{-1}, fault_restart_after_blocks{-1};
+    std::atomic<u32> unexpected_fragments{0};
     std::atomic<u32> game_wlan_comm_id{kGameWlanCommId};  // the game's own network after the Download Play (set before the end)
 
 private:
@@ -260,6 +285,13 @@ private:
         u8 seq = 0;
         u8 rid[2] = {};
         u64 rate_ms = 0;
+        // the content (dlp_srvr.h:72-98)
+        bool can_download = false;  // can_download_next_block
+        bool sent_req = false;      // sent_next_block_req
+        u32 block = 0;              // current_content_block
+        u32 units_total = 0;        // dlp_units_total
+        u16 next_req_ack = 0;
+        u32 blocks_sent = 0;        // (the faults' count, not Azahar's)
     };
     static void StoreBE64(u8* p, u64 v) {
         StoreBE32(p, static_cast<u32>(v >> 32));
@@ -303,6 +335,42 @@ private:
     }
     void Violation(const std::string& s) {
         violations_.push_back(s);
+    }
+    /// SendNextCIAFragment (dlp_srvr.cpp:898-929), m_ held; the faults on the absolute index.
+    void SendFragmentLocked(u16 node, const Client& cl, u8 i) {
+        const u32 index = cl.block * 182 + i;
+        const std::size_t offset = static_cast<std::size_t>(1440) * index;
+        if (offset > content_.size()) {
+            Violation("model: a fragment's offset past the CIA");  // "Frag offset is larger than the CIA size"
+            return;
+        }
+        const u16 n = static_cast<u16>(std::min<std::size_t>(1440, content_.size() - offset));
+        std::vector<u8> p(0x1C + n, 0);  // (DLPSrvr_ContentDistributionFragment + the bytes: the header with default_resp_id 00 00 00)
+        p[0] = 4;
+        p[1] = 0x02;
+        StoreBE16(p.data() + 4, static_cast<u16>(p.size()));
+        p[6] = 0x02;
+        p[12] = 1;
+        p[0x10] = 0x01;
+        p[0x11] = 0x8A;
+        p[0x12] = 0x4A;
+        p[0x13] = 0xE3;
+        StoreBE32(p.data() + 0x14, cl.block);
+        StoreBE16(p.data() + 0x18, i);
+        StoreBE16(p.data() + 0x1A, n);
+        std::memcpy(p.data() + 0x1C, content_.data() + offset, n);
+        Reseal(&p);
+        if (static_cast<int>(index) == fault_skip) {
+            return;
+        }
+        const u16 to = static_cast<int>(index) == fault_broadcast ? 0xFFFF : node;
+        if (!ended_) {
+            e().SendTo(to, 2, static_cast<u32>(p.size()), 0, p.data(), p.size());
+            ++fragments_sent;
+            if (static_cast<int>(index) == fault_twice) {
+                e().SendTo(to, 2, static_cast<u32>(p.size()), 0, p.data(), p.size());
+            }
+        }
     }
     /// The end of the hosting: Unbind, DestroyNetwork without a Deauthentication; then, if asked, the game's own network. Once.
     void End() {
@@ -386,7 +454,38 @@ private:
                 }
                 if (cl.state == NeedsAuth || cl.state == NeedsAuthAck) {
                     SendAuthLocked(node);
+                } else if (cl.state == NeedsContent) {
+                    if (content_.empty()) {
+                        continue;  // (no content: the model of before stays here)
+                    }
+                    if (!cl.can_download) {
+                        if (cl.sent_req) {
+                            continue;
+                        }
+                        std::vector<u8> p = Packet(*wire_.a5, cl);  // (index 1, {seq, rid}, initialized)
+                        StoreBE32(p.data() + 0x14, cl.next_req_ack);
+                        Reseal(&p);
+                        SendLocked(node, p, "A5c");
+                        ++content_finishes;
+                        cl.sent_req = true;
+                        continue;
+                    }
+                    for (u32 i = 0; i < 182; ++i) {
+                        if (cl.block * 182 + i == cl.units_total) {
+                            break;  // "Cut block short"
+                        }
+                        SendFragmentLocked(node, cl, static_cast<u8>(i));
+                    }
+                    cl.can_download = false;
+                    cl.sent_req = false;
+                    ++cl.block;
+                    if (fault_restart_after_blocks >= 0 && ++cl.blocks_sent == static_cast<u32>(fault_restart_after_blocks.load())) {
+                        SendLocked(node, Packet(*wire_.a3, cl), "A3");  // (a fault: the StartDistribution again)
+                    }
                 } else if (cl.state == DoesNotNeedContent) {
+                    if (cl.can_download) {
+                        continue;  // "Got unexpected content block request when client did not request content previously"
+                    }
                     if (!ShouldRateLimit(cl, 100)) {
                         std::vector<u8> p = Packet(*wire_.a5, cl);  // (seq_num 0: the no-content Finish)
                         SendLocked(node, p, "A5");
@@ -435,24 +534,54 @@ private:
                         Violation("an ack of StartDistribution shorter than 0x18 (Azahar reads a null body)");
                         continue;
                     }
-                    if (buf[0x15] == 0x20) {
-                        Violation("a client asked for the content (a download: Azahar would send the child)");
-                        cl.state = NeedsContent;
+                    if (LoadBE16(&buf[0x14]) == 0x20) {
+                        if (content_.empty()) {
+                            Violation("a client asked for the content (a download: Azahar would send the child)");
+                            cl.state = NeedsContent;
+                        } else {
+                            cl.state = NeedsContent;
+                            state_ = kDistributing;
+                            cl.block = 0;
+                            cl.sent_req = false;
+                            cl.can_download = true;
+                            cl.units_total = static_cast<u32>((content_.size() + 1439) / 1440);  // GetNumFragmentsFromTitleSize(title_size)
+                            cl.next_req_ack = 0;
+                            cl.blocks_sent = 0;
+                        }
                     } else {
+                        cl.sent_req = false;
+                        cl.can_download = false;
                         cl.state = DoesNotNeedContent;
                     }
                     ++cl.seq;
+                } else if (type == 4) {
+                    ++unexpected_fragments;  // "Unexpected content distribution fragment"
                 } else if (type == 5) {
-                    if (cl.state != DoesNotNeedContent) {
+                    if (cl.state != NeedsContent && cl.state != DoesNotNeedContent) {
+                        continue;
+                    }
+                    if (cl.can_download) {
+                        ++finish_while_queued;  // "Got finish dist when client was already queued to download next block"
                         continue;
                     }
                     if (n < 0x1C) {
                         Violation("a Finish ack shorter than 0x1C (Azahar reads a null body)");
                         continue;
                     }
-                    if (buf[0x15] == 0) {
+                    const bool needs = buf[0x15] != 0;
+                    if (!needs) {
                         cl.state = DistributeDone;  // "Client has finished downloading content"
+                        cl.sent_req = false;
+                    } else if (cl.block != LoadBE32(&buf[0x16])) {
+                        if (buf[0x14] != 0) {
+                            ++out_of_order;  // "Received out of order block request. Ignoring."
+                        }
+                        cl.sent_req = false;
+                        ++cl.seq;  // "client expects us to increment here"
+                        continue;
                     }
+                    cl.can_download = needs;
+                    ++cl.next_req_ack;
                     ++cl.seq;
                 } else if (type == 6) {
                     if (cl.state != DistributeDone && cl.state != SentPassphrase) {
@@ -506,6 +635,7 @@ private:
     Client cl_[kMaxClients];
     std::vector<std::string> log_;
     std::vector<std::string> violations_;
+    std::vector<u8> content_;  // (SetContent: the child's CIA, whole)
     u32 recv_[8] = {};
     std::atomic<bool> hosting_{false}, broadcasting_{false}, ended_{false};
     std::thread bcast_, manager_, game_;

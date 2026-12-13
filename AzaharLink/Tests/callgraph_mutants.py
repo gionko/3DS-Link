@@ -127,9 +127,17 @@ def find_kernel_op_mutant():
     return text[i:j]
 
 
+def docker_user():
+    """on a Linux host the build's files are made as the user who runs this, not as root, so that the copy of the tree can be removed
+    after each mutant (shutil.rmtree would leave a root-owned build/ behind, silently); Docker Desktop on Windows gives them to the user by itself"""
+    if sys.platform.startswith('linux') and hasattr(os, 'getuid'):
+        return ['--user', '%d:%d' % (os.getuid(), os.getgid())]
+    return []
+
+
 def build(tmp):
     env = dict(os.environ, MSYS_NO_PATHCONV='1')
-    r = subprocess.run(['docker', 'run', '--rm', '-v', tmp + ':/src', '-w', '/src', image, 'make'], env=env,
+    r = subprocess.run(['docker', 'run', '--rm'] + docker_user() + ['-v', tmp + ':/src', '-w', '/src', image, 'make'], env=env,
                        capture_output=True, text=True)
     return r.returncode == 0 and os.path.exists(os.path.join(tmp, 'AzaharLink.elf')), (r.stdout + r.stderr)[-600:]
 
@@ -137,7 +145,7 @@ def build(tmp):
 def disassemble(tmp):
     shutil.copy(os.path.join(root, 'Tests/callgraph_dis.sh'), os.path.join(tmp, 'callgraph_dis.sh'))
     env = dict(os.environ, MSYS_NO_PATHCONV='1')
-    r = subprocess.run(['docker', 'run', '--rm', '-v', tmp + ':/src', '-w', '/src', image, 'bash', '/src/callgraph_dis.sh',
+    r = subprocess.run(['docker', 'run', '--rm'] + docker_user() + ['-v', tmp + ':/src', '-w', '/src', image, 'bash', '/src/callgraph_dis.sh',
                         '/src/AzaharLink.elf', '/src/cg'], env=env, capture_output=True, text=True)
     return r.returncode == 0
 

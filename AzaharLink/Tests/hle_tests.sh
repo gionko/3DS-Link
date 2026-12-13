@@ -16,4 +16,5 @@ bash Tests/ipc_test/build.sh
 "$OUT/command_matrix_test"
 "$OUT/ndm_wiring_test"
 "$OUT/dlp_fkcl_test"
+"$OUT/child_home_hle_test"
 "$OUT/dlp_lobby_hle_test"

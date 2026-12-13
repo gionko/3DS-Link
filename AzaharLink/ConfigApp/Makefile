@@ -60,10 +60,11 @@ GRAPHICS	:=	guide/gfx
 # the delivery screens. The list is explicit (no wildcard). Their objects are called ts_<name>.o: the module's log.c would otherwise be log.o, like the
 # plugin core's log.cpp. They are plain C with their own include paths.
 # TS_HOST is ours: delivery (the bridge), hostcfg and logrot (what the app tells the module: folders, key file, log switch; the names and
-# the rotation of its log).
+# the rotation of its log), builtin_keys and radio (the one place that opens the local wireless and brings it back when the system takes it),
+# certsdb (certs.db read as the DIFF container it is, to make the chain of certificates of a virtual CIA; the module's ciastream.c calls it).
 TS_COMMON	:=	aes catcache cia_front ciastream contentpath flow ncchname pace proto room runcache sched sdcrypt seed sha256 store win
 TS_SOURCE	:=	amsink catalog ctx log power receiver sender
-TS_HOST		:=	delivery hostcfg logrot builtin_keys
+TS_HOST		:=	delivery hostcfg logrot builtin_keys radio certsdb
 TS_OFILES	:=	$(addprefix ts_,$(addsuffix .o,$(TS_COMMON) $(TS_SOURCE) $(TS_HOST)))
 
 # The Download Play host of 3DS Link Delivery (dlph/, a copy of DlpLink/host; Tests/dlph_vendor_check.sh proves it against dlph/MANIFEST.md5). Plain C

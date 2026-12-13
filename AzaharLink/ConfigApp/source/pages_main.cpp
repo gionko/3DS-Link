@@ -174,6 +174,12 @@ public:
             g.plugin_pass_open = false;
             pass_left_shown_ = 0;
             refreshed = setup::CopyWorker::Get().TakeRefreshedCount();
+            const int failed = setup::CopyWorker::Get().TakeRefreshFailedCount();
+            if (failed > 0) { // (2026-12-03: never "up to date" when a copy could not be made)
+                g.ShowToast(Fmt("The plugin could not be updated in %d title%s (is the SD card full?). 3DS Link tries again at the next start.", failed, failed == 1 ? "" : "s"),
+                            col::kWarn, 10000);
+                return;
+            }
             if (refreshed == 0) {
                 g.ShowToast("The plugin is up to date in all your games. You can close 3DS Link.", col::kOn, 8000);
                 return;
@@ -278,9 +284,11 @@ protected:
             join.dim = g.luma_too_old;
             join.note_title = g.luma_too_old ? "Download Play: Luma3DS is too old" : "Download Play";
             join.note_color = g.luma_too_old ? col::kOff : 0;
+            // (1.1.5, D10: a console that hosts sends its game to an Azahar that asks for it, so the room is no longer "no game data"; the rule of a
+            // console, in the user's words, closes the note - four lines; with a Luma3DS too old its line takes the place of the rule, the row is shut)
             join.note = (g.luma_too_old ? too_old : std::string()) +
-                        "Join a console or an Azahar emulator that hosts Download Play in your room. You need your own copy of the game, to join too: the "
-                        "room carries no game data.";
+                        "Join a console or an Azahar emulator that hosts Download Play in your room. You need your own copy of the game, to join too." +
+                        (g.luma_too_old ? "" : " A console never receives a game through the room: 3DS Link never runs a program that came from the room.");
             rows.push_back(join);
         }
 
@@ -402,11 +410,7 @@ private:
 
     // The guests the app's records say are whole and its own (the page counts them again from the index file the plugin reads).
     static int CountGuests() {
-        int n = 0;
-        for (const dlpguest::Guest& guest : dlpguest::LoadGuests()) {
-            n += guest.state == dlpguest::GuestState::Installed && dlpguest::IsOwnedGuestTid(guest.prepared) ? 1 : 0;
-        }
-        return n;
+        return dlpguest::ReadyGuests(); // (1.1.5: only the children AM still lists: one deleted with FBI leaves its record and is not "ready")
     }
 
     static setup::SwitchLock SwitchLockNow() {

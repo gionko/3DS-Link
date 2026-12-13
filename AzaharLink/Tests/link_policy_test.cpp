@@ -7,6 +7,7 @@
 #include "azl/apt_sleep.hpp"
 #include "azl/link_policy.hpp"
 #include "azl/room_members.hpp"
+#include "azl/stall_memory.hpp"
 
 #pragma GCC diagnostic ignored "-Wunused-function" // (support.hpp has helpers this test does not use)
 #include "support.hpp"
@@ -99,6 +100,71 @@ struct Script {
 };
 
 } // namespace
+
+// The pauses LossGuard decides on (azl/stall_memory.hpp, what RoomClient::RecentStallMs gives): the longest one within the look-back, not the
+// newest. A pause of 12 s, then one of 3 s before ENet gives up, is a loss of 12 s: the other players closed us long ago (the "ghost client").
+static_assert(StallMemory::kWindowMs == LossGuard::kLookBackMs, "the pauses are kept as long as LossGuard looks back");
+static void TestLongestPause() {
+    std::printf("loss guard: a short pause after a long one does not hide it\n");
+    const u64 t = 100000;
+    const auto verdict = [](const StallMemory& m, u64 now) {
+        LossGuard g;
+        return g.OnLeft(Error::LostConnection, m.Recent(now, LossGuard::kLookBackMs), kMacA, "Nick", now);
+    };
+    {   // 12 s, then 3 s, then the loss: the 12 s
+        StallMemory m;
+        m.Note(12000, t);
+        m.Note(3000, t + 5000);
+        CHECK_EQ(m.Recent(t + 8000, LossGuard::kLookBackMs), 12000u);
+        CHECK(verdict(m, t + 8000) == LossGuard::Verdict::Drop);
+        CHECK_EQ(m.Recent(t + 8000, 4000), 3000u); // (a look-back that ends after the long one sees the short one)
+    }
+    {   // 3 s, then 12 s: the 12 s
+        StallMemory m;
+        m.Note(3000, t);
+        m.Note(12000, t + 5000);
+        CHECK_EQ(m.Recent(t + 9000, LossGuard::kLookBackMs), 12000u);
+        CHECK(verdict(m, t + 9000) == LossGuard::Verdict::Drop);
+    }
+    {   // 12 s, more than the look-back, then 3 s: the 12 s is forgotten, the loss is put down to the 3 s
+        StallMemory m;
+        m.Note(12000, t);
+        m.Note(3000, t + LossGuard::kLookBackMs + 5000);
+        CHECK_EQ(m.Recent(t + LossGuard::kLookBackMs + 7000, LossGuard::kLookBackMs), 3000u);
+        CHECK(verdict(m, t + LossGuard::kLookBackMs + 7000) == LossGuard::Verdict::Wait);
+    }
+    {   // 12 s, 3 s 30 s later, the loss 10 s after that: the 12 s is out of the look-back, the 3 s is not lost
+        StallMemory m;
+        m.Note(12000, t);
+        m.Note(3000, t + 30000);
+        CHECK_EQ(m.Recent(t + 40000, LossGuard::kLookBackMs), 3000u);
+        CHECK(verdict(m, t + 40000) == LossGuard::Verdict::Wait);
+    }
+    {   // 15 s, 12 s 20 s later, 3 s 20 s after that, then the loss: the 15 s is too old, the 12 s is not
+        StallMemory m;
+        m.Note(15000, t);
+        m.Note(12000, t + 20000);
+        m.Note(3000, t + 40000);
+        CHECK_EQ(m.Recent(t + 45000, LossGuard::kLookBackMs), 12000u);
+        CHECK(verdict(m, t + 45000) == LossGuard::Verdict::Drop);
+    }
+    {   // one pause gives what it always gave, and only within the look-back asked for
+        StallMemory m;
+        CHECK_EQ(m.Recent(t, LossGuard::kLookBackMs), 0u);
+        m.Note(2300, t);
+        CHECK_EQ(m.Recent(t + 400, 5000), 2300u);
+        CHECK_EQ(m.Recent(t + 400, 200), 0u);
+        CHECK(verdict(m, t + 400) == LossGuard::Verdict::Wait);
+        // a pause as long as the longest one takes its place (it ended later)
+        m.Note(2300, t + 30000);
+        CHECK_EQ(m.Recent(t + 50000, LossGuard::kLookBackMs), 2300u);
+        // a new attempt forgets them all
+        m.Clear();
+        CHECK_EQ(m.Recent(t + 50000, LossGuard::kLookBackMs), 0u);
+        m.Note(2500, t + 51000);
+        CHECK_EQ(m.Recent(t + 52000, LossGuard::kLookBackMs), 2500u);
+    }
+}
 
 static void TestRejoinSchedule() {
     std::printf("rejoin policy: a failed attempt is followed by the next one 2 s after it began, always\n");
@@ -345,6 +411,118 @@ static void TestRejoinHold() {
         const RejoinPolicy::Step step = s.At(launch + 1000, State::Idle, Error::MacCollision);
         CHECK(step.note == RejoinPolicy::Note::MacTaken);
         CHECK(!s.policy.prefer_real_mac());
+    }
+}
+
+/// After a MacCollision the console joins with a MAC the room hands out (Azahar's GenerateMacAddress draws a new one at each join). The
+/// attempts after a loss ask the room for that same MAC again within the window of our own old link, so that LossGuard, which keeps the game's
+/// session only for the same member, can keep it. Past the window none is asked, and a MacCollision on it past the window forgets it: never
+/// a reason to give up.
+static void TestRejoinRoomMac() {
+    std::printf("rejoin policy: with a room-assigned MAC, a rejoin after a loss asks the room for the same one again\n");
+    static const Mac kConsole = {0x00, 0x1F, 0x32, 0x00, 0x00, 0x0C};
+    static const Mac kRoomA = {0x12, 0x34, 0x56, 0x00, 0x00, 0xA1};  // (what the room hands out)
+    static const Mac kRoomB = {0x12, 0x34, 0x56, 0x00, 0x00, 0xB2};
+    // the room as Azahar's HandleJoinRequest: the MAC asked for (when it is free), else one of its own
+    const auto granted = [](const Mac& asked, const Mac& fresh) { return asked == kNoPreferredMac ? fresh : asked; };
+    const u64 launch = 5000;
+    const u64 t = launch + 200000;  // (in the game, long after the launch grace)
+    {
+        // the launch with the ghost of the game before (the name, then the MAC), then a 4 s pause of the network thread in the game
+        Script s;
+        s.launch = launch;
+        LossGuard g;
+        CHECK(s.policy.PreferredMac(launch, kConsole) == kConsole);
+        CHECK(s.At(launch + 1000, State::Idle, Error::NameCollision).note == RejoinPolicy::Note::NameTaken);
+        CHECK(s.At(launch + 1100, State::Idle, Error::MacCollision).note == RejoinPolicy::Note::MacTaken);
+        CHECK(s.policy.PreferredMac(launch + 1100, kConsole) == kNoPreferredMac);  // (no loss: the room hands one out)
+        const Mac first = granted(kNoPreferredMac, kRoomA);
+        s.At(launch + 1500, State::Joined, Error::None);
+        s.policy.NoteJoined(first);
+        CHECK(g.OnLeft(Error::LostConnection, 4000, first, "Nick-000C", t) == LossGuard::Verdict::Wait);
+        s.policy.NoteLoss(t);
+        const RejoinPolicy::Step step = s.At(t, State::Idle, Error::LostConnection);
+        CHECK(step.alive && step.connect);
+        const Mac asked = s.policy.PreferredMac(t, kConsole);
+        CHECK(asked == kRoomA);  // the room's MAC of before, not a new one
+        const Mac again = granted(asked, kRoomB);
+        s.At(t + 300, State::Joined, Error::None);
+        s.policy.NoteJoined(again);
+        CHECK(g.OnJoined(again, "Nick-000C", t + 300) == LossGuard::Outcome::Kept);  // the same member: the game's session goes on
+        CHECK(!s.policy.prefer_real_mac() && !s.policy.gave_up());
+        // a second loss: the same MAC again
+        s.policy.NoteLoss(t + 100000);
+        CHECK(s.policy.PreferredMac(t + 100000, kConsole) == kRoomA);
+    }
+    {
+        // the room still lists our old link with that MAC: waited out as our own old link through the 35 s, always asking for it ...
+        Script s;
+        s.launch = launch;
+        CHECK(s.At(launch + 1000, State::Idle, Error::MacCollision).note == RejoinPolicy::Note::MacTaken);
+        s.At(launch + 1500, State::Joined, Error::None);
+        s.policy.NoteJoined(kRoomA);
+        s.policy.NoteLoss(t);
+        u32 said = 0, asked_a = 0, attempts = 0;
+        for (u64 dt = 0; dt < 35000; dt += 100) {
+            const RejoinPolicy::Step step = s.At(t + dt, State::Idle, dt == 0 ? Error::LostConnection : Error::MacCollision);
+            CHECK(step.alive);
+            CHECK(step.note != RejoinPolicy::Note::MacTaken);
+            said += step.note == RejoinPolicy::Note::OldLink;
+            if (step.connect) {
+                ++attempts;
+                asked_a += s.policy.PreferredMac(t + dt, kConsole) == kRoomA;
+            }
+        }
+        CHECK_EQ(said, 1u);
+        CHECK_EQ(attempts, 18u);  // 0, 2 ... 34 s: the usual schedule
+        CHECK_EQ(asked_a, 18u);   // ... always with the MAC of before
+        // ... and the 36th second: the attempt of 34 s answered MacCollision past the window (someone else has that MAC now): forgotten,
+        // the next attempt at once with the MAC the room hands out - never given up
+        RejoinPolicy::Step step = s.At(t + 35000, State::Idle, Error::MacCollision);
+        CHECK(step.alive && step.connect && step.note == RejoinPolicy::Note::MacTaken);  // the room MAC taken past the window: forgotten, not given up
+        CHECK(!s.policy.gave_up());
+        step = s.At(t + 35100, State::Idle, Error::MacCollision);  // (the same answer seen again before the attempt asks)
+        CHECK(step.alive && !step.connect && step.note == RejoinPolicy::Note::None);
+        CHECK(s.policy.PreferredMac(t + 35100, kConsole) == kNoPreferredMac);
+        CHECK(!s.policy.gave_up());
+        s.At(t + 36000, State::Joined, Error::None);
+        s.policy.NoteJoined(kRoomB);
+        s.policy.NoteLoss(t + 90000);
+        CHECK(s.policy.PreferredMac(t + 90000, kConsole) == kRoomB);  // the new one is remembered in its place
+    }
+    {
+        // past the window, or with no loss, none is asked: the room hands one out (as before)
+        Script s;
+        s.launch = launch;
+        s.At(launch + 1000, State::Idle, Error::MacCollision);
+        s.At(launch + 1500, State::Joined, Error::None);
+        s.policy.NoteJoined(kRoomA);
+        CHECK(s.policy.PreferredMac(t, kConsole) == kNoPreferredMac);  // no loss
+        s.policy.NoteLoss(t);
+        CHECK(s.policy.PreferredMac(t + RejoinPolicy::kOldLinkMs - 1, kConsole) == kRoomA);
+        CHECK(s.policy.PreferredMac(t + RejoinPolicy::kOldLinkMs, kConsole) == kNoPreferredMac);  // the window's end
+        // a MacCollision after asking for none is not ours to forget: the rules of before (the launch grace is over: given up)
+        CHECK(!s.At(t + RejoinPolicy::kOldLinkMs, State::Idle, Error::MacCollision).alive);
+    }
+    {
+        // the console's own MAC is asked whatever happened, and only a room-assigned one is remembered
+        Script s;
+        s.launch = launch;
+        s.At(launch + 1500, State::Joined, Error::None);
+        s.policy.NoteJoined(kConsole);
+        s.policy.NoteLoss(t);
+        CHECK(s.policy.PreferredMac(t, kConsole) == kConsole);
+        CHECK(s.policy.PreferredMac(t + 100000, kConsole) == kConsole);
+        CHECK(s.At(t + 100000, State::Idle, Error::MacCollision).note == RejoinPolicy::Note::MacTaken);
+        CHECK(s.policy.PreferredMac(t + 100000, kConsole) == kNoPreferredMac);  // (the console's was never remembered as the room's)
+        // the join that does not say its MAC remembers nothing
+        Script n;
+        n.launch = launch;
+        n.At(launch + 1000, State::Idle, Error::MacCollision);
+        n.At(launch + 1500, State::Joined, Error::None);
+        n.policy.NoteJoined();
+        n.policy.NoteLoss(t);
+        CHECK(n.policy.PreferredMac(t, kConsole) == kNoPreferredMac);
     }
 }
 
@@ -633,6 +811,17 @@ static void TestSleepWatch() {
         CHECK(r.timed_out && r.woke && !w.sleeping());
     }
     {
+        // the game's thread stamps the sleep a little AFTER the time the watch read (two threads): it is not 30 s old, it has just begun
+        SleepWatch w;
+        w.Enter(5001, true);
+        SleepWatch::Result r = w.Update(5000, 1, 0, true);
+        CHECK(!r.timed_out && !r.woke && w.sleeping());
+        r = w.Update(5001 + SleepWatch::kWakeWaitMs, 1, 0, true);
+        CHECK(!r.timed_out && w.sleeping());
+        r = w.Update(5002 + SleepWatch::kWakeWaitMs, 1, 0, true);
+        CHECK(r.timed_out && r.woke && !w.sleeping());
+    }
+    {
         // `acts` is only asked for when the framework reported a wake-up that Update() has not seen (with sleep_stop=1 working
         // it out takes the engine's lock: not on every frame)
         SleepWatch w;
@@ -798,10 +987,12 @@ int main() {
     TestRoomMemberChanges();
     TestRoomMemberPlays();
     TestLossGuard();
+    TestLongestPause();
     TestRejoinSchedule();
     TestRejoinAfterLoss();
     TestRejoinLaunch();
     TestRejoinHold();
+    TestRejoinRoomMac();
     TestRejoinUser();
     TestRejoinWifi();
     TestAnnouncer();

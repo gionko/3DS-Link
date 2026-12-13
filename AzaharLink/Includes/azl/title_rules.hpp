@@ -38,6 +38,12 @@
 //     (azl/soc_plan.hpp says why). false = off.
 //   - soc_guest (socplan::SharesGameSockets, ctr/soc.cpp): a game that opens the system's sockets itself first; the plugin becomes a guest in its
 //     context instead of giving up. false = off.
+// The rule of the HLE (1.1.5, issue 14, the user's decision of 2026-12-07; read with RulesFor(rules_id_) in Plugin::EarlyInit and given to UdsHle before
+// the hooks, so a prepared Download Play child with its row of the index has its game's):
+//   - status_yield_ns (UdsHle::SetStatusYield, ctr/uds_hle.cpp): GetConnectionStatus (nwm::UDS 0x0B) gives the core up for this many ns before it
+//     answers, as the real service keeps its caller for an IPC round; not while the gate of the plugin's block closes. At most kStatusYieldNsMax.
+//     0 = the answer at once, as ever. It is the LAST field of Rules (a static_assert below): the rows written by position never reach it, a row that
+//     turns it on says it by name (WithStatusYield), and a rule added later goes above it.
 // The Download Play column (Dlp, 1.1.4: it was kDlpGames of Sources/ctr/plugin.cpp; read by the APPLICATION's id only, DlpOf - a Download Play
 // child, an update or a system title has no column, as the plugin's table answered for whole ids): what the plugin does with the Download Play
 // services (dlp:FKCL, dlp:SRVR) of the game. kNoDlp (mode None) for every game that does not say it: the real services, as before.
@@ -53,6 +59,11 @@
 //     and Azahar see each other's lobby. Its beacon and its messages are not the dialect's: a console with the game in Lobby and one with it
 //     in RealDlp do not see each other in this game. Moving a game between Lobby and RealDlp is its row, and nothing else: no switch at run
 //     time (design PROGETTO-DLP-VERO-1.1.3.md 3.4). Only the games in Lobby and RealDlp get a hub, and only the RealDlp ones its adapter.
+//     1.1.5 (D2/D3 of 2026-12-07): a RealDlp row also makes its HOST send the game's child to an Azahar that asks for it and has none (azl/dlp_child_feed.hpp,
+//     SendsChild: the table decides, no list of its own and no column of its own - kSendingToday there only mirrors the rows for the compiler and for the test, so
+//     the ids of a new RealDlp row go there too; the dialogue with Azahar's Download Play application lives in the adapter of this mode, azl/dlp_real_net.hpp, so
+//     no other mode can do it). A console never receives a child through the room. A new RealDlp row sends by being one: all its regions, and its own Azahar
+//     capture and test.
 //   - console_seed (Lobby / RealDlp): the lobby announces the console's own friend code seed (config block 0x00090000, what the game itself
 //     gives nwm::UDS, and what the real Download Play modules give) instead of the hash of the MAC. Mario Tennis Open keeps the players of the
 //     lobby in a table and, when its own network starts, gives each one back its id by comparing the seed of the lobby with the seed of the
@@ -106,6 +117,9 @@ inline constexpr std::size_t kMaxRegions = 10;
 /// equal, at compile time).
 inline constexpr u8 kDlpTitlePlayers = 4;
 inline constexpr u8 kDlpPlayersMax = 8;
+/// (1.1.5, issue 14) The wait of GetConnectionStatus is 1 ms at the most: ten times the 0.1 ms tried on two consoles (2026-12-07), far below a frame
+/// (16.7 ms) and below the 20 ms a wait of a game's thread may take while the gate of the plugin's block closes (Tests/callgraph_check.py).
+inline constexpr u32 kStatusYieldNsMax = 1000000;
 
 struct Rules {
     u32 same_frame_ms;           ///< 0 = every frame is sent
@@ -116,6 +130,7 @@ struct Rules {
     bool worker_off_core1;       ///< false = the framework's start-up threads stay where they are on a New 3DS
     bool late_soc_block;         ///< false = the soc block is taken at start-up
     bool soc_guest;              ///< false = the plugin opens its own sockets (and gives up if the game was first)
+    u32 status_yield_ns = 0;     ///< 0 = GetConnectionStatus answers at once (1.1.5, issue 14). The LAST field: a rule added later goes above it
 };
 
 /// What every game that has no row runs with.
@@ -137,6 +152,13 @@ struct Row {
     Dlp dlp = kNoDlp;  ///< the Download Play column (kNoDlp: none)
 };
 
+/// The rules of a row that turns on the rule of the HLE and nothing else (1.1.5, issue 14): kNoRules with status_yield_ns, written by name.
+constexpr Rules WithStatusYield(u32 ns) {
+    Rules rules = kNoRules;
+    rules.status_yield_ns = ns;
+    return rules;
+}
+
 inline constexpr Row kRows[] = {
     // Mario Party: Island Tour (family ATS): Japan, USA, Europe, Taiwan, Korea. Only the European application has been seen on a
     // console. Its broadcast frames are states, 180 a second from each side at the dice (2026-11-14, azl/flow_relief.hpp); at the
@@ -152,13 +174,15 @@ inline constexpr Row kRows[] = {
     // real module answers 0xC940AC04 and the game says that the wireless is off. Who joins is the system's Download Play application, which then
     // starts the child 00040001000F8200: an Azahar that has the child installed. The contract is the capture of two Azahar that played it so
     // (2026-11-13; Tests/dlp_real_island_golden.inc, and Tests/dlp_real_island_test.cpp holds the hub to it as the game drives it, with three
-    // clients; in the capture the seeds of the Download Play's network are zero and the game played). What this column does NOT do: a guest that
-    // has no child asks for its content and is ejected (the child never travels through the room) while the game still counts it and waits for
-    // it; a console cannot JOIN (the plugin is loaded neither in the system's Download Play nor in the child). Two limits read from the game's
+    // clients; in the capture the seeds of the Download Play's network are zero and the game played). What this column does NOT do: a console
+    // cannot JOIN (the plugin is loaded neither in the system's Download Play nor in the child). A guest that has no child asks for its content:
+    // up to 1.1.4 it was ejected (the child never travelled through the room) while the game still counted it and waited for it; since 1.1.5 the
+    // host sends it to an Azahar (azl/dlp_child_feed.hpp, every RealDlp row) and ejects it as before when it cannot. Two limits read from the game's
     // code, held as they are by part L of that test: the game sends StartDistribution and the passphrase ONCE and drops their result, so if the
     // hub refuses one (no Tick of the network thread for a second; HOME or an applet in that instant) the lobby stays where it is until the player
     // leaves it and comes back; and the game's "back" while it distributes (EndAccepting and StartAccepting in state 6) is answered and not
-    // followed. Never seen on a console in this mode. The other regions (2026-11-14, every region of a game) have the values of the European game;
+    // followed. These two limits were never seen on a console (the mode itself was: a console hosts and an Azahar enters, 2026-11-14 and 2026-11-15; since 1.1.5
+    // the child is sent to an Azahar, 2026-12-10 and 2026-12-11). The other regions (2026-11-14, every region of a game) have the values of the European game;
     // their code was NOT read and no Azahar played them. Nothing the plugin does for this game is the European id's: the child the host announces
     // is 00040001 above the low word of the game's OWN title with the index the game gives (Tests/dlp_real_island_test.cpp, part R, holds it for
     // the five ids). Whether a regional build drives dlp:SRVR as the European one does is not known.
@@ -217,14 +241,24 @@ inline constexpr Row kRows[] = {
     // no path found where it does worse than the hash of the MAC but one: two consoles with one seed and one name (a cloned system) that enter a
     // lobby in the same round would adopt the same Logoff. A failed read falls back to the hash and says so. An Azahar that SEARCHES needs a
     // correction of its own to list any host of this game (analysis/mk7-azahar-2026-11-13/ESITO-PROVA-OTTO-AZAHAR.md); a console that searches
-    // fills it. Never seen on a console in this mode; a lobby of more than four was never seen on consoles at all: what holds it is the PC's tests.
+    // fills it. Seen on consoles in this mode since 1.1.4 (2026-11-14: a console and Azahar, and three players; 2026-12-10: the child sent to an Azahar,
+    // three players); a lobby of more than four was never seen on consoles at all: what holds it is the PC's tests.
     {"Mario Kart 7", {0x00030700u, 0x00030800u, 0x00030600u, 0x00030A00u, 0x0008B400u}, kNoRules, {DlpGameMode::RealDlp, true, 8}},
     // Luigi's Mansion (the 2018 remake, family BGN): Europe 1D1A00 seen on a New 3DS XL with 1.1.2 (2026-11-08): its local multiplayer opens the
     // Download Play at once - dlp:SRVR InitializeWithName (0x0F) as the host and dlp:FKCL InitializeWithName (0x11) as the client - and the real
     // modules answered 0xC940AC04 (wireless off); with the lobby it played (two New 3DS, 2026-11-09). USA 1D1900, Japan 1D1800, Korea 1D4F00 from
     // the catalogue. 1.1.3: RealDlp (the Azahar - Azahar capture of this game, analysis/luigi-azahar-2026-11-09, is the contract), so that a
-    // console and Azahar play it together; back to Lobby with this one value if the test of two consoles (O5) fails.
+    // console and Azahar play it together. Tried on consoles in this mode since 1.1.3 (2026-11-09: console to console and with an Azahar, both ways) and,
+    // with the child sent to an Azahar, in 1.1.5 (2026-12-10).
     {"Luigi's Mansion", {0x001D1A00u, 0x001D1900u, 0x001D1800u, 0x001D4F00u}, kNoRules, {DlpGameMode::RealDlp, false, 4}},
+    // ---- The rule of the HLE (1.1.5, issue 14, the user's decision of 2026-12-07: one row, every region, the game and its prepared child).
+    // Culdcept (family ACB): Japan 39A00, the one id of the family in the catalogue (titles.txt), the one of the issue and of the probe. Leaving its
+    // wireless menu it stalled for good (issue 14; 2026-12-07, the debugger and a probe on an Old 3DS and a New 3DS): its status thread, at priority
+    // 46 above the main thread's 48, waits for nwm::UDS's status event; at the end the main thread signals it, then flags the end and joins; the
+    // status thread runs at once, calls GetConnectionStatus - answered with no wait, the core never given up - reads the flag before it is set and
+    // waits again, and the join never ends. With 0.1 ms of wait in GetConnectionStatus it left 4 times in 4 on both consoles. The same stall is in
+    // its prepared Download Play child (000400000F839A00), which has this row through the index. Culdcept Revolt is another game (another family).
+    {"Culdcept", {0x00039A00u}, WithStatusYield(100000)},
 };
 inline constexpr std::size_t kRowCount = sizeof(kRows) / sizeof(kRows[0]);
 /// The ids of a row's family in the catalogue that the row leaves out on purpose (a demo, a kiosk copy), so that the test of the families knows them:
@@ -369,6 +403,9 @@ constexpr bool RowsAreSound() {
             rules.cap_drop_max > kCapDropMaxBound) {
             return false;
         }
+        if (rules.status_yield_ns > kStatusYieldNsMax) {
+            return false; // (a wait of GetConnectionStatus beyond its bound)
+        }
         if (rules.send_budget_bytes != 0 && (rules.send_budget_bytes < kSendBudgetMin || rules.send_budget_bytes > kSendBudgetMax)) {
             return false; // (a budget below a datagram, or one that is no budget)
         }
@@ -382,7 +419,7 @@ constexpr bool RowsAreSound() {
         if (dlp.max_players != kDlpTitlePlayers && dlp.mode != DlpGameMode::RealDlp) {
             return false; // (a ceiling of its own: the real Download Play only)
         }
-        if (rules.same_frame_ms == 0 && rules.hand_over_burst == 1 && rules.cap_drop_max == 0 && !rules.host_keeps_to_its_game &&
+        if (rules.same_frame_ms == 0 && rules.hand_over_burst == 1 && rules.cap_drop_max == 0 && !rules.host_keeps_to_its_game && rules.status_yield_ns == 0 &&
             rules.send_budget_bytes == 0 && !rules.worker_off_core1 && !rules.late_soc_block && !rules.soc_guest && row.dlp.mode == DlpGameMode::None) {
             return false; // (a row that turns nothing on)
         }
@@ -395,6 +432,9 @@ static_assert(kNoRules.same_frame_ms == 0 && kNoRules.hand_over_burst == 1 && kN
               "a game with no row runs with every rule off");
 static_assert(kNoDlp.mode == DlpGameMode::None && !kNoDlp.console_seed && kNoDlp.max_players == kDlpTitlePlayers,
               "a game with no Download Play column keeps the real Download Play services");
+static_assert(kNoRules.status_yield_ns == 0, "a game with no row has GetConnectionStatus answered at once (1.1.5, issue 14)");
+static_assert(offsetof(Rules, status_yield_ns) + sizeof(u32) == sizeof(Rules),
+              "status_yield_ns is the last field of Rules: the rows written by position never reach it; a rule added later goes above it (1.1.5, issue 14)");
 
 } // namespace title_rules
 } // namespace azl

@@ -19,7 +19,8 @@
 // for up to ~0.6 s while it sends a block and 1-4 s while it re-makes the room, so keep it out of the UI thread).
 // dlph_get_stats, dlph_history, dlph_request_kick and dlph_set_gap_us can be called from ANY thread (the UI thread):
 // the stats are a snapshot published by the radio thread after every poll and every 16 fragments.
-// The caller owns udsInit/udsExit and must not hold another UDS network while the room is open (one network per console).
+// The caller owns udsInit/udsExit and must not hold another UDS network while the room is open (one network per console). When the system stops the
+// wireless, bringing it back is the caller's job too (cfg.radio_ready); without it the library only tries to make the room again.
 #ifndef DLPH_H
 #define DLPH_H
 #include <stdbool.h>
@@ -65,6 +66,9 @@ typedef struct {
                                 // So "full bandwidth" is not faster: the radio is the limit. Can be changed at any time with dlph_set_gap_us().
     void (*log)(const char *line, void *user);                // optional, developer lines (called from the radio thread)
     void (*event)(dlph_event ev, int arg, void *user);        // optional (called from the radio thread)
+    bool (*radio_ready)(void *user, uint32_t create_rc);      // optional (called from the radio thread). Asked before every new attempt at a room that is gone
+                                // (never at dlph_start): false = not now, the wireless is being brought back (a service the system stopped must be closed and
+                                // opened again by whoever owns it: udsExit / udsInit). create_rc is the result of the attempt that failed, 0 when there is none.
     void *user;
 } dlph_cfg;
 

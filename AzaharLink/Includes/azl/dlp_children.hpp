@@ -263,8 +263,8 @@ inline Verdict VerdictFor(const Table* t, u64 child_tid, u32 ann_transfer, u32 a
     }
     return Verdict::Ready;
 }
-/// Does the Download Play application join the host? Only when its child is Ready: anything else would download, and the child never travels
-/// through the room.
+/// Does the Download Play application join the host? Only when its child is Ready: anything else would download, and a console never receives
+/// a game through the room (1.1.5, D10: only an Azahar is sent one).
 constexpr bool MayJoin(Verdict v) {
     return v == Verdict::Ready;
 }

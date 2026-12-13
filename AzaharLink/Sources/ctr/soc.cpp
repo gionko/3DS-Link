@@ -366,6 +366,21 @@ bool EnterGuest() {
     Log("soc: the game initialised its own sockets first: the plugin is a guest in the game's context (its own soc:U session 0x%08lx, "
         "no InitializeSockets; SO_RCVBUF held to %d KB)",
         static_cast<unsigned long>(session), azl_enet_rcvbuf_bytes / 1024);
+    if (g_debug_level > 0) {
+        // (debug=1 only, a measure: the block reserved for socInit serves nothing while a guest. State 11 = soc:U still holds it, never free
+        // it; state 5 perm 3 = plain heap pages again, the least a release would need. The commit says what it takes from the game's budget.
+        // Nothing frees it: not without a console that has shown state 5 here.)
+        MemInfo block{};
+        PageInfo block_page;
+        svcQueryMemory(&block, &block_page, g_soc_buffer);
+        u32 limit = 0;
+        u32 used = 0;
+        ReadCommit(&limit, &used);
+        Log("soc: guest: the %lu KB block at 0x%08lx stays reserved and unused (state %lu perm %lu; commit %lu of %lu KB)",
+            static_cast<unsigned long>(g_soc_size / 1024), static_cast<unsigned long>(g_soc_buffer),
+            static_cast<unsigned long>(block.state), static_cast<unsigned long>(block.perm),
+            static_cast<unsigned long>(used / 1024), static_cast<unsigned long>(limit / 1024));
+    }
     return true;
 }
 

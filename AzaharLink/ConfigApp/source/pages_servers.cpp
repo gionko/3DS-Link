@@ -174,7 +174,11 @@ protected:
         case kPassword:
             input = room_.password;
             if (g.EditText("Password of the room (empty = none)", input, 64, true)) {
-                room_.password = input;
+                if (setup::PasswordKeptByIni(input)) {
+                    room_.password = input;
+                } else { // (AzaharLink.ini would give the plugin another password than the one the test uses)
+                    g.ShowToast("A password cannot start or end with a space: the game would not get it whole.", col::kOff, 6000);
+                }
             }
             break;
         case kTest:
@@ -336,8 +340,8 @@ private:
     bool public_in_use_ = false;
     bool from_lobbies_ = false; // Public lobbies was opened: the cursor goes back to its row when it closes
 
-    // The ini keeps the room 3DS Link joins (with its password); the list only remembers rooms.
-    void Select(const setup::Server server) { // (by value: the list is rearranged below)
+    // The ini keeps the room 3DS Link joins (with its password); the list only remembers rooms. True when the list was written to the card here.
+    bool Select(const setup::Server server) { // (by value: the list is rearranged below)
         g.cfg.host = server.host;
         g.cfg.port = server.port;
         g.cfg.password = server.password;
@@ -345,12 +349,17 @@ private:
         if (g.save_ok) {
             g.ShowToast("Room: " + gfx::Clean(server.Label()), col::kOn);
         }
-        if (g.servers.Use(server)) {
-            g.SaveServers();
-        }
+        const bool written = g.servers.Use(server) && g.SaveServers();
         list_.sel = 0; // the room is on top now: the cursor goes with it
         list_.follow = true;
         public_in_use_ = pages::RefreshPublicRoomName();
+        return written;
+    }
+
+    // The list of rooms changed in memory but servers.txt could not be written (SaveServers said why): the change lasts until the app closes.
+    // Said last, in the place of the toast that would say it is done.
+    static void NotWritten(const char* done) {
+        g.ShowToast(std::string(done) + " only until the app closes: the list of rooms could not be written.", col::kWarn, 6000);
     }
 
     void Use(std::size_t index) {
@@ -369,8 +378,11 @@ private:
                                            if (yes && index < g.servers.size()) {
                                                const std::string text = g.servers.entries()[index].Label();
                                                g.servers.Remove(index);
-                                               g.SaveServers();
-                                               g.ShowToast("Removed " + gfx::Clean(text), col::kText);
+                                               if (g.SaveServers()) {
+                                                   g.ShowToast("Removed " + gfx::Clean(text), col::kText);
+                                               } else {
+                                                   NotWritten("Removed");
+                                               }
                                            }
                                        }));
     }
@@ -413,7 +425,7 @@ private:
             g.ShowToast("10 rooms: remove one first (X)", col::kWarn, 4000);
             return;
         }
-        g.SaveServers();
+        const bool on_sd = g.SaveServers(); // (false: the room is in the list until the app closes; the rest goes on and it is said last)
         if (was_active) {
             g.cfg.host = room.host;
             g.cfg.port = room.port;
@@ -423,32 +435,50 @@ private:
         list_.sel = 0;
         list_.follow = true;
         if (!changed) {
-            g.ShowToast("Saved.", col::kOn);
+            if (on_sd) {
+                g.ShowToast("Saved.", col::kOn);
+            } else {
+                NotWritten("Saved");
+            }
             return;
         }
-        PushPage(pages::NewProbePage(room, [this, room, was_active](pages::ProbeOutcome outcome) {
+        PushPage(pages::NewProbePage(room, [this, room, was_active, on_sd](pages::ProbeOutcome outcome) {
             if (outcome == pages::ProbeOutcome::Reached) {
-                if (was_active) {
+                if (!was_active) {
+                    if (!Select(room) && !on_sd) {
+                        NotWritten("Saved");
+                    }
+                } else if (on_sd) {
                     g.ShowToast("Saved: the room answers.", col::kOn, 4000);
                 } else {
-                    Select(room);
+                    NotWritten("Saved");
                 }
             } else if (outcome == pages::ProbeOutcome::Failed || outcome == pages::ProbeOutcome::WrongPassword) {
                 if (was_active) {
-                    g.ShowToast("Saved, but the room could not be reached.", col::kWarn, 5000);
+                    if (on_sd) {
+                        g.ShowToast("Saved, but the room could not be reached.", col::kWarn, 5000);
+                    } else {
+                        NotWritten("Saved");
+                    }
                     return;
                 }
                 PushPage(pages::NewConfirmPage("Connection test failed",
                                                "Could not reach the room. Use it as the active room anyway?", "Yes, use it", "No",
-                                               [this, room](bool yes) {
+                                               [this, room, on_sd](bool yes) {
                                                    if (yes) {
-                                                       Select(room);
-                                                   } else {
+                                                       if (!Select(room) && !on_sd) {
+                                                           NotWritten("Saved");
+                                                       }
+                                                   } else if (on_sd) {
                                                        g.ShowToast("Saved, but not the active room.", col::kText, 4000);
+                                                   } else {
+                                                       NotWritten("Saved");
                                                    }
                                                }));
-            } else {
+            } else if (on_sd) {
                 g.ShowToast("Test cancelled: the room is saved.", col::kText, 4000);
+            } else {
+                NotWritten("Saved");
             }
         }));
     }

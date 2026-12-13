@@ -30,11 +30,35 @@
 //       I5b the app stays listed: it leaves 3 s after the child began to try. The child is refused (a collision), keeps the console's MAC and
 //           name (never a room-assigned MAC, never the suffix), and is in at its first attempt after the app is gone; the host sees it back
 //
-//   dlp_real_room_probe <room-host> <room-port>
+//   I6  (1.1.5, analysis/dlp-invio-figlio-2026-12-04/PROGETTO.md, step 11) our host of Luigi's Mansion SENDS its child to the model of Azahar's
+//       client that asks for it, behind its own ENet member. The host is wired as the plugin wires it: its room client's thread pumps the adapter
+//       and the lobby after the engine's Tick (Plugin's tick callback -> DlpHub::Tick), so the fragments leave from the network thread; the feed is
+//       the plugin's, with a file in memory (a synthetic CIA of 3 MB: 2185 fragments, 13 blocks) and a thread of the plugin of the test's
+//       (Tests/dlp_child_feed_rig.hpp). The host's link goes through a gate that delays it and counts its datagrams by size. Three runs:
+//       the room's own round trip; a round trip of 100 ms (the window holds the sender - the loopback of Docker cannot show it: at a round trip
+//       of 0 a sender without its window loses nothing); the host's network thread stopped 1.5 s after the Pump that passed 100 fragments
+//       (what that Pump queued goes stale in the room client's queue: the loss is seen at the block's end, the client stopped and ejected, the
+//       lobby goes on, nothing hangs). Each: the CIA the client installed is the child's bytes, the room client's queue dropped nothing (cap
+//       and stale), at most 16 fragments in flight (16 at 100 ms), every fragment once, in order, to the client only, one big datagram per
+//       fragment (the ENet fragment of about 1.4 KB) and its tail.
+//   I6t (only in the build with the plugin's ENet layer, Tests/enet3ds/build.sh: dlp_real_room_probe_3ds) the times: every datagram the HOST's
+//       network thread hands to the socket waits as long as a send of the console's soc service (3, 7, 12 ms; 2.4 ms small and 9.8 ms big, the
+//       console's medians), at a round trip of 0 and of 100 ms. One line "I6t,..." per run (I6's runs too) for the simulation of a session
+//       (analysis/dlp-invio-figlio-2026-12-04/sim).
+//
+//   dlp_real_room_probe <room-host> <room-port> [scene...]     (scenes: I6; I6t in the build with the plugin's ENet layer; none: I1-I6)
 //
 // A test that cannot get a player into the room says so and FAILS (a room that is not there proves nothing).
 #include <algorithm>
 #include <cstddef>
+#include <deque>
+
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 // (the rig's helpers for the dialect's players are not used here: no warning for each of them)
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -46,8 +70,10 @@
 #include "azl/link_policy.hpp"
 #include "azl/room_client.hpp"
 #include "azl/room_members.hpp"
+#include "azl/stats.hpp"  // (I6: the room client's queue drops, and the counts of the plugin's ENet layer; read only)
 #include "azl/title_rules.hpp"
 #include "ctr/text_search_guard.hpp"
+#include "dlp_child_feed_rig.hpp"  // (I6: the plugin's file and thread of the child's feed)
 #include "dlp_join.hpp"  // (I5: the app's Core, ConfigApp/source/dlp_join.cpp)
 
 // AwaitsChildOf as the plugin has it (the slice of plugin.cpp Tests/plugin_dlp_extract.py cuts: the H5 filter of OnRoomInfo)
@@ -59,8 +85,9 @@ namespace {
 }  // namespace ctr
 }  // namespace azl
 
-// ASan's count of the bytes allocated now (sanitizer/allocator_interface.h, which the image of the tests does not carry)
-extern "C" std::size_t __sanitizer_get_current_allocated_bytes();
+// ASan's count of the bytes allocated now (sanitizer/allocator_interface.h, which the image of the tests does not carry); weak: the build with
+// the plugin's ENet layer (Tests/enet3ds/build.sh) has no sanitizer, and runs I6 and I6t only
+extern "C" std::size_t __sanitizer_get_current_allocated_bytes() __attribute__((weak));
 
 extern "C" const char* __ubsan_default_options() {
     return "halt_on_error=1:print_stacktrace=1";
@@ -112,6 +139,9 @@ struct RoomConsole {
             p.transmitter_address = room.mac();
             g_rules.Inspect(p);
             Note(p, &sent1);
+            if (on_send) {
+                on_send(p);  // (I6: the frames of the child the host puts on the wire)
+            }
             room.SendWifiPacket(p);
         };
         transport.get_mac = [this] { return room.mac(); };
@@ -168,6 +198,7 @@ struct RoomConsole {
     std::atomic<UdsEngine*> target{nullptr};  // the engine the room's frames and ticks go to
     std::mutex m;
     std::vector<u32> sent1, got1;  // payload lengths of the frames of channel 1
+    std::function<void(const WifiPacket&)> on_send;  // every frame the engine sends, before the room client takes it (set before Join)
 };
 
 /// A console of Luigi's Mansion in the real room: the adapter of the real Download Play and the lobby on it.
@@ -1136,19 +1167,606 @@ static void TestI5(const std::string& host, u16 port) {
     RunI5(host, port, true);
 }
 
+// ---- I6 (1.1.5, analysis/dlp-invio-figlio-2026-12-04/PROGETTO.md, step 11): our host SENDS its child to the model of Azahar's client --------------
+static constexpr u64 kLuigiGame = 0x00040000001D1A00ULL;  // Luigi's Mansion (Europe): a game of the real Download Play, it sends its child
+static constexpr u64 kCiaAt = 0x3A40;                     // where the synthetic CIA starts in the image (as Tests/dlp_real_net_test.cpp; no meaning)
+static constexpr u32 kI6Transfer = 3u * 1024u * 1024u;    // 3 MB: 2185 fragments, 12 whole blocks and one of a fragment
+static constexpr u32 kStallMs = 1500;                     // the host's network thread stopped (the room client's queue keeps a frame 1000 ms)
+
+#ifdef AZL_E3DS
+// I6t: the time the console's soc service takes for a send, faked on the PC. Every datagram the HOST's network thread hands to the socket through the
+// plugin's layer (Sources/enet/enet_3ds.c: enet_socket_send -> sendto, which the link wraps) waits this long first: `small` below kSocSendBig bytes,
+// `big` from there (the two datagrams of a fragment). Nothing else waits: the bridge's network thread, the gate, the model.
+static std::atomic<u32> g_send_small_us{0}, g_send_big_us{0};
+static std::atomic<u64> g_host_sends{0}, g_host_big{0}, g_host_send_us{0};
+static thread_local bool t_host_net = false;
+extern "C" ssize_t __real_sendto(int fd, const void* buf, size_t len, int flags, const sockaddr* to, socklen_t tolen);
+extern "C" ssize_t __wrap_sendto(int fd, const void* buf, size_t len, int flags, const sockaddr* to, socklen_t tolen) {
+    if (!t_host_net) {
+        return __real_sendto(fd, buf, len, flags, to, tolen);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const u32 us = len >= kSocSendBig ? g_send_big_us.load() : g_send_small_us.load();
+    if (us != 0) {
+        std::this_thread::sleep_for(std::chrono::microseconds(us));
+    }
+    const ssize_t r = __real_sendto(fd, buf, len, flags, to, tolen);
+    ++g_host_sends;
+    g_host_big += len >= kSocSendBig ? 1u : 0u;
+    g_host_send_us += static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+    return r;
+}
+static constexpr const char* kBuild = "3ds";
+#else
+static constexpr const char* kBuild = "pc";
+#endif
+
+/// A UDP forwarder between the host's room client and the room (Tests/room_integration.cpp's UdpGate, with a delay): every datagram waits
+/// `one_way_ms` in its direction - a far room, a round trip of 2 x one_way_ms, which the loopback of Docker never is. The datagrams the host sends are
+/// counted, those of kSocSendBig bytes or more apart (the first of the two of a fragment: soc_send_big counts them the same way on the console).
+class DelayGate {
+public:
+    struct Count {
+        u64 big = 0, small = 0;
+    };
+    DelayGate(const std::string& server_host, u16 server_port, u32 one_way_ms) : delay_us_(static_cast<u64>(one_way_ms) * 1000u) {
+        addrinfo hints{};
+        addrinfo* found = nullptr;
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_DGRAM;
+        if (getaddrinfo(server_host.c_str(), std::to_string(server_port).c_str(), &hints, &found) != 0 || found == nullptr) {
+            return;
+        }
+        std::memcpy(&server_, found->ai_addr, sizeof(server_));
+        freeaddrinfo(found);
+        in_ = socket(AF_INET, SOCK_DGRAM, 0);
+        out_ = socket(AF_INET, SOCK_DGRAM, 0);
+        sockaddr_in local{};
+        local.sin_family = AF_INET;
+        local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (in_ < 0 || out_ < 0 || bind(in_, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0) {
+            return;
+        }
+        const int ring = 1 << 20;  // (a burst of the host or of the room waits in the gate's queue, not lost in the kernel's ring)
+        setsockopt(in_, SOL_SOCKET, SO_RCVBUF, &ring, sizeof(ring));
+        setsockopt(out_, SOL_SOCKET, SO_RCVBUF, &ring, sizeof(ring));
+        socklen_t length = sizeof(local);
+        getsockname(in_, reinterpret_cast<sockaddr*>(&local), &length);
+        port_ = ntohs(local.sin_port);
+        thread_ = std::thread([this] { Loop(); });
+    }
+    ~DelayGate() {
+        stop_ = true;
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+        if (in_ >= 0) {
+            close(in_);
+        }
+        if (out_ >= 0) {
+            close(out_);
+        }
+    }
+    /// The port the host's room client connects to, on 127.0.0.1; 0 if the gate could not be made.
+    u16 port() const {
+        return port_;
+    }
+    /// The datagrams the host sent so far.
+    Count up() const {
+        Count c;
+        c.big = big_.load();
+        c.small = small_.load();
+        return c;
+    }
+
+private:
+    struct Held {
+        u64 due_us;
+        std::vector<u8> bytes;
+    };
+    static u64 NowUs() {
+        return static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+    void Loop() {
+        std::vector<u8> buffer(4096);
+        std::deque<Held> up, down;  // (one delay for every datagram: each direction keeps its order)
+        while (!stop_.load()) {
+            u64 now = NowUs();
+            while (!up.empty() && up.front().due_us <= now) {
+                sendto(out_, up.front().bytes.data(), up.front().bytes.size(), 0, reinterpret_cast<const sockaddr*>(&server_), sizeof(server_));
+                up.pop_front();
+            }
+            while (!down.empty() && down.front().due_us <= now) {
+                sendto(in_, down.front().bytes.data(), down.front().bytes.size(), 0, reinterpret_cast<const sockaddr*>(&client_), sizeof(client_));
+                down.pop_front();
+            }
+            u64 next = now + 5000;
+            if (!up.empty() && up.front().due_us < next) {
+                next = up.front().due_us;
+            }
+            if (!down.empty() && down.front().due_us < next) {
+                next = down.front().due_us;
+            }
+            pollfd fds[2] = {{in_, POLLIN, 0}, {out_, POLLIN, 0}};
+            if (poll(fds, 2, static_cast<int>((next - now + 999) / 1000)) <= 0) {
+                continue;
+            }
+            now = NowUs();
+            if ((fds[0].revents & POLLIN) != 0) {
+                for (;;) {
+                    sockaddr_in from{};
+                    socklen_t length = sizeof(from);
+                    const ssize_t n = recvfrom(in_, buffer.data(), buffer.size(), MSG_DONTWAIT, reinterpret_cast<sockaddr*>(&from), &length);
+                    if (n <= 0) {
+                        break;
+                    }
+                    client_ = from;  // (the room answers only after the host spoke: the address is known before anything goes down)
+                    ++(n >= static_cast<ssize_t>(kSocSendBig) ? big_ : small_);
+                    up.push_back(Held{now + delay_us_, std::vector<u8>(buffer.begin(), buffer.begin() + n)});
+                }
+            }
+            if ((fds[1].revents & POLLIN) != 0) {
+                for (;;) {
+                    const ssize_t n = recvfrom(out_, buffer.data(), buffer.size(), MSG_DONTWAIT, nullptr, nullptr);
+                    if (n <= 0) {
+                        break;
+                    }
+                    down.push_back(Held{now + delay_us_, std::vector<u8>(buffer.begin(), buffer.begin() + n)});
+                }
+            }
+        }
+    }
+
+    const u64 delay_us_;
+    int in_ = -1, out_ = -1;
+    u16 port_ = 0;
+    sockaddr_in server_{};
+    sockaddr_in client_{};
+    std::atomic<u64> big_{0}, small_{0};
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+};
+
+/// I6's host: Luigi's console wired as the plugin wires it. Its room client's thread runs, in its Tick, the engine's Tick and then the adapter's and the
+/// lobby's Pump under the mutex that the test's commands (the game's) take too: Plugin's tick callback -> DlpHub::Tick. The fragments of the child go
+/// from the network thread into the room client's queue, as on the console. `stall_at` (set before Join): after the Pump that passed that many
+/// fragments the thread stops kStallMs, once.
+struct SendHost {
+    SendHost(const std::string& host, u16 port, const char* nick, dlp_real::ChildFeed* f)
+        : con(host, port, nick), net(con.engine.get()), lobby(&net, Player::Cfg(kLuigiLow, 1, nick)), feed(f) {
+        net.SetIdentity(Me(0xF001u, nick));
+        con.room.SetTickCallback([this](u64 now_ms) { Tick(now_ms); });
+    }
+    ~SendHost() {
+        con.room.Stop();  // (its thread ends before the adapter and the lobby go)
+    }
+    void Tick(u64 now_ms) {
+#ifdef AZL_E3DS
+        t_host_net = true;  // (I6t: the sends of this thread are the console's)
+        // (and it is the network thread the layer's soc counters count: one per process, the last room client that started marks itself, and the
+        // bridge's starts after this one - on the console the host's is the only one)
+        platform::MarkNetThread();
+#endif
+        con.engine->Tick(now_ms);
+        u32 sent = 0;
+        {
+            std::lock_guard<std::mutex> l(m);
+            net.Pump();
+            lobby.Pump();
+            sent = feed->sent();
+        }
+        ++ticks;
+        if (stall_at != 0 && !stalled.load() && sent >= stall_at) {
+            stalled = true;
+            stalled_after = sent;
+            Sleep(kStallMs);  // (what the Pump just queued waits longer than the room client's queue keeps a frame)
+        }
+    }
+    /// `f` under the mutex of the network work; its result by value.
+    template <typename F>
+    auto Locked(F f) -> typename std::decay<decltype(f())>::type {
+        std::lock_guard<std::mutex> l(m);
+        return f();
+    }
+    Mac mac() {
+        return con.room.mac();
+    }
+    u32 ClientExt(u8 node) {  // (under the mutex)
+        u32 w = 0;
+        return lobby.ServerClientState(node, &w) == 0 ? (w >> 24) : 0xFFu;
+    }
+    RoomConsole con;
+    RealDlpNet net;
+    DlpLobby lobby;
+    dlp_real::ChildFeed* const feed;
+    std::mutex m;
+    u32 stall_at = 0;
+    std::atomic<bool> stalled{false};
+    std::atomic<u32> stalled_after{0};
+    std::atomic<u64> ticks{0};
+};
+
+/// What the host put on the wire of the session (channel 2): every fragment, in order, with its destination node; whether each one is the child's bytes
+/// at its place with the length of its place, whether one went to everybody, a StartDistribution or a probe of a low label after the first one
+/// (Tests/dlp_real_net_test.cpp's FragmentsOn, on the frames the host's engine hands to its room client).
+struct ChildWire {
+    ChildWire(const std::vector<u8>& c, u32 t) : child(c), transfer(t) {}
+    void Note(const WifiPacket& w) {
+        u8 ch = 0;
+        std::vector<u8> p;
+        SecureDataHeader h;
+        if (!Payload(w, &ch, &p) || ch != RealDlpNet::kChannelDialogue || p.size() < dlp_real::kHeaderBytes || !ParseSecureDataHeader(w.data, &h)) {
+            return;
+        }
+        std::lock_guard<std::mutex> l(mu);
+        if (p[0] == 3) {
+            a3_after_data += data ? 1u : 0u;
+        } else if (p[0] == 5) {
+            ++probes;
+            labels_low += data && p[0x0D] < dlp_real::kFirstLabel ? 1u : 0u;
+        }
+        if (p[0] != 4) {
+            return;
+        }
+        last_ms = platform::NowMs();
+        if (!data) {
+            data = true;
+            first_ms = last_ms;
+        }
+        broadcast += AzaharDlpClient::IsBroadcastFragment(w) ? 1u : 0u;
+        if (p.size() < dlp_real::kDataHeaderBytes) {
+            shaped = false;
+            return;
+        }
+        const u32 idx = LoadBE16(&p[0x18]), n = LoadBE16(&p[0x1A]);
+        const u32 f = LoadBE32(&p[0x14]) * dlp_real::kBlockFragments + idx;
+        sent.push_back({h.dest_node_id, f});
+        shaped = shaped && idx < dlp_real::kBlockFragments && n != 0 && n == dlp_real::FragmentLength(f, transfer) &&
+                 p.size() == dlp_real::kDataHeaderBytes + n && static_cast<u64>(f) * dlp_real::kFragmentBytes + n <= child.size() &&
+                 std::memcmp(p.data() + dlp_real::kDataHeaderBytes, child.data() + static_cast<std::size_t>(f) * dlp_real::kFragmentBytes, n) == 0;
+    }
+    const std::vector<u8>& child;
+    const u32 transfer;
+    std::mutex mu;
+    std::vector<std::pair<u16, u32>> sent;  // (destination node, fragment)
+    bool data = false, shaped = true;
+    u32 a3_after_data = 0, probes = 0, labels_low = 0, broadcast = 0;
+    u64 first_ms = 0, last_ms = 0;
+};
+
+struct I6Run {
+    const char* tag;   // the run's name in the line of figures
+    const char* what;
+    u32 one_way_ms;    // the gate's delay in each direction (the round trip is twice that)
+    u32 stall_at;      // 0, or: the host's network thread stops kStallMs after the Pump that passed this many fragments
+    u32 small_us;      // I6t: the fake time of a send of the host's network thread, below kSocSendBig bytes ...
+    u32 big_us;        // ... and from there (the build with the plugin's ENet layer only)
+};
+
+static u32 g_i6_runs = 0;  // (each run's members have names of their own: the room may list those of the run before for a moment)
+
+static void RunI6(const std::string& host, u16 port, const I6Run& k) {
+    using Feed = dlp_real::ChildFeed;
+    const u32 transfer = kI6Transfer, total = dlp_real::FragmentsFor(transfer);
+    const u32 blocks = (total + dlp_real::kBlockFragments - 1) / dlp_real::kBlockFragments;
+    const bool stall = k.stall_at != 0;
+    const int failures_before = g_failures;
+    std::printf("I6 %s: %s (%u bytes, %u fragments, %u blocks; round trip %u ms through the gate; sends of the host %u/%u us)\n", k.tag, k.what, transfer,
+                total, blocks, 2 * k.one_way_ms, k.small_us, k.big_us);
+    g_rules.Reset();
+    const u32 run = ++g_i6_runs;
+    const std::string host_nick = "SendH" + std::to_string(run), model_nick = "AzahM" + std::to_string(run);
+    // the plugin's side: the child (synthetic) in an image of the RomFS, the source published, the title of the announcement, the plugin's thread
+    const std::vector<u8> child = SyntheticChild(transfer + 0x2020u, 0x1600u + run);
+    FakeChildFile file(child, kCiaAt);
+    Feed feed;
+    feed.Publish(ChildSource(kLuigiGame, kCiaAt, transfer, kLuigiLow));
+    const std::unique_ptr<dlp_real::TitleBlock> title = ChildTitle(kLuigiLow, transfer);
+    FeedServer server(feed, file.file());  // (it goes after the host's network thread ended: the members below are destroyed first)
+    DelayGate gate(host, port, k.one_way_ms);
+    CHECK(gate.port() != 0);
+    if (gate.port() == 0) {
+        return;
+    }
+    ChildWire wire(child, transfer);
+    SendHost h("127.0.0.1", gate.port(), host_nick.c_str(), &feed);
+    h.net.SetTitleBlock(title.get());
+    h.net.SetChildFeed(&feed);
+    h.con.on_send = [&wire](const WifiPacket& w) { wire.Note(w); };
+    h.stall_at = k.stall_at;
+    // the model's radio: an ENet member of the real room; its own console sits alone in an in-memory room and its frames are forwarded (as I2)
+    RoomConsole bridge(host, port, model_nick.c_str());
+    const bool both_in = h.con.Join() && bridge.Join();
+    if (!both_in) {
+        std::fprintf(stderr, "  (cannot continue without both players in the room)\n");
+    }
+    CHECK(both_in);
+    if (!both_in) {
+        return;
+    }
+    MockRoom mock;
+    const Mac model_mac = bridge.room.mac();
+    std::unique_ptr<AzaharDlpClient> m(new AzaharDlpClient(mock, 2, "Azahar", 11, &model_mac));
+    m->want_content = true;
+    m->con.sniff = [&bridge](const WifiPacket& p) {
+        WifiPacket copy = p;
+        bridge.room.SendWifiPacket(copy);
+    };
+    bridge.target = &m->e();
+    struct Unhook {  // (the bridge's thread ends before the model goes, whichever way the run ends)
+        RoomConsole& b;
+        std::unique_ptr<AzaharDlpClient>& model;
+        ~Unhook() {
+            b.room.Stop();
+            b.target = nullptr;
+            model.reset();
+        }
+    } unhook{bridge, m};
+    // the model reads the announcement (its probe keeps the title) and joins; the game accepts it (Luigi's Mansion: by hand)
+    CHECK_EQ(h.Locked([&] { return h.lobby.ServerInitialize(1, 0, nullptr); }), 0u);
+    CHECK_EQ(h.Locked([&] { return h.lobby.ServerStartAccepting(true, 6); }), 0u);
+    CHECK(WaitFor(4000, [&] { return m->Heard(h.mac()); }));
+    const AzaharDlpClient::Probe pr = m->ProbeHost(h.mac());
+    CHECK(pr.all);
+    CHECK_EQ(pr.transfer_size, transfer);  // (what the client counts its fragments from)
+    CHECK(WaitFor(2000, [&] { return h.con.engine->SpectatorCount() == 0; }));  // (no announcement while the child travels: nobody reads it)
+    const bool joined = m->StartSession(h.mac());
+    CHECK(joined);
+    CHECK(WaitFor(4000, [&] { return h.Locked([&] { return h.net.PeerState(2); }) == RealDlpNet::kAuthed; }));
+    CHECK_EQ(h.Locked([&] { return h.lobby.ServerAcceptClient(2); }), 0u);
+    // the counts before the first fragment: the room client's queue, the host's datagrams, the plugin's ENet layer
+    const u32 cap0 = g_stats.tx_cap_drops, stale0 = g_stats.tx_stale_drops;
+    const DelayGate::Count up0 = gate.up();
+    const u64 ticks0 = h.ticks.load();
+#ifdef AZL_E3DS
+    const u64 soc_big0 = g_stats.soc_send_big, sends0 = g_host_sends.load(), hbig0 = g_host_big.load(), send_us0 = g_host_send_us.load();
+    const u32 recv0 = g_stats.soc_calls[0], empty0 = g_stats.soc_calls[1], polls0 = g_stats.soc_calls[3];  // (the host's soc calls: recv with data, empty, poll)
+    g_send_small_us = k.small_us;
+    g_send_big_us = k.big_us;
+#endif
+    CHECK_EQ(h.Locked([&] { return h.lobby.ServerStartDistribution(); }), 0u);
+    const u64 t_sd = platform::NowMs();
+    // while it downloads: the lobby in 6, the client listed as starting (6), the adapter says it sends to it
+    bool held = true, seen_sending = false;
+    const u32 limit_ms = 60000u + static_cast<u32>(static_cast<u64>(total) * (k.small_us + k.big_us) * 2u / 1000u);
+    const bool ended = WaitFor(limit_ms, [&] {
+        return h.Locked([&] {
+            const bool over = m->installed() || feed.counters().stopped != 0;
+            if (!over) {
+                held = held && h.lobby.server_state() == kSrvDistributing && h.ClientExt(2) == kPeerStarting;
+                seen_sending = seen_sending || (h.net.Downloading() == 0x01 && h.net.PeerState(2) == RealDlpNet::kSending);
+            }
+            return over;
+        });
+    });
+    const u32 took = static_cast<u32>(platform::NowMs() - t_sd);
+    const u64 ticks = h.ticks.load() - ticks0;
+    CHECK(ended);
+    Sleep(300);  // (the datagrams of the last fragments reach the gate: the counts below meet)
+    const DelayGate::Count up1 = gate.up();
+    const u64 big = up1.big - up0.big, small = up1.small - up0.small;
+    const u32 cap = g_stats.tx_cap_drops - cap0, stale_drops = g_stats.tx_stale_drops - stale0;
+    u64 host_sends = 0, host_big = 0, host_send_ms = 0, soc_big = 0;
+    u32 soc_recv = 0, soc_empty = 0, soc_polls = 0;
+#ifdef AZL_E3DS
+    g_send_small_us = 0;
+    g_send_big_us = 0;
+    host_sends = g_host_sends.load() - sends0;
+    host_big = g_host_big.load() - hbig0;
+    host_send_ms = (g_host_send_us.load() - send_us0) / 1000u;
+    soc_big = g_stats.soc_send_big - soc_big0;
+    soc_recv = g_stats.soc_calls[0] - recv0;
+    soc_empty = g_stats.soc_calls[1] - empty0;
+    soc_polls = g_stats.soc_calls[3] - polls0;
+#endif
+    u8 pass[9];
+    Pass(1, pass);
+    if (!stall) {
+        CHECK(m->installed());
+        CHECK(held);
+        CHECK(seen_sending);
+        // then START_ACK (the client 7), 8, the passphrase, 9
+        CHECK(WaitFor(3000, [&] { return h.Locked([&] { return h.lobby.server_state(); }) == kSrvPassphrase; }));
+        CHECK_EQ(h.Locked([&] { return h.ClientExt(2); }), static_cast<u32>(kPeerDistributed));
+        CHECK_EQ(h.Locked([&] { return h.net.Downloading(); }), 0u);
+        CHECK_EQ(h.Locked([&] { return h.lobby.ServerSendPassphrase(pass); }), 0u);
+        CHECK(WaitFor(4000, [&] { return h.Locked([&] { return h.lobby.server_state(); }) == kSrvComplete; }));
+        CHECK(WaitFor(2000, [&] { return m->state() == AzaharDlpClient::kComplete; }));
+        CHECK(m->passphrase() == std::vector<u8>(pass, pass + 9));
+        // the CIA the client installed is the child's first transfer_size bytes, byte for byte
+        const std::vector<u8> got = m->cia();
+        CHECK_EQ(got.size(), static_cast<std::size_t>(transfer));
+        CHECK(got.size() == transfer && std::equal(got.begin(), got.end(), child.begin()));
+        CHECK(m->install_ok());
+        CHECK(!m->install_mismatch);
+        CHECK(!m->no_title_info);
+        CHECK_EQ(m->frags_duplicate.load() + m->frags_extra.load() + m->frags_broadcast.load() + m->frags_bad_size.load() + m->frags_block_mismatch.load(), 0u);
+        CHECK_EQ(m->dist_restarts.load(), 0u);
+        const AzaharDlpClient::LastAck ack = m->last_ack();
+        CHECK(ack.taken && ack.finished && !ack.needs && ack.label >= dlp_real::kFirstLabel);
+    }
+    // the wire: every fragment once, in order, to the client only, each the child's bytes at its place; no StartDistribution after the first one
+    std::vector<std::pair<u16, u32>> sent;
+    bool shaped = false;
+    u32 broadcast = 0, a3_after_data = 0, labels_low = 0, probes_on_wire = 0;
+    u64 first_ms = 0, last_ms = 0;
+    {
+        std::lock_guard<std::mutex> l(wire.mu);
+        sent = wire.sent;
+        shaped = wire.shaped;
+        broadcast = wire.broadcast;
+        a3_after_data = wire.a3_after_data;
+        labels_low = wire.labels_low;
+        probes_on_wire = wire.probes;
+        first_ms = wire.first_ms > t_sd ? wire.first_ms - t_sd : 0;
+        last_ms = wire.last_ms > t_sd ? wire.last_ms - t_sd : 0;
+    }
+    bool in_order = true, to_client = true;
+    u32 past_block = 0;
+    for (u32 i = 0; i < sent.size(); ++i) {
+        in_order = in_order && sent[i].second == i;
+        to_client = to_client && sent[i].first == 2;
+        past_block += sent[i].second >= dlp_real::kBlockFragments ? 1u : 0u;
+    }
+    CHECK(in_order);
+    CHECK(to_client);
+    CHECK(shaped);
+    CHECK_EQ(broadcast, 0u);  // (unicast only: a fragment to everybody would reach every member of the room)
+    CHECK_EQ(a3_after_data, 0u);
+    CHECK_EQ(labels_low, 0u);
+    // the feed: the window, the file read once and only up to transfer_size, everything given back
+    const Feed::Counters c = h.Locked([&] { return feed.counters(); });
+    CHECK(c.in_flight_max <= dlp_real::kSendWindow);
+    if (2u * k.one_way_ms * 1000u > dlp_real::kSendWindow * (k.small_us + k.big_us)) {
+        CHECK_EQ(c.in_flight_max, dlp_real::kSendWindow);  // (the round trip of a far room: the window holds the sender)
+    }  // (when sending a window's worth takes longer than the round trip, the sends hold it: the window is not reached)
+    CHECK_EQ(file.opens.load(), 1);
+    CHECK(file.furthest.load() <= kCiaAt + transfer);  // nothing read past transfer_size
+    CHECK(WaitFor(1000, [&] { return feed.phase() == Feed::kIdle; }));
+    CHECK(file.Balanced());
+    std::vector<Feed::Note> notes;
+    std::string events;
+    {
+        static const char* const kEvent[] = {"None", "Start", "End", "Stop", "Refuse"};
+        Feed::Note n;
+        while (feed.TakeNote(&n)) {  // (the plugin's thread takes them: here the test)
+            events += (events.empty() ? "" : " ") + std::string(kEvent[static_cast<u8>(n.event) < 5 ? static_cast<u8>(n.event) : 0]);
+            notes.push_back(n);
+        }
+    }
+    // the adapter: nobody ejected for the content, no H3 guest
+    CHECK_EQ(h.Locked([&] { return h.net.counters().content; }), 0u);
+    CHECK_EQ(h.Locked([&] { return h.net.counters().bad; }), 0u);
+    Mac guest = {};
+    CHECK(!h.Locked([&] { return h.net.TakeContentGuest(&guest); }));
+    if (!stall) {
+        CHECK_EQ(static_cast<u32>(sent.size()), total);
+        CHECK_EQ(c.fragments, total);
+        CHECK_EQ(feed.taken(), total);
+        CHECK_EQ(file.furthest.load(), kCiaAt + transfer);
+        CHECK_EQ(events, std::string("Start End"));
+        CHECK(notes.size() == 2 && notes[0].mac == m->mac() && notes[0].total == total && notes[1].fragments == total);
+        // the room client's queue dropped nothing: neither for its caps (the ENet backlog over 64 KB) nor for age
+        CHECK_EQ(cap, 0u);
+        CHECK_EQ(stale_drops, 0u);
+        // one big datagram per whole fragment (ENet's fragment of the frame of 1.5 KB, about 1.4 KB) and its tail: two per fragment; the last
+        // fragment, short (768 bytes of 1440), goes whole in one small datagram
+        const u32 whole = transfer / dlp_real::kFragmentBytes;
+        CHECK(big >= whole && big <= total + total / 20);  // (ENet's resends: a few in a hundred with slow sends, whose time counts in the round trip)
+        CHECK(small >= total);
+#ifdef AZL_E3DS
+        CHECK_EQ(host_big, big);  // (the host's network thread handed them to the socket: the gate saw each one)
+        CHECK_EQ(soc_big, host_big);  // (and the plugin's layer counted them as the console counts them: the bridge sends no big one)
+#endif
+    } else {
+        // the host's network thread stopped 1.5 s: what its Pump had queued went stale, the client's count went on without it, the probe at the
+        // block's end saw it (D6): the send stopped, the client ejected, nothing of the next block sent; the lobby goes on without it
+        CHECK(h.stalled.load());
+        CHECK(!m->installed());
+        CHECK_EQ(events, std::string("Start Stop"));
+        CHECK(notes.size() == 2 && notes[1].cause == Feed::Cause::Lost && notes[1].mac == m->mac());
+        CHECK_EQ(past_block, 0u);  // (seen at the block's end: nothing of the next block went)
+        const u32 units = m->units(), lost = dlp_real::kBlockFragments - units;
+        CHECK(units < dlp_real::kBlockFragments && lost <= dlp_real::kSendPerPump);
+        CHECK(stale_drops >= lost);  // (the room client's queue threw them away: the stall was longer than it keeps a frame)
+        CHECK_EQ(cap, 0u);
+        CHECK(WaitFor(2000, [&] { return m->e().status() != NetworkStatus::ConnectedAsClient; }));  // (stopped: ejected)
+        CHECK(WaitFor(3000, [&] { return h.Locked([&] { return h.lobby.server_state(); }) == kSrvPassphrase; }));
+        CHECK_EQ(h.Locked([&] { return h.lobby.ServerSendPassphrase(pass); }), 0u);
+        CHECK(WaitFor(4000, [&] { return h.Locked([&] { return h.lobby.server_state(); }) == kSrvComplete; }));
+        std::printf("   stopped at the block's end after %u ms: %u fragments sent, %u lost in the queue (stale drops +%u), the stall after %u\n", took,
+                    static_cast<u32>(sent.size()), lost, stale_drops, h.stalled_after.load());
+    }
+    CHECK_EQ(h.Locked([&] { return h.net.Downloading(); }), 0u);
+    CHECK(h.con.room.joined());  // (no hang: the host's network thread is alive and in the room)
+    h.Locked([&] { return h.lobby.ServerFinalize(); });
+    m->StopSession();
+    for (const std::string& s : m->violations()) {
+        std::printf("   model violation: %s\n", s.c_str());
+    }
+    CHECK(m->violations().empty());
+    CHECK(!m->session_broken);
+    if (!stall) {
+        const double kbs = took != 0 ? static_cast<double>(transfer) / 1024.0 / (took / 1000.0) : 0.0;
+        std::printf("   installed after %u ms (first fragment at %llu ms): %.0f KB/s, %u probes on the wire (%u asked again), at most %u in flight; datagrams of the "
+                    "host: %llu big, %llu small; queue drops +%u cap +%u stale\n",
+                    took, static_cast<unsigned long long>(first_ms), kbs, probes_on_wire, c.asked_again, c.in_flight_max, static_cast<unsigned long long>(big),
+                    static_cast<unsigned long long>(small), cap, stale_drops);
+    }
+    // the line of figures for the simulation of a session (analysis/dlp-invio-figlio-2026-12-04/sim): the columns of TestI6's header
+    std::printf("I6t,%s,%s,%u,%u,%u,%u,%u,%u,%u,%llu,%llu,%llu,%llu,%llu,%u,%u,%u,%u,%llu,%llu,%llu,%llu,%u,%u,%u,%u,%u,%d\n", kBuild, k.tag, k.small_us, k.big_us,
+                2 * k.one_way_ms, transfer, total, blocks, took, static_cast<unsigned long long>(first_ms), static_cast<unsigned long long>(last_ms),
+                static_cast<unsigned long long>(big), static_cast<unsigned long long>(small), static_cast<unsigned long long>(ticks), c.in_flight_max, c.probes,
+                c.asked_again, c.stale, static_cast<unsigned long long>(host_sends), static_cast<unsigned long long>(host_big),
+                static_cast<unsigned long long>(host_send_ms), static_cast<unsigned long long>(soc_big), cap, stale_drops, soc_recv, soc_empty, soc_polls,
+                g_failures == failures_before ? 1 : 0);
+    CHECK_RULES();
+}
+
+static void TestI6(const std::string& host, u16 port) {
+    std::printf("I6: our host sends its child to the model of Azahar's client over the real room (%s build)\n", kBuild);
+    std::printf("I6t,build,run,small_us,big_us,rtt_ms,transfer,fragments,blocks,took_ms,first_ms,last_ms,big,small,ticks,in_flight_max,probes,asked_again,"
+                "stale_answers,host_sends,host_big,host_send_ms,soc_big,cap_drops,stale_drops,soc_recv,soc_recv_empty,soc_polls,ok\n");
+    RunI6(host, port, {"base", "the room's own round trip", 0, 0, 0, 0});
+    RunI6(host, port, {"rtt100", "a round trip of 100 ms: the window holds the sender", 50, 0, 0, 0});
+    RunI6(host, port, {"stall", "the host's network thread stopped 1.5 s after 100 fragments", 0, 100, 0, 0});
+}
+
+#ifdef AZL_E3DS
+/// I6t: the times of a send with the console's soc service faked under the plugin's ENet layer, for the simulation of a session.
+static void TestI6t(const std::string& host, u16 port) {
+    std::printf("I6t: the times, every send of the host's network thread as slow as the console's\n");
+    static const I6Run kRuns[] = {
+        {"d3.7", "sends of 3.7 ms (a console's soc at rest)", 0, 0, 3700, 3700},
+        {"d7", "sends of 7 ms", 0, 0, 7000, 7000},
+        {"d12", "sends of 12 ms (a console's soc under load)", 0, 0, 12000, 12000},
+        {"d3.7r100", "sends of 3.7 ms, a round trip of 100 ms", 50, 0, 3700, 3700},
+        {"d12r100", "sends of 12 ms, a round trip of 100 ms", 50, 0, 12000, 12000},
+        {"d3.7r300", "sends of 3.7 ms, a round trip of 300 ms", 150, 0, 3700, 3700},
+        {"console", "the console's sends (2.4 ms small, 9.8 ms big), a round trip of 100 ms", 50, 0, 2400, 9800},
+    };
+    for (const I6Run& k : kRuns) {
+        RunI6(host, port, k);
+    }
+}
+#endif
+
+/// Only the scenes named after the room (Tests/integration.sh runs the build with the plugin's ENet layer this way: I6 and I6t).
+static int Scenes(const std::string& host, u16 port, int n, char** names) {
+    for (int i = 0; i < n; ++i) {
+        const std::string s = names[i];
+        if (s == "I6") {
+            TestI6(host, port);
+#ifdef AZL_E3DS
+        } else if (s == "I6t") {
+            TestI6t(host, port);
+#endif
+        } else {
+            std::fprintf(stderr, "unknown scene '%s' (I6; I6t in the build with the plugin's ENet layer, Tests/enet3ds/build.sh)\n", names[i]);
+            return 2;
+        }
+    }
+    std::printf("%d checks, %d failures\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: %s <room-host> <room-port>\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <room-host> <room-port> [scene...]   (scenes: I6; I6t in the build with the plugin's ENet layer)\n", argv[0]);
         return 2;
     }
     const std::string host = argv[1];
     const u16 port = static_cast<u16>(std::atoi(argv[2]));
     std::printf("dlp_real_room_probe: the real Download Play over the real room (%s:%u)\n", host.c_str(), port);
+    if (argc > 3) {
+        return Scenes(host, port, argc - 3, argv + 3);
+    }
     TestI1(host, port);
     TestI2(host, port);
     TestI3(host, port);
     TestI4(host, port);
     TestI5(host, port);
+    TestI6(host, port);
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

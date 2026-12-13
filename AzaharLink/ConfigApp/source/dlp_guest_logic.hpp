@@ -5,8 +5,9 @@
 // not in boot9.bin, the app finds it in the boot.firm the console starts from, read only, and keeps it in RAM for the work alone).
 // The app takes both off, gives the exheader the id of the prepared title (azl::title_rules::PreparedOf of the game: the id of the PROCESS, which
 // Luma3DS and the plugin read) and the ticket, the TMD and the NCCH's 0x108/0x118 the id of AM (the build 2f, 2026-11-19: two ids, AmTitleFor of
-// dlp_guest_store.hpp - 00040001|low in the hidden form, so that HOME drops the title by its category; the prepared id itself in the old form), and
-// turns off the "visible in HOME" bit of the icon (the user's decision: a prepared child is never in HOME). Since the build 2e (2026-11-18) the NCCH
+// dlp_guest_store.hpp - since DPAPP-visible (2026-11-23) the same id, the prepared one: a normal application; 00040001|low in the M3c1 form of the builds
+// before), and, in the variant kMark, puts in the ExeFS's icon the SMDH of the visible child (dlp_guest_smdh.hpp: "[Child] <game>", the band CHILD) and
+// raises the title's version. (The builds before turned off the "visible in HOME" bit of the icon: the hidden child, variant kHide, tests only now.) Since the build 2e (2026-11-18) the NCCH
 // has the form makerom gives an application of the SD card (HeaderPatches). What it makes is, byte for byte, what the PC tools made and checked
 // (analysis/island-tour-2026-11-13: cia_apri.py, ncch_chiaro.py, componi_figlio.py; the form makerom: the variants V2 and V2vis of
 // analysis/piano-1.1.4-2026-11-15/home-figlio-2026-11-18/varianti; the form M3c1 of the build 2f: IT-M3c1.cia of
@@ -22,6 +23,7 @@
 #include <string>
 
 #include "aes_cbc.hpp"
+#include "dlp_guest_smdh.hpp"
 
 // TitleShare's primitives are C and their headers have no C++ guards. They are used as they are.
 extern "C" {
@@ -208,7 +210,7 @@ struct TicketFacts {
     u8 key_index;    // which common key
 };
 
-constexpr u32 kTicketKeyAt = 0x7F, kTicketTidAt = 0x9C, kTicketIndexAt = 0xB1;
+constexpr u32 kTicketKeyAt = 0x7F, kTicketTidAt = 0x9C, kTicketVersionAt = 0xA6, kTicketIndexAt = 0xB1;
 
 inline bool ReadTicket(const u8* t, std::size_t n, TicketFacts* out) {
     if (n < 4) {
@@ -630,12 +632,22 @@ struct Patch {
     u8 bytes[32];
 };
 
+/// (DPAPP-visible) a change of more than 32 bytes: `len` bytes at `data` (the caller's buffer, which outlives the list) put at `at` of the content - the
+/// SMDH of the visible child, 0x36C0 bytes. Applied BEFORE the small patches (a small patch over a region wins), and by ShaPatched like any other.
+struct Region {
+    u64 at;
+    u32 len;
+    const u8* data;
+};
+
 struct PatchList {
-    Patch p[16];
+    Patch p[24];
     u8 n = 0;
+    Region r[2];
+    u8 nr = 0;
     bool lost = false; // an Add refused (the list full, a length out of 1..32): the changes are not all there and nothing may be made of them
     bool Add(u64 at, const u8* bytes, u8 len) {
-        if (n >= 16 || len == 0 || len > 32) {
+        if (n >= 24 || len == 0 || len > 32) {
             lost = true;
             return false;
         }
@@ -645,10 +657,29 @@ struct PatchList {
         ++n;
         return true;
     }
+    bool AddRegion(u64 at, u32 len, const u8* data) {
+        if (nr >= 2 || len == 0 || data == nullptr) {
+            lost = true;
+            return false;
+        }
+        r[nr].at = at;
+        r[nr].len = len;
+        r[nr].data = data;
+        ++nr;
+        return true;
+    }
 };
 
 /// Writes the parts of the patches that fall in [off, off + len) (a patch may straddle two chunks).
 inline void ApplyPatches(const PatchList& list, u64 off, u8* buf, std::size_t len) {
+    for (u8 i = 0; i < list.nr; ++i) {
+        const Region& q = list.r[i];
+        const u64 a = off > q.at ? off : q.at;
+        const u64 b = (off + len) < (q.at + q.len) ? (off + len) : (q.at + q.len);
+        if (a < b) {
+            std::memcpy(buf + (a - off), q.data + (a - q.at), static_cast<std::size_t>(b - a));
+        }
+    }
     for (u8 i = 0; i < list.n; ++i) {
         const Patch& q = list.p[i];
         const u64 a = off > q.at ? off : q.at;
@@ -746,11 +777,125 @@ inline NcchWhy FindIcon(const u8 exefs_head[0x200], u64 exefs_at, u64 exefs_size
     return NcchWhy::NoIcon;
 }
 
+// ---- the banner of the top screen (DPAPP-visible-2) ------------------------------------------------------------------------------------
+
+/// The banner 3DS Link puts in the ExeFS of the child (the CBMD that bannertool makes of banner.png and jingle.wav: the small 3D model and the jingle HOME shows on its
+/// top screen when the title is picked): at most this many bytes (the app's own is 159,876).
+constexpr u32 kBannerMax = 0x80000;
+constexpr u32 kExefsAlign = 0x200;     // an ExeFS file starts at a multiple of this, and the ExeFS is a whole number of media units
+constexpr u32 kRomfsAlign = 0x1000;    // what makerom keeps the RomFS at: the banner's room is a multiple of it, so the RomFS stays where it was in its alignment
+
+enum class BannerState : u8 {
+    None,     ///< no banner was asked for (the tests of before; the console always asks)
+    Added,    ///< the banner is put in the ExeFS: the content grows by `delta`
+    Kept,     ///< the child has a "banner" of its own: it stays (nothing is inserted)
+    Skipped,  ///< asked for but it does not fit the child (no free entry, a layout that is not makerom's, a banner that is not a CBMD): the child has none
+};
+
+/// How a banner goes into a child: after the last byte of the ExeFS (`at`, in the content), `delta` bytes - the banner, zeros up to a whole number of kRomfsAlign
+/// units - and everything after them (the gap, the RomFS) moves by `delta`. The ExeFS gets one more entry (its header's first free slot: `slot`), its size grows
+/// by the banner's room in media units, the RomFS starts `delta` later, the content `delta` longer: the new values of the NCCH header are made here.
+struct BannerPlan {
+    BannerState state = BannerState::None;
+    u64 at = 0, delta = 0;
+    u32 slot = 0, rel_off = 0;          // the new entry: its place in the ExeFS header, its offset from the start of the ExeFS's data (0x200)
+    const u8* data = nullptr;
+    u32 size = 0;
+    u8 hash[32] = {};                   // SHA-256 of the banner's `size` bytes (the entry's hash in the ExeFS header)
+    u32 units_total = 0, units_exefs = 0, units_romfs = 0;  // the new 0x104, 0x1A4, 0x1B0 (media units)
+    bool has_romfs = false;
+};
+
+/// Looks at the plain NCCH header and the plain ExeFS header of the child and says whether, and where, the banner goes. Nothing is changed. A child whose ExeFS
+/// has no free entry, whose files do not end where the ExeFS does, or whose parts after the ExeFS are anything but one RomFS, does not get the banner (Skipped): it is a
+/// cosmetic and never a reason to refuse a child that works.
+inline void PlanBanner(const u8 ncch_head[0x200], const u8 exefs_head[0x200], const NcchPlan& plan, u64 content_size, const u8* banner, u32 banner_size, BannerPlan* out) {
+    BannerPlan bp;
+    *out = bp;
+    if (banner == nullptr || banner_size == 0) {
+        return;
+    }
+    bp.state = BannerState::Skipped;
+    if (banner_size > kBannerMax || std::memcmp(banner, "CBMD", 4) != 0 || plan.exefs_size < 0x200) {
+        *out = bp;
+        return;
+    }
+    int slot = -1;
+    u64 last_end = 0;
+    for (unsigned i = 0; i < 10; ++i) {
+        const u8* e = exefs_head + 16 * i;
+        if (std::memcmp(e, "banner\0\0", 8) == 0) {
+            bp.state = BannerState::Kept;
+            *out = bp;
+            return;
+        }
+        if (e[0] == 0) {
+            if (slot < 0) {
+                slot = static_cast<int>(i);
+            }
+            continue;
+        }
+        const u64 end = static_cast<u64>(LoadLe32(e + 8)) + ((static_cast<u64>(LoadLe32(e + 12)) + kExefsAlign - 1) & ~static_cast<u64>(kExefsAlign - 1));
+        last_end = end > last_end ? end : last_end;
+    }
+    const u64 data_size = plan.exefs_size - 0x200;
+    const u64 at = plan.exefs_at + plan.exefs_size;
+    // (the other parts of the NCCH - the plain region, the logo - lie before the ExeFS: only a RomFS after it moves, and one that does not start before the ExeFS ends)
+    const auto before = [&](u32 at_field, u32 size_field) {
+        return LoadLe32(ncch_head + size_field) == 0 || (static_cast<u64>(LoadLe32(ncch_head + at_field)) + LoadLe32(ncch_head + size_field)) * kMediaUnit <= plan.exefs_at;
+    };
+    if (slot < 0 || last_end > data_size || !before(0x190, 0x194) || !before(0x198, 0x19C) || (plan.romfs_size != 0 && plan.romfs_at < at)) {
+        *out = bp;
+        return;
+    }
+    const u64 room = (static_cast<u64>(banner_size) + kExefsAlign - 1) & ~static_cast<u64>(kExefsAlign - 1);
+    const u64 delta = (room + kRomfsAlign - 1) & ~static_cast<u64>(kRomfsAlign - 1);
+    if (content_size + delta > 0xFFFFFFFFull || data_size > 0xFFFFFFFFull) {
+        *out = bp;
+        return;
+    }
+    bp.state = BannerState::Added;
+    bp.at = at;
+    bp.delta = delta;
+    bp.slot = static_cast<u32>(slot);
+    bp.rel_off = static_cast<u32>(data_size);
+    bp.data = banner;
+    bp.size = banner_size;
+    sha256(banner, banner_size, bp.hash);
+    bp.units_total = static_cast<u32>((content_size + delta) / kMediaUnit);
+    bp.units_exefs = static_cast<u32>((plan.exefs_size + room) / kMediaUnit);
+    bp.has_romfs = plan.romfs_size != 0;
+    bp.units_romfs = bp.has_romfs ? static_cast<u32>((plan.romfs_at + delta) / kMediaUnit) : 0;
+    *out = bp;
+}
+
+/// The changes the banner makes in the headers (the ExeFS's new entry and its hash, the NCCH header's three sizes and places), added to `list` BEFORE the ExeFS header's
+/// hash at 0x1C0 is made. `exefs_at` is where the ExeFS starts in the content.
+inline void BannerPatches(const BannerPlan& bp, u64 exefs_at, PatchList* list) {
+    if (bp.state != BannerState::Added) {
+        return;
+    }
+    u8 entry[16] = {'b', 'a', 'n', 'n', 'e', 'r', 0, 0};
+    StoreLe32(entry + 8, bp.rel_off);
+    StoreLe32(entry + 12, bp.size);
+    list->Add(exefs_at + 16u * bp.slot, entry, 16);
+    list->Add(exefs_at + 0xC0 + (9u - bp.slot) * 32u, bp.hash, 32);
+    u8 w[4];
+    StoreLe32(w, bp.units_total);
+    list->Add(0x104, w, 4);
+    StoreLe32(w, bp.units_exefs);
+    list->Add(0x1A4, w, 4);
+    if (bp.has_romfs) {
+        StoreLe32(w, bp.units_romfs);
+        list->Add(0x1B0, w, 4);
+    }
+}
+
 /// The hidden child (componi_figlio.py nascondi): bit 0 of the icon's flags off, the icon's SHA-256 in the ExeFS header and the ExeFS's at 0x1C0
 /// made again. `hashed` is the plain ExeFS from its start, the `hashed_size` bytes 0x1C0 covers; `icon` the plain icon. Both are checked against
 /// the hashes they have before anything is changed: a child whose icon or hashes do not hold is not hidden (and is never installed visible).
-inline NcchWhy HidePatches(const u8 ncch_head[0x200], u64 exefs_at, const u8* hashed, std::size_t hashed_size, const IconPlace& icon_place, const u8* icon,
-                           PatchList* list, u32* flags_before) {
+/// The icon and the ExeFS hold the hashes they have, and the hash of the icon lies inside what 0x1C0 covers (before anything is changed).
+inline NcchWhy CheckIcon(const u8 ncch_head[0x200], u64 exefs_at, const u8* hashed, std::size_t hashed_size, const IconPlace& icon_place, const u8* icon) {
     if (hashed_size < 0x200 || icon_place.hash_at + 32 > exefs_at + hashed_size) {
         return NcchWhy::HashRegion;
     }
@@ -763,6 +908,42 @@ inline NcchWhy HidePatches(const u8 ncch_head[0x200], u64 exefs_at, const u8* ha
     if (std::memcmp(icon, "SMDH", 4) != 0 || std::memcmp(h, hashed + (icon_place.hash_at - exefs_at), 32) != 0) {
         return NcchWhy::IconHash;
     }
+    return NcchWhy::Ok;
+}
+
+/// (DPAPP-visible, the child the app makes now) The child HOME lists: the ExeFS's icon becomes `smdh_out` (smdh::BuildChild of the child's own: its
+/// sixteen names "[Child] <game>" with the long description, the visible bit of the flags ON, the band "CHILD" on both icons) as a region, and the icon's
+/// SHA-256 in the ExeFS header and the ExeFS's at 0x1C0 are made again. `smdh_out` is the caller's buffer (kSmdhSize bytes) and lives as long as the
+/// list does. Checked as HidePatches does, before anything is changed: a child whose icon or hashes do not hold is not made (never installed as it was).
+inline NcchWhy MarkPatches(const u8 ncch_head[0x200], u64 exefs_at, const u8* hashed, std::size_t hashed_size, const IconPlace& icon_place, const u8* icon,
+                           PatchList* list, u32* flags_before, u8* smdh_out, const BannerPlan* banner = nullptr) {
+    const NcchWhy checked = CheckIcon(ncch_head, exefs_at, hashed, hashed_size, icon_place, icon);
+    if (checked != NcchWhy::Ok) {
+        return checked;
+    }
+    if (!smdh::BuildChild(icon, smdh_out)) {
+        return NcchWhy::IconHash;
+    }
+    *flags_before = LoadLe32(icon + kSmdhFlagsAt);
+    list->AddRegion(icon_place.at, kSmdhSize, smdh_out);
+    u8 h[32];
+    ShaPatched(icon, icon_place.at, kSmdhSize, *list, h);
+    list->Add(icon_place.hash_at, h, 32);
+    if (banner != nullptr) {
+        BannerPatches(*banner, exefs_at, list);  // (DPAPP-visible-2: before the ExeFS header is hashed - the new entry and its hash are in what 0x1C0 covers)
+    }
+    ShaPatched(hashed, exefs_at, hashed_size, *list, h);
+    list->Add(0x1C0, h, 32);
+    return list->lost ? NcchWhy::Patches : NcchWhy::Ok;
+}
+
+inline NcchWhy HidePatches(const u8 ncch_head[0x200], u64 exefs_at, const u8* hashed, std::size_t hashed_size, const IconPlace& icon_place, const u8* icon,
+                           PatchList* list, u32* flags_before) {
+    const NcchWhy checked = CheckIcon(ncch_head, exefs_at, hashed, hashed_size, icon_place, icon);
+    if (checked != NcchWhy::Ok) {
+        return checked;
+    }
+    u8 h[32];
     const u32 before = LoadLe32(icon + kSmdhFlagsAt);
     *flags_before = before;
     u8 word[4];
@@ -781,9 +962,15 @@ inline NcchWhy HidePatches(const u8 ncch_head[0x200], u64 exefs_at, const u8* ha
 /// title by: the build 2f), the content's type without the title key (bit 0), its SHA-256 the new content's, the hash of the content records and
 /// the hash of the info records made again. The certificates and everything else stay as they are (the signatures no longer hold: Luma's patches
 /// let them through, as for every CIA of makerom).
-inline bool MakeFront(u8* front, const CiaLayout& lay, const TicketFacts& tik, const TmdFacts& tmd, u64 am_title, const u8 new_hash[32]) {
+inline bool MakeFront(u8* front, const CiaLayout& lay, const TicketFacts& tik, const TmdFacts& tmd, u64 am_title, const u8 new_hash[32],
+                      u16 version_add = 0, u64 content_add = 0) {
     if (tik.body + kTicketTidAt + 8 > lay.ticket || tmd.chunk_at + kTmdChunkBytes > lay.tmd) {
         return false;
+    }
+    if (version_add != 0 && (tik.body + kTicketVersionAt + 2 > lay.ticket || tmd.body + kTmdVersionAt + 2 > lay.tmd ||
+                             static_cast<u32>(tmd.version) + version_add > 0xFFFFu ||
+                             static_cast<u32>(LoadBe16(front + lay.ticket_at + tik.body + kTicketVersionAt)) + version_add > 0xFFFFu)) {
+        return false; // (DPAPP-visible: the version cannot be raised - no room, or the number would pass 0xFFFF: the caller says kErrVariant)
     }
     const auto zero = [front](u64 from, u64 to) {
         if (to > from) {
@@ -797,28 +984,47 @@ inline bool MakeFront(u8* front, const CiaLayout& lay, const TicketFacts& tik, c
     StoreBe64(front + lay.ticket_at + tik.body + kTicketTidAt, am_title);
     u8* t = front + lay.tmd_at;
     StoreBe64(t + tmd.body + kTmdTidAt, am_title);
+    if (version_add != 0) {
+        // (DPAPP-visible) the version of the title: higher by `version_add` in the TMD and in the ticket - HOME keeps what it drew of a title by its id AND
+        // version, so a child that takes the place of one the builds before made at the same id (black icon, nothing in HOME) is a new entry for it
+        StoreBe16(t + tmd.body + kTmdVersionAt, static_cast<u16>(tmd.version + version_add));
+        u8* tv = front + lay.ticket_at + tik.body + kTicketVersionAt;
+        StoreBe16(tv, static_cast<u16>(LoadBe16(tv) + version_add));
+    }
     StoreBe16(t + tmd.chunk_at + 6, static_cast<u16>(tmd.type & ~1u));
+    if (content_add != 0) {
+        // (DPAPP-visible-2) the content is longer by `content_add` (the banner put in the ExeFS): the CIA header's content size and the TMD's chunk size say so
+        StoreLe64(front + 0x18, lay.content + content_add);
+        StoreBe64(t + tmd.chunk_at + 8, tmd.size + content_add);
+    }
     std::memcpy(t + tmd.chunk_at + 0x10, new_hash, 32);
     sha256(t + tmd.chunk_at, kTmdChunkBytes, t + tmd.info_at + 4);
     sha256(t + tmd.info_at, kTmdInfoBytes, t + tmd.body + kTmdInfoHashAt);
     return true;
 }
 
-/// The meta block: copied; hidden, the same bit of the SMDH it carries goes off too (AM does not read it: for coherence, as componi_figlio.py).
-inline void MakeMeta(u8* meta, u32 size, bool hide) {
-    if (hide && size >= kMetaSmdhAt + kSmdhSize && std::memcmp(meta + kMetaSmdhAt, "SMDH", 4) == 0) {
-        u8* flags = meta + kMetaSmdhAt + kSmdhFlagsAt;
-        StoreLe32(flags, LoadLe32(flags) & ~1u);
+/// The meta block: copied; hidden, the same bit of the SMDH it carries goes off too (AM does not read it: for coherence, as componi_figlio.py); marked
+/// (DPAPP-visible), the SMDH it carries is the visible child's `mark` (the same bytes as the ExeFS's icon: what FBI and the other tools show of the CIA).
+inline void MakeMeta(u8* meta, u32 size, bool hide, const u8* mark = nullptr) {
+    if (size >= kMetaSmdhAt + kSmdhSize && std::memcmp(meta + kMetaSmdhAt, "SMDH", 4) == 0) {
+        if (mark != nullptr) {
+            std::memcpy(meta + kMetaSmdhAt, mark, kSmdhSize);
+        } else if (hide) {
+            u8* flags = meta + kMetaSmdhAt + kSmdhFlagsAt;
+            StoreLe32(flags, LoadLe32(flags) & ~1u);
+        }
     }
 }
 
 // ---- what is made --------------------------------------------------------------------------------------------------------------------
 
-/// kHide: the user's decision, every prepared child (the console's worker passes nothing else; Compose refuses a visible one outside the tests).
-/// kVisible exists for Tests/settings_test/dlp_guest_test.cpp alone, to hold the composition to the md5 of the PC's plain P2a.
+/// kMark (DPAPP-visible, 2026-11-23): the user's decision, every prepared child - the child is listed in HOME, with the game's icon and the band
+/// "CHILD", named "[Child] <game>" (dlp_guest_smdh.hpp); the console's worker passes nothing else and Compose refuses any other variant outside the tests.
+/// kHide (bit 0 of the icon's flags off: the child HOME hid, which with Luma's region free shows as a black icon - never made by the app any more) and
+/// kVisible (the child untouched) exist for Tests/settings_test/dlp_guest_test.cpp alone, to hold the composition to the md5 of the PC's P2a and P2n.
 /// kFixCrr (P2c: the CRR's id for the RO module) is not made by this version: it waits for the console's S1.
-enum Variant : u8 { kVisible = 0, kHide = 1, kFixCrr = 2 };
-constexpr u8 kDefaultVariant = kHide;
+enum Variant : u8 { kVisible = 0, kHide = 1, kFixCrr = 2, kMark = 4 };
+constexpr u8 kDefaultVariant = kMark;
 
 // ---- results -------------------------------------------------------------------------------------------------------------------------
 
@@ -826,8 +1032,9 @@ constexpr int kErrNoBoot9 = 300, kErrBoot9NoKeys = 301, kErrNoSource = 302, kErr
               kErrCommonKey = 306, kErrTitleKey = 307, kErrChildCrypto = 308, kErrNcch = 309, kErrSourceHash = 310, kErrNoSpace = 311,
               kErrIdTaken = 312, kErrIdIsApp = 313, kErrTemp = 314, kErrInstall = 315, kErrInstallCheck = 316, kErrPlugin = 317,
               kErrTooMany = 318, kErrCancel = 319, kErrNoMemory = 320, kErrCannotHide = 321, kErrVariant = 322, kErrNoMovable = 323;
-/// (the build 2f) the system did not take the hidden form (dlp_guest_store.hpp kFormDlpChild): the child was installed in the old form, it works,
-/// and HOME shows it as a black icon (D2 of the plan of the build 2f). Not a fault of the moment: CanTryAgain says no.
+/// (the build 2f) the result of the fallback of the builds before (the child installed in the old form, a black icon in HOME). DPAPP-visible: no
+/// build makes it any more - the application form is the form made, and a refusal of AM is kErrInstall with its Result in the log. The number stays
+/// reserved (every code of kErrFirst..kErrLast has its words); CanTryAgain says no.
 constexpr int kErrShownInHome = 324;
 /// (the build 2h, the guard of the ids: dlp_guest_ids.hpp) an id of the slot is a title of the system (the NAND), a ticket of another title's, a
 /// process that is still in memory; the console's titles changed between the look and the write; the system put the child in the NAND.
@@ -860,6 +1067,13 @@ constexpr u32 ResultDescription(u32 rc) {
 }
 constexpr u32 ResultSummary(u32 rc) {
     return (rc >> 21) & 0x3Fu;
+}
+/// (1.1.5, the console's 2026-11-23/24: 0xC8E083FC) AM's refusal to install a title over one that is already there - at the same version AND at a higher one (the console of
+/// 2026-11-24 refused version 2 over version 1; no log shows an install over a title that succeeded) (module AM, description 1020). The ONLY Result that lets the Update of
+/// our own child delete the old one first (dlp_guest_run.cpp): an error of the SD card, a full card, AM busy and every other refusal are not it.
+constexpr u32 kDescAlreadyThere = 1020;
+constexpr bool IsAlreadyThereRefusal(u32 rc) {
+    return ResultModule(rc) == kModuleAm && ResultDescription(rc) == kDescAlreadyThere;
 }
 constexpr InstallFault ClassifyAm(u32 rc) {
     return rc == 0 ? InstallFault::None
@@ -934,10 +1148,10 @@ inline const char* Phrase(int err) {
     case kErrTooMany: return "Too many Download Play guests (16 at most).";
     case kErrCancel: return "Stopped.";
     case kErrNoMemory: return "Not enough memory.";
-    case kErrCannotHide: return "The guest could not be hidden from HOME, so it was not installed.";
+    case kErrCannotHide: return "The guest's icon could not be prepared, so it was not installed.";
     case kErrVariant: return "This kind of guest is not made by this version.";
     case kErrNoMovable: return "Needs movable.sed: the system did not give the game's Download Play data.";
-    case kErrShownInHome: return "Installed the old way: HOME shows it as a black icon.";
+    case kErrShownInHome: return "An older guest was left as it was.";
     case kErrIdSystem: return "A system title already uses the guest's number.";
     case kErrIdTicket: return "Another title's ticket uses the guest's number.";
     case kErrIdRunning: return "A closed game is still in memory.";
@@ -977,7 +1191,7 @@ inline const char* Advice(int err) {
     case kErrCannotHide: return "Nothing to do: this game plays with its own copy.";
     case kErrNoMovable: return "Dump movable.sed of THIS console with GodMode9 and put it next to boot9.bin.";
     // (the review of the build 2f: the memo of the session sends a game straight back to the old form until 3DS Link starts again)
-    case kErrShownInHome: return "It works. To try hiding it again: restart 3DS Link, disable and enable the game.";
+    case kErrShownInHome: return "Update it again when you like.";
     // (the build 2h: never "remove that title" - a title of the system, or another title's ticket, is never 3DS Link's to take away, nor the user's)
     case kErrIdSystem:
     case kErrIdTicket: return "Nothing to do: this game plays with its own copy.";

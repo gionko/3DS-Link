@@ -42,7 +42,7 @@ g++ -m32 -std=c++17 -O1 -g -w -pthread $INC \
 # The tests that drive UdsHle without libctru's client code (no room server needed): the FFE golden
 # replay, the replays of the real host traces (FFE, TFH, the lid episode), the result-set closure, the
 # command x state matrix, the ndm:u wiring and dlp:FKCL (the probe of Battle Royale). Same shim, same 32-bit build.
-for t in ffe_replay_test trace_replay_test result_closure_test command_matrix_test ndm_wiring_test dlp_fkcl_test; do
+for t in ffe_replay_test trace_replay_test result_closure_test command_matrix_test ndm_wiring_test dlp_fkcl_test child_home_hle_test; do
   g++ -m32 -std=c++17 -O1 -g -w -pthread $INC \
       "Tests/$t.cpp" Tests/ipc_test/shim_svc.cpp Sources/ctr/uds_hle.cpp $CORE \
       "$OUT"/enet_*.o -o "$OUT/$t"

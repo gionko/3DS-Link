@@ -198,6 +198,22 @@ bool ChordsClash(const std::string& a, const std::string& b) {
     return azl::ini::ChordsNested(a, b);
 }
 
+// The toast after a chord was saved. A chord that holds Rosalina's menu keys, or is held by them (azl::ini::ChordMeetsRosalina; the keys
+// read from Luma3DS's sdmc:/luma/config.ini, its default L+Down+Select when the file or the key is not there), is saved all the same - the
+// user's choice - and the toast warns of it. Luma3DS's file is only read (setup::ReadForeignTextFile: a config.ini.bak is never put back).
+void ToastChordSaved(const std::string& what, const std::string& chord) {
+    std::string luma;
+    if (setup::ReadForeignTextFile(azl::ini::kLumaConfigPath, azl::ini::kLumaConfigReadBytes, luma) != setup::LoadResult::Loaded) {
+        luma.clear();
+    }
+    const azl::ini::RosalinaCombo rosalina = azl::ini::RosalinaComboFrom(luma);
+    if (azl::ini::ChordMeetsRosalina(chord, rosalina.bits)) {
+        g.ShowToast(what + chord + " (they overlap Rosalina's " + rosalina.text + ")", col::kWarn, 5000);
+        return;
+    }
+    g.ShowToast(what + chord, col::kOn, 3000);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Page: Settings
 // ---------------------------------------------------------------------------------------------
@@ -246,7 +262,7 @@ protected:
         test.label = "Test the connection";
         test.note_title = "Test the connection";
         test.note = "Joins the room from here, shows who is in it, then leaves. Checks the address, the password "
-                    "and the WiFi. A room that passes goes to the top of your list of rooms.";
+                    "and the WiFi. A room that passes goes to the top of your list of rooms (a public room only once you keep it).";
         add(test);
 
         // ONE switch for every log: the plugin's (ini debug) and the title delivery's (it writes its log only when this is on).
@@ -391,7 +407,7 @@ protected:
                         g.cfg.menu_key = chord;
                     }
                     g.Save();
-                    g.ShowToast("Menu keys: " + chord, col::kOn, 3000);
+                    ToastChordSaved("Menu keys: ", chord);
                 }));
             }
             break;
@@ -413,7 +429,7 @@ protected:
                     }
                     g.cfg.chat_key = chord;
                     g.Save();
-                    g.ShowToast("Chat keys: " + chord, col::kOn, 3000);
+                    ToastChordSaved("Chat keys: ", chord);
                 }));
             }
             break;

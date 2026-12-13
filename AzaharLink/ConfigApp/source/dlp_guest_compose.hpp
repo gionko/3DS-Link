@@ -4,7 +4,8 @@
 //   Compose: reads the CIA, checks it, takes the title key and the NCCH layer off the content while it streams it into the work file, with the changes
 //            of dlp_guest_logic.hpp, and keeps the new front (header, certificates, ticket, TMD) and the meta block. Nothing is written but the work file,
 //            and a content whose SHA-256 is not its TMD's gives kErrSourceHash: then the caller installs nothing.
-//   Emit:    gives the AM sink the new CIA in its order: front, the work file, the padding, the meta block. Same length as the original.
+//   Emit:    gives the AM sink the new CIA in its order: front, the work file, the padding, the meta block. The length of the original, longer by the banner's room
+//            (Composed::banner_delta, DPAPP-visible-2) when 3DS Link's banner is put in the child's ExeFS.
 // Composed is ~31 KB: it lives on the heap (new), never on the 64 KB stack of the worker's thread. The keys are wiped before Compose returns.
 // A child of method 1 (the build 2e slot25): Compose asks the caller for boot.firm (FirmFn) and finds the KeyX of slot 0x25 in it (FindSlot25);
 // Composed says how that went, and the caller writes the line of the log (CryptoLine) - never the key, the offset where it was.
@@ -37,7 +38,10 @@ struct ComposeIn {
     const Keys* keys = nullptr;
     u64 prepared = 0;                 // the prepared title (azl::title_rules::PreparedOf of the game): the exheader's ids, the id of the process
     u64 am_title = 0;                 // (the build 2f) the id AM installs it by: the ticket, the TMD, the NCCH's 0x108/0x118; 0 = `prepared`
-    u8 variant = kDefaultVariant;     // kHide, always, on the console
+    u8 variant = kDefaultVariant;     // kMark, always, on the console
+    u16 version_add = 0;              // (DPAPP-visible) added to the TMD's and the ticket's version: 0 = as the child has it (kVersionAdd of dlp_guest_store.hpp)
+    const u8* banner = nullptr;       // (DPAPP-visible-2) 3DS Link's banner (a CBMD), put in the ExeFS of the marked child: the caller's, kept until Compose returns; null = none
+    u32 banner_size = 0;
     WriteFn temp = nullptr;           // the work file: the plain content, written once, in order
     void* tctx = nullptr;
     StepFn step = nullptr;            // may be null
@@ -60,6 +64,11 @@ struct Composed {
     u8 new_hash[32];
     u32 icon_flags_before;
     bool hidden;
+    bool marked;      // (DPAPP-visible) the child HOME lists: its icon is `smdh`
+    u16 am_version;   // the version of the title as it is now (the TMD's): the child's own plus version_add
+    u8 smdh[kSmdhSize];  // (marked) the SMDH of the ExeFS's icon and of the meta block
+    BannerState banner;  // (DPAPP-visible-2) what became of the banner asked for: Added (the content is `banner_delta` bytes longer than the child's), Kept, Skipped, None
+    u64 banner_delta;
     // (the build 2e slot25) for the line of the log: the child's 0x188-0x18F (plain: flags, nothing secret), what ReadNcch said, and for method 1
     // the step of the search in boot.firm, where the KeyX was (an offset, never the key), how many candidates, how long
     u8 ncch_flags[8];

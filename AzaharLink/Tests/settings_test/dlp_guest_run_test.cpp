@@ -66,14 +66,14 @@ static int g_checks = 0;
 constexpr u64 kGame = 0x00040000000F8200ull;
 constexpr u64 kChild = 0x00040001000F8200ull;
 const u64 kPrepared = azl::title_rules::PreparedOf(kGame);
-// (DPAPP-2j) the id AM installs the hidden child by: M3c1, 000400010F8F8200 (its process is the key, kPrepared); the tests of the builds 2f and 2h
-// hold for it with the two forms swapped - the system form of the build 2h (kM3c1 keeps its name: the OTHER hidden form, 000400100F8F8200) is the
-// one read, migrated and removed, never installed
+// (DPAPP-visible) the child is made in the application form: kAm = kPrepared. M3c1 (kOld) and the system form of the build 2h (kM3c1 keeps its name:
+// 000400100F8F8200) are the ones read, migrated and removed, never installed. ("hidden" in the names of the fake below is "the form made now")
 constexpr u8 kHiddenForm = kPreparedForm;
 // (DPAPP-2j, R-D) AM's own refusal (module AM 32, description 37 "Invalid NCCH": FBI's error.c) - the one Result that is a refusal of the form
 constexpr RunResult kAmRefusal = static_cast<RunResult>(0xC8A08025u);
-static_assert(kHiddenForm == kFormDlpChild, "the tests below make the form M3c1");
-const u64 kAm = AmTitleFor(kPrepared, kFormDlpChild);
+static_assert(kHiddenForm == kFormApplication, "DPAPP-visible: the tests below make the application form - ONE id, the prepared one");
+const u64 kAm = AmTitleFor(kPrepared, kHiddenForm); // (= kPrepared: the id of the child made now)
+const u64 kOld = AmTitleFor(kPrepared, kFormDlpChild); // (M3c1's id of AM, 000400010F8F8200: a child of the builds before, read and migrated)
 const u64 kM3c1 = AmTitleFor(kPrepared, kFormSystem);
 
 static Keys KeysOf(const synth::MadeKeys& k) {
@@ -302,6 +302,7 @@ struct Fake final : WorkConsole {
     u16 lie_version = 0;      // AM says this version after the Finish (0 = the true one)
     bool finish_forgets = false; // AM takes the Finish but does not list the title after it
     bool refuse_lower = true; // AM refuses at the Finish a version lower than the one installed (as the console does)
+    bool refuse_over = false; // (1.1.5, the console's 2026-11-23/24: 0xC8E083FC) ... a title is never installed over one that is there - the same version, a higher one, a lower one - nor over its ticket
     Bytes installed;
     bool installing = false;
     std::vector<std::string> calls;
@@ -385,7 +386,7 @@ struct Fake final : WorkConsole {
             return -9;
         }
         install_form = form;
-        if (form == kFormDlpChild && refuse_hidden_begin) {
+        if (form == kHiddenForm && refuse_hidden_begin) {
             return -7;
         }
         Guest g;
@@ -408,11 +409,23 @@ struct Fake final : WorkConsole {
     RunResult install_fail_rc = kAmRefusal;
     RunResult finish_rc = 0; // (DPAPP-2j, R-D) the Result the Finish answers (0: as the console)
     RunResult Install(u64 off, const u8* buf, u32 len) override {
-        if (!installing || off != installed.size() || installs++ == install_fail_at || (install_form == kFormDlpChild && refuse_hidden_write)) {
+        if (!installing || off != installed.size() || installs++ == install_fail_at || (install_form == kHiddenForm && refuse_hidden_write)) {
             if (installs - 1 == install_fail_at && on_install_fail) {
                 on_install_fail(*this);
             }
             return install_fail_rc;
+        }
+        if (off == 0 && refuse_over && len >= 0x2040) {
+            // (1.1.5) AM reads the front (the ticket, the TMD) of the first write: a title that is there - whatever its version - or its ticket is refused at once; it takes
+            // the install only once the title AND its ticket are gone (what the console's Remove leaves)
+            const u64 cert_at = Align64(0x2020), ticket_at = cert_at + Align64(LoadLe32(buf + 8)), tmd_at = ticket_at + Align64(LoadLe32(buf + 0x0C));
+            TmdFacts front_tmd;
+            if (tmd_at + LoadLe32(buf + 0x10) <= len && ReadTmd(buf + tmd_at, LoadLe32(buf + 0x10), &front_tmd)) {
+                const auto have = titles.find(front_tmd.tid);
+                if (have != titles.end() || tickets.count(front_tmd.tid) != 0) {
+                    return static_cast<RunResult>(0xC8E083FCu);
+                }
+            }
         }
         if (installed.empty() && ticket_at_write) {
             tickets.insert(install_am); // (the ticket goes in with the front: AM_CancelCIAInstall does not take it back)
@@ -445,16 +458,16 @@ struct Fake final : WorkConsole {
         if (!ReadLayout(head, installed.size(), &lay) || !ReadTmd(installed.data() + lay.tmd_at, lay.tmd, &tmd)) {
             return -3;
         }
-        if (static_cast<u32>(tmd.tid >> 32) == azl::title_rules::kTitleHighDlpChild && refuse_hidden_finish) {
-            return kAmRefusal; // (DPAPP-2j: AM's own refusal of the hidden form - module AM)
+        if (tmd.tid == kAm && refuse_hidden_finish) {
+            return kAmRefusal; // (DPAPP-2j: AM's own refusal of the form made - module AM)
         }
         const auto there = titles.find(tmd.tid);
-        if (refuse_lower && there != titles.end() && there->second.first > tmd.version) {
+        if (there != titles.end() && (refuse_lower && there->second.first > tmd.version)) {
             return -5; // (a lower version over a higher one)
         }
         char product[17] = {};
         std::memcpy(product, installed.data() + lay.content_at + 0x150, 16);
-        const bool hidden = static_cast<u32>(tmd.tid >> 32) == azl::title_rules::kTitleHighDlpChild; // (DPAPP-2j: the hidden form made, M3c1)
+        const bool hidden = tmd.tid == kAm; // (the form made now: DPAPP-visible, the application one)
         if (!finish_forgets && !(hidden && hidden_not_listed)) {
             titles[tmd.tid] = {lie_version != 0 ? lie_version : tmd.version, product};
         }
@@ -638,6 +651,8 @@ static void MakeOtherForm(Bench& b, u8 form, u8 composer) {
     CHECK(FindGuest(kPrepared, &g));
     g.form = form;
     g.composer = composer;
+    g.am_version_known = false; // (the builds before: no am_version - AM lists the title at the child's own version)
+    b.con.titles[to].first = static_cast<u16>(g.child_version);
     CHECK(SaveGuest(g));
     CHECK(Register(kPrepared, form));
 }
@@ -683,7 +698,7 @@ static void TestPrepare() {
         Guest g;
         CHECK(FindGuest(kPrepared, &g));
         CHECK(g.state == GuestState::Installed && g.game == kGame && g.child == kChild && g.child_version == synth::Opts().version);
-        CHECK(g.composer == kComposerVersion && g.variant == kHide && g.language == 1 && g.where == 'S' && g.game_version == 0x10 && !g.prev_installed);
+        CHECK(g.composer == kComposerVersion && g.variant == kMark && g.language == 1 && g.where == 'S' && g.game_version == 0x10 && !g.prev_installed);
         CHECK(std::memcmp(g.product, b.made.plain.data() + 0x150, 15) == 0);
         CHECK(g.transfer != 0 && g.required == b.made.cia.size());
         CHECK(IsOwnedGuestTid(kPrepared));
@@ -695,8 +710,8 @@ static void TestPrepare() {
               index.rows[0].child == kChild);
         const std::vector<ChildSeen> cache = LoadChildrenCache();
         CHECK(cache.size() == 1 && cache[0].has_child && cache[0].child == kChild && cache[0].game_version == 0x10);
-        // installed hidden: the meta block's SMDH has bit 0 off
-        CHECK_EQ(LoadLe32(b.con.installed.data() + lay.meta_at + 0x400 + 0x2028) & 1, 0);
+        // (DPAPP-visible) installed visible: the meta block's SMDH has bit 0 ON
+        CHECK_EQ(LoadLe32(b.con.installed.data() + lay.meta_at + 0x400 + 0x2028) & 1, 1);
         // (the build 2e) HOME's icon read once, for the prepared title, after AM's commit and its version, before the record and the index
         CHECK(b.con.home_icons.size() == 1 && b.con.home_icons[0] == kPrepared);
         CHECK(b.con.StepAt("title version") >= 0 && b.con.StepAt("title version") < b.con.StepAt("home icon"));
@@ -753,7 +768,7 @@ static void TestPrepare() {
         b.con.titles[kAm] = {higher, ours};
         b.con.calls.clear();
         CHECK_EQ(RunJob(Job(Act::Prepare, 0x11), b.in, b.con, &note), 0);
-        CHECK(b.con.Count("finish") == 2 && b.con.Count("delete") == 1 && b.con.Count("begin") == 2 && b.con.titles[kAm].first == made_version);
+        CHECK(b.con.Count("finish") == 2 && b.con.Count("delete") == 1 && b.con.Count("begin") == 2 && b.con.titles[kAm].first == made_version + VersionAdd(kComposerVersion));
         CHECK(b.con.calls.size() > 4 && b.con.calls[1] == "begin" && b.con.calls[2] == "finish" && b.con.calls[3] == "cancel 1" && b.con.calls[4] == "delete");
         CHECK(FindGuest(kPrepared, &after) && after.state == GuestState::Installed && after.child_version == made_version && after.game_version == 0x11);
         CHECK(!IsFile(PartPath(kPrepared)));
@@ -788,7 +803,7 @@ static void TestPrepare() {
         Bench b;
         b.con.finish_forgets = true;
         CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), kErrInstallCheck);
-        CHECK(b.con.Count("finish") == 1 && b.con.StepAt("hidden form not taken") < 0 && b.con.StepAt("not on the SD card: where AM put it is not looked at") >= 0);
+        CHECK(b.con.Count("finish") == 1 && b.con.StepAt("install refused") < 0 && b.con.StepAt("not on the SD card: where AM put it is not looked at") >= 0);
         CHECK(b.con.home_icons.empty()); // (AM does not list the title: no icon read)
     }
 
@@ -1071,7 +1086,7 @@ static void TestLooks() {
         b.con.titles[kPrepared].second = "CTR-P-NOPE";
         CHECK_EQ(RunJob(Job(Act::Adopt), b.in, b.con, nullptr), kErrIdTaken);
         CHECK(!IsFile(GuestPath(kPrepared)));
-        b.con.titles[kPrepared] = {static_cast<u16>(s.child_version + 1), std::string(s.product, 15)};
+        b.con.titles[kPrepared] = {static_cast<u16>(s.child_version + 1 + VersionAdd(kComposerVersion)), std::string(s.product, 15)}; // (up to the composer's raise: adopted)
         CHECK_EQ(RunJob(Job(Act::Adopt), b.in, b.con, nullptr), kErrIdTaken);
         b.con.titles[kPrepared] = {s.child_version, std::string(s.product, 15)};
         CHECK_EQ(RunJob(Job(Act::Adopt), b.in, b.con, nullptr), 0);
@@ -1157,56 +1172,74 @@ static void TestLooks() {
     CHECK_EQ(ChildLowOfName(""), 0u);
 }
 
-// (the build 2f, 2026-11-19) the hidden form (M3c1): the two ids of the CIA, the migration of a child of the old form, the system that does not take
-// the hidden form (D2: the fallback, kErrShownInHome, no loop), the memo of the session, the removal and the adoption of either form
+// (DPAPP-visible, 2026-11-23) the form made now - the application form, ONE id: the ticket, the TMD, the NCCH and the exheader all say the prepared id,
+// the title's version is the child's raised by the composer; the migration of a child of M3c1 or of the system form (the old title goes only AFTER the
+// new one is there), an update in place of a black child of the builds 2e-2i, the system that refuses the child (a refusal is a refusal: no other form to
+// fall to), the removal and the adoption of either form
 static void TestForms() {
-    // a child made now: the hidden form - the ticket and the TMD name the id of AM, the record says form dlp, the registry knows it
+    // a child made now: the application form - one id everywhere, the record says form app, the registry knows it, the version is raised
     Clean();
     {
         Bench b;
         CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), 0);
-        CHECK(b.con.begin_forms.size() == 1 && b.con.begin_forms[0] == kFormDlpChild);
-        CHECK(b.con.titles.count(kAm) == 1 && b.con.titles.count(kPrepared) == 0);
+        CHECK(b.con.begin_forms.size() == 1 && b.con.begin_forms[0] == kFormApplication);
+        CHECK(b.con.titles.count(kAm) == 1 && kAm == kPrepared && b.con.titles.count(kOld) == 0);
         Guest g;
-        CHECK(FindGuest(kPrepared, &g) && g.form == kFormDlpChild && g.composer == kComposerVersion && FormOf(kPrepared) == kFormDlpChild && AmTitleOf(kPrepared) == kAm);
+        CHECK(FindGuest(kPrepared, &g) && g.form == kFormApplication && g.composer == kComposerVersion && FormOf(kPrepared) == kFormApplication && AmTitleOf(kPrepared) == kPrepared);
+        CHECK(g.variant == kMark);
         CHECK(b.con.StepAt("form") >= 0 && b.con.StepAt("media after the install: SD") > b.con.StepAt("install finish"));
         CHECK(b.con.StepAt("media after the install: SD") < b.con.StepAt("title version") && b.con.home_icons.size() == 1 && b.con.home_icons[0] == kPrepared);
-        CHECK(b.con.StepAt("hidden form not taken") < 0 && b.con.Count("delete") == 0);
-        // the CIA: AM's id in the ticket, the TMD, 0x108 and 0x118; the same id in 0x3C8, 0x400 (the one Luma and the plugin read) and 0x800
+        CHECK(b.con.StepAt("install refused") < 0 && b.con.Count("delete") == 0);
+        // the CIA: ONE id in the ticket, the TMD, 0x108, 0x118, 0x3C8, 0x400 and 0x800 (Luma and the plugin read 0x400: the process's id is AM's)
         CiaLayout lay;
         TmdFacts tmd;
         TicketFacts tik;
         CHECK(ReadLayout(b.con.installed.data(), b.con.installed.size(), &lay) && ReadTmd(b.con.installed.data() + lay.tmd_at, lay.tmd, &tmd) &&
               ReadTicket(b.con.installed.data() + lay.ticket_at, lay.ticket, &tik));
         const u8* n = b.con.installed.data() + lay.content_at;
-        CHECK(tmd.tid == kAm && tik.tid == kAm && LoadLe64(n + 0x108) == kAm && LoadLe64(n + 0x118) == kAm);
-        // (DPAPP-2j) M3c1: the exheader's ids are the process's, the key - the plugin's folder and the one pm registers (freed by zombie_free.cpp)
+        CHECK(tmd.tid == kPrepared && tik.tid == kPrepared && LoadLe64(n + 0x108) == kPrepared && LoadLe64(n + 0x118) == kPrepared);
         CHECK(LoadLe64(n + 0x3C8) == kPrepared && LoadLe64(n + 0x400) == kPrepared && LoadLe64(n + 0x800) == kPrepared);
         CHECK(b.con.folders.size() == 1 && b.con.folders[0].first == kPrepared && b.con.folders[0].second);
+        // the version: the child's own (what a host announces: the record's child_version, the index's row) plus the composer's raise (what AM lists, the TMD
+        // and the ticket say, the record's am_version)
+        const u16 own = static_cast<u16>(g.child_version);
+        CHECK(tmd.version == own + VersionAdd(kComposerVersion) && g.am_version_known && g.am_version == tmd.version && AmVersionOf(g) == tmd.version);
+        CHECK(b.con.titles[kPrepared].first == tmd.version && own + VersionAdd(kComposerVersion) == tmd.version);
+        CHECK(b.con.StepAt("title version made") >= 0);
+        // the SMDH of the CIA's icon is the visible child's: "[Child] ..." and the flag ON (the composer's own tests hold every byte)
+        CHECK(std::memcmp(b.con.installed.data() + lay.meta_at + 0x400, "SMDH", 4) == 0);
+        CHECK((LoadLe32(b.con.installed.data() + lay.meta_at + 0x400 + 0x2028) & 1) == 1);
+        CHECK(b.con.installed[lay.meta_at + 0x400 + 8] == '[' && b.con.installed[lay.meta_at + 0x400 + 10] == 'C');
+        // the next look: the title is where the record says (AM's version, not the child's own) - nothing to make again
+        const ChildSeen cache = LoadChildrenCache()[0];
+        CHECK(cache.child_version == own);
     }
-    // the migration: a child of the old form (composer 1, visible in HOME - the 2i's fallbacks) is made again hidden; the old title goes only AFTER the
-    // new one is there
+    // the migration: a child of M3c1 (composer 4, the form of the builds 2f-2m: hidden, a closed game left in pm) is made again in the application
+    // form; the old title goes only AFTER the new one is there
     Clean();
     {
         Bench b;
         CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), 0);
-        MakeOtherForm(b, kFormApplication, 1);
+        MakeOtherForm(b, kFormDlpChild, 4);
         Guest old;
-        CHECK(FindGuest(kPrepared, &old) && old.form == kFormApplication && b.con.titles.count(kPrepared) == 1 && b.con.titles.count(kAm) == 0);
+        CHECK(FindGuest(kPrepared, &old) && old.form == kFormDlpChild && b.con.titles.count(kOld) == 1 && b.con.titles.count(kPrepared) == 0);
         b.con.calls.clear();
         b.con.steps.clear();
         b.con.begin_forms.clear();
         b.con.deleted_ids.clear();
+        b.con.refuse_over = true; // (DPAPP-visible-3: the console's AM refuses an install over a title that is there - the application id has none: no refusal, no early delete)
         CHECK_EQ(RunJob(Job(Act::Prepare, 0x11), b.in, b.con, nullptr), 0);
-        CHECK(b.con.begin_forms.size() == 1 && b.con.begin_forms[0] == kFormDlpChild);
-        CHECK(b.con.titles.count(kAm) == 1 && b.con.titles.count(kPrepared) == 0 && b.con.deleted_ids.size() == 1 && b.con.deleted_ids[0] == kPrepared);
+        CHECK(b.con.begin_forms.size() == 1 && b.con.begin_forms[0] == kFormApplication);
+        CHECK(b.con.titles.count(kPrepared) == 1 && b.con.titles.count(kOld) == 0 && b.con.deleted_ids.size() == 1 && b.con.deleted_ids[0] == kOld);
         // (the review of the build 2f) while AM works the record says the old child (a cut goes back to it) and the registry the form there is
-        CHECK(b.con.prev_other_at_begin && b.con.form_of_at_begin == kFormApplication);
-        CHECK(b.con.StepAt("old form removed (HOME showed it)") > b.con.StepAt("install finish"));
-        CHECK(b.con.StepAt("old form removed (HOME showed it)") > b.con.StepAt("media after the install: SD"));
+        CHECK(b.con.prev_other_at_begin && b.con.form_of_at_begin == kFormDlpChild);
+        CHECK(b.con.StepAt("old form removed (M3c1, the two ids of the builds before)") > b.con.StepAt("install finish"));
+        CHECK(b.con.StepAt("old form removed (M3c1, the two ids of the builds before)") > b.con.StepAt("media after the install: SD"));
         Guest g;
-        CHECK(FindGuest(kPrepared, &g) && g.form == kFormDlpChild && g.composer == kComposerVersion && g.state == GuestState::Installed && g.game_version == 0x11);
-        CHECK(IsOwnedGuestTid(kAm) && AmTitleOf(kPrepared) == kAm);
+        CHECK(FindGuest(kPrepared, &g) && g.form == kFormApplication && g.composer == kComposerVersion && g.state == GuestState::Installed && g.game_version == 0x11);
+        CHECK(IsOwnedGuestTid(kPrepared) && AmTitleOf(kPrepared) == kPrepared);
+        // the plugin's folder is the same for both (the key): never removed by the migration
+        CHECK(b.con.StepAt("old plugin folder removed") < 0);
     }
     // ... and a child of the system form of the build 2h (composer 3: Azahar took it) - the same, the old title's line says which
     Clean();
@@ -1220,94 +1253,254 @@ static void TestForms() {
         CHECK(b.con.titles.count(kAm) == 1 && b.con.titles.count(kM3c1) == 0 && b.con.deleted_ids.size() == 1 && b.con.deleted_ids[0] == kM3c1);
         CHECK(b.con.StepAt("old form removed (the system form of the build 2h)") > b.con.StepAt("install finish"));
         Guest g;
-        CHECK(FindGuest(kPrepared, &g) && g.form == kFormDlpChild && g.composer == kComposerVersion);
+        CHECK(FindGuest(kPrepared, &g) && g.form == kFormApplication && g.composer == kComposerVersion);
         // its plugin's folder (the system id's) taken away after the new one (the key's)
         CHECK(b.con.StepAt("old plugin folder removed") > b.con.StepAt("plugin folder"));
     }
-    // ... the old title of another product code (somebody else's at the prepared id): never deleted - refused before anything is made (K9.1)
+    // a child of the application form of the builds 2e-2i (black in HOME, composer 1, the title at the child's own version): updated IN PLACE - the same id,
+    // a higher version (the child's own plus the raise): nothing deleted, the record the new one's
     Clean();
     {
         Bench b;
         CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), 0);
-        b.con.titles[kPrepared] = {7, "CTR-N-HBRW"};
+        Guest old;
+        CHECK(FindGuest(kPrepared, &old));
+        const u16 own = static_cast<u16>(old.child_version);
+        old.composer = 1;
+        old.am_version_known = false; // (a record of the builds before: no am_version)
+        CHECK(SaveGuest(old));
+        b.con.titles[kPrepared].first = own; // (the black child AM lists at the child's own version)
         b.con.calls.clear();
-        CHECK_EQ(RunJob(Job(Act::Prepare, 0x11), b.in, b.con, nullptr), kErrIdTaken);
-        CHECK(b.con.Count("begin") == 0 && b.con.Count("delete") == 0 && b.con.titles.count(kPrepared) == 1);
+        b.con.begin_forms.clear();
+        b.con.deleted_ids.clear();
+        CHECK_EQ(RunJob(Job(Act::Prepare, 0x11), b.in, b.con, nullptr), 0);
+        CHECK(b.con.begin_forms.size() == 1 && b.con.begin_forms[0] == kFormApplication && b.con.deleted_ids.empty());
+        CHECK(b.con.titles[kPrepared].first == own + VersionAdd(kComposerVersion)); // (a version of its own in HOME's cache: the black entry of the builds before is not drawn again)
+        Guest g;
+        CHECK(FindGuest(kPrepared, &g) && g.form == kFormApplication && g.composer == kComposerVersion && g.child_version == own && AmVersionOf(g) == own + VersionAdd(kComposerVersion) &&
+              g.state == GuestState::Installed && g.game_version == 0x11);
+        CHECK(b.con.StepAt("old form removed (M3c1, the two ids of the builds before)") < 0);
     }
-    // the begin that fails is not a refusal of the form (the review of the build 2f: AM_StartCiaInstall reads nothing of the title): kErrInstall,
-    // no memo, no fallback, no record
+    // (DPAPP-visible-2) the worker gives the composer 3DS Link's banner (RunIn::banner, the app's resource): the child AM is given has it in its ExeFS as the last file, whole,
+    // and the content is as much longer as its room; with none given, no banner in the ExeFS
     Clean();
     {
         Bench b;
-        std::atomic<bool> memo{false};
-        b.in.hidden_refused = &memo;
+        Bench none;
+        CHECK_EQ(RunJob(Job(Act::Prepare), none.in, none.con, nullptr), 0);
+        std::vector<u8> banner(0x2345, 0);
+        for (std::size_t i = 0; i < banner.size(); ++i) {
+            banner[i] = static_cast<u8>(i * 7 + 3);
+        }
+        std::memcpy(banner.data(), "CBMD", 4);
+        b.in.banner = banner.data();
+        b.in.banner_size = banner.size();
+        Clean();
+        CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), 0);
+        CiaLayout lay{}, lay0{};
+        CHECK(ReadLayout(b.con.installed.data(), b.con.installed.size(), &lay) && ReadLayout(none.con.installed.data(), none.con.installed.size(), &lay0));
+        CHECK_EQ(lay.content, lay0.content + 0x3000);  // (0x2345 bytes: 0x2400 in media units, 0x3000 to keep the RomFS at its 0x1000)
+        const u8* n = b.con.installed.data() + lay.content_at;
+        const u64 exefs_at = static_cast<u64>(LoadLe32(n + 0x1A0)) * 0x200, exefs_size = static_cast<u64>(LoadLe32(n + 0x1A4)) * 0x200;
+        bool found = false;
+        for (unsigned i = 0; i < 10; ++i) {
+            const u8* e = n + exefs_at + 16 * i;
+            if (std::memcmp(e, "banner\0\0", 8) == 0) {
+                const u64 off = LoadLe32(e + 8), size = LoadLe32(e + 12);
+                found = size == banner.size() && 0x200 + off + size <= exefs_size && std::memcmp(n + exefs_at + 0x200 + off, banner.data(), banner.size()) == 0;
+            }
+        }
+        CHECK(found);
+        CHECK(b.con.StepAt("banner put in the ExeFS") >= 0 && none.con.StepAt("banner put in the ExeFS") < 0);
+        // the lengths AM is told are the new CIA's: the card has that much to write
+        CHECK(b.con.installed.size() == lay.total && lay.total == lay0.total + 0x3000);
+    }
+    // (DPAPP-visible-2) a child of composer 5 - the build 9fd0c381's, listed in HOME at the raise of 1 - is "to update": the Update makes it again at the raise of
+    // composer 6 (2), a HIGHER version than the one there. The console's AM (2026-11-24) refuses that too at the first byte (refuse_over is ON, as it): the old child is deleted
+    // as Remove does it - title, user, ticket - and the install made from a clean slot; the record is then the composer of now, at the version AM lists
+    Clean();
+    {
+        Bench b;
+        CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), 0);
+        Guest old;
+        CHECK(FindGuest(kPrepared, &old));
+        const u16 own = static_cast<u16>(old.child_version);
+        old.composer = 5;
+        SetAmVersion(old, static_cast<u16>(own + 1));
+        CHECK(SaveGuest(old));
+        CHECK(MadeByOlderApp(old));  // (composer 5 is older than 6: "to update")
+        b.con.titles[kPrepared].first = static_cast<u16>(own + 1);
+        b.con.calls.clear();
+        b.con.begin_forms.clear();
+        b.con.deleted_ids.clear();
+        b.con.steps.clear();
+        b.con.refuse_over = true;
+        CHECK_EQ(RunJob(Job(Act::Prepare, 0x11), b.in, b.con, nullptr), 0);
+        CHECK(b.con.StepAt("install refused at the first byte over a title that is there: the old child goes first") >= 0 && b.con.deleted_ids.size() == 1 &&
+              b.con.deleted_ids[0] == kAm && b.con.Count("begin") == 2);
+        CHECK(b.con.tickets_dropped.size() == 1 && b.con.tickets_dropped[0] == kAm);  // (the ticket goes with the title, as Remove does it: the second install is from a clean slot)
+        CHECK(b.con.tickets.count(kAm) == 1);                                       // (and the install wrote the new one)
+        CHECK(b.con.titles[kPrepared].first == own + 2);
+        Guest g;
+        CHECK(FindGuest(kPrepared, &g) && g.form == kFormApplication && g.composer == 6 && g.child_version == own && AmVersionOf(g) == own + 2 &&
+              g.state == GuestState::Installed && g.game_version == 0x11 && !MadeByOlderApp(g));
+    }
+    // (1.1.5, the console's 2026-11-23) an Update of our own child that comes out at the version it already has (a record lost and the title adopted, a game
+    // updated with the same child): AM refuses it, so our old child is deleted FIRST (behind its guard, title, user and ticket) and the install made
+    Clean();
+    {
+        Bench b;
+        CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), 0);
+        b.con.calls.clear();
+        b.con.deleted_ids.clear();
+        b.con.steps.clear();
+        b.con.refuse_over = true; // (as the console's AM: the first write over a title that is there is refused)
+        JobNote note;
+        CHECK_EQ(RunJob(Job(Act::Prepare, 0x11), b.in, b.con, &note), 0);
+        CHECK(b.con.StepAt("install refused at the first byte over a title that is there: the old child goes first") >= 0 && b.con.deleted_ids.size() == 1 &&
+              b.con.deleted_ids[0] == kAm);
+        CHECK(b.con.Count("begin") == 2 && b.con.titles.count(kAm) == 1 && b.con.tickets.count(kAm) == 1);
+        Guest g;
+        CHECK(FindGuest(kPrepared, &g) && g.state == GuestState::Installed && g.game_version == 0x11);
+        // ... never a title that is not ours (another product code at the id: refused before anything)
+        b.con.titles[kAm].second = "CTR-P-OTHR";
+        b.con.deleted_ids.clear();
+        CHECK_EQ(RunJob(Job(Act::Prepare, 0x12), b.in, b.con, nullptr), kErrIdTaken);
+        CHECK(b.con.deleted_ids.empty());
+    }
+    // (DPAPP-visible-3) a title of ours at a version HIGHER than the one made (a child of a newer composer, a game's child of a later revision) is refused the same way and
+    // goes the same way; a failure of the second install leaves NO child - said (315 with AM's Result), the record Installed with its title gone (the next look prepares
+    // it again); the next run is a clean slot
+    Clean();
+    {
+        Bench b;
+        CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), 0);
+        b.con.titles[kPrepared].first = static_cast<u16>(b.con.titles[kPrepared].first + 5);
+        b.con.refuse_lower = false;
+        b.con.refuse_over = true;
+        b.con.deleted_ids.clear();
+        b.con.steps.clear();
+        b.con.install_fail_at = b.con.installs + 1; // (the first write is AM's refusal; the second, of the clean slot, fails)
+        JobNote note;
+        CHECK_EQ(RunJob(Job(Act::Prepare, 0x11), b.in, b.con, &note), kErrInstall);
+        CHECK(b.con.StepAt("install refused at the first byte over a title that is there: the old child goes first") >= 0 && b.con.deleted_ids.size() == 1);
+        CHECK(b.con.titles.count(kAm) == 0);  // (no child now)
+        CHECK(note.am_result == static_cast<u32>(kAmRefusal));
+        CHECK(note.old_removed);  // (the page tells that the guest it had is gone: no child now)
+        Guest g;
+        CHECK(FindGuest(kPrepared, &g) && g.state == GuestState::Installed);  // (the record is as before: its title is gone - the next look prepares it)
+        b.con.install_fail_at = -1;
+        b.con.steps.clear();
+        CHECK_EQ(RunJob(Job(Act::Prepare, 0x11), b.in, b.con, nullptr), 0);  // (and the next run is a clean slot: no refusal at all)
+        CHECK(b.con.StepAt("install refused at the first byte over a title that is there: the old child goes first") < 0 && b.con.titles.count(kAm) == 1);
+    }
+    // (DPAPP-visible-3) the old form M3c1 AND the application form both there (a migration cut after the Finish, then an Update): the application one is refused at the first
+    // byte, deleted with its ticket, made again; the M3c1 is left to the Repair of the next look
+    Clean();
+    {
+        Bench b;
+        CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), 0);
+        b.con.titles[kOld] = {b.con.titles[kPrepared].first, b.con.titles[kPrepared].second};  // (the old child of the builds before, still there)
+        b.con.tickets.insert(kOld);
+        b.con.refuse_over = true;
+        b.con.deleted_ids.clear();
+        b.con.steps.clear();
+        CHECK_EQ(RunJob(Job(Act::Prepare, 0x11), b.in, b.con, nullptr), 0);
+        CHECK(b.con.titles.count(kPrepared) == 1 && b.con.deleted_ids.size() >= 1 && b.con.deleted_ids[0] == kAm);  // (the old M3c1 is the Repair of the next look, as before: not this job's)
+        CHECK(b.con.StepAt("install refused at the first byte over a title that is there: the old child goes first") >= 0);
+    }
+    // (the review of 1.1.5) the old child goes first ONLY for AM's own refusal (0xC8E083FC): an error of the SD card, a full card, AM busy or any other Result at
+    // the very first byte leaves the old child where it is and goes the normal way
+    for (int way = 0; way < 4; ++way) {
+        Clean();
+        Bench b;
+        CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), 0);
+        b.con.deleted_ids.clear();
+        b.con.steps.clear();
+        b.con.install_fail_at = b.con.installs; // (the first write of this run)
+        b.con.install_fail_rc = way == 0 ? static_cast<RunResult>(0xC8804478u) : way == 1 ? static_cast<RunResult>(0xC86044D2u) : way == 2 ? static_cast<RunResult>(0xC8A08004u) : static_cast<RunResult>(0xC8A08025u);
+        const int want = way == 0 ? kErrSdIo : way == 1 ? kErrNoSpace : kErrInstall;
+        JobNote failed_note;
+        CHECK_EQ(RunJob(Job(Act::Prepare, 0x11), b.in, b.con, &failed_note), want);
+        CHECK(!failed_note.old_removed);  // (nothing was deleted: the old child is where it was)
+        CHECK(b.con.deleted_ids.empty() && b.con.titles.count(kAm) == 1);
+        CHECK(b.con.StepAt("install refused at the first byte over a title that is there: the old child goes first") < 0);
+        Guest g;
+        CHECK(FindGuest(kPrepared, &g) && g.state == GuestState::Installed && g.game_version == 0x10); // (the record as it was)
+    }
+    // the Result of AM is said to the page (JobNote::am_result) when an install is refused
+    Clean();
+    {
+        Bench b;
+        b.con.refuse_hidden_write = true;
+        JobNote note;
+        CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, &note), kErrInstall);
+        CHECK(note.am_result == static_cast<u32>(kAmRefusal));
+    }
+    // ... the old title of another product code (somebody else's at M3c1's id): never deleted - refused before anything is made (K9.1)
+    Clean();
+    {
+        Bench b;
+        CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), 0);
+        b.con.titles[kOld] = {7, "CTR-N-HBRW"};
+        b.con.calls.clear();
+        CHECK_EQ(RunJob(Job(Act::Prepare, 0x11), b.in, b.con, nullptr), kErrIdTaken);
+        CHECK(b.con.Count("begin") == 0 && b.con.Count("delete") == 0 && b.con.titles.count(kOld) == 1);
+    }
+    // the begin that fails is not a refusal of the form (the review of the build 2f: AM_StartCiaInstall reads nothing of the title): kErrInstall, no record
+    Clean();
+    {
+        Bench b;
         b.con.refuse_hidden_begin = true;
         CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), kErrInstall);
-        CHECK(!memo.load() && b.con.StepAt("hidden form not taken") < 0 && b.con.begin_forms.size() == 1 && b.con.Count("delete") == 0);
+        CHECK(b.con.StepAt("install refused") < 0 && b.con.begin_forms.size() == 1 && b.con.Count("delete") == 0);
         Guest g;
         CHECK(!FindGuest(kPrepared, &g) && b.con.titles.empty());
     }
-    // (DPAPP-2j) the system does not take the hidden form - AM refuses a write or the Finish: NO fallback (no child in HOME, the user's decision),
-    // kErrCannotHide, no memo, nothing of the refused id left (its ticket dropped), no record; AM's own Result in the log. A Finish that leaves it off
-    // the SD card is no refusal (AM said 0): kErrInstallCheck
+    // AM refuses a write or the Finish: a refusal is a refusal (DPAPP-visible: there is no other form to fall to) - kErrInstall, nothing of the refused id
+    // left (its ticket dropped), no record; AM's own Result in the log. A Finish that leaves it off the SD card is no refusal (AM said 0): kErrInstallCheck
     for (int way = 1; way < 4; ++way) {
         Clean();
         Bench b;
-        std::atomic<bool> memo{false};
-        b.in.hidden_refused = &memo;
         b.con.refuse_hidden_write = way == 1;
         b.con.refuse_hidden_finish = way == 2;
         b.con.hidden_not_listed = way == 3;
-        CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), way == 3 ? kErrInstallCheck : kErrCannotHide);
-        CHECK(!memo.load() && b.con.StepAt("fallback: made again in the old form") < 0 && b.con.begin_forms.size() == 1 && b.con.begin_forms[0] == kFormDlpChild);
+        CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), way == 3 ? kErrInstallCheck : kErrInstall);
+        CHECK(b.con.begin_forms.size() == 1 && b.con.begin_forms[0] == kFormApplication);
         CHECK(b.con.Count("open") == 1 && b.con.titles.empty());
-        CHECK(b.con.cancel_forms.size() >= 1 && b.con.cancel_forms[0] == kFormDlpChild); // (THAT pending title of the hidden form cancelled)
+        CHECK(b.con.cancel_forms.size() >= 1 && b.con.cancel_forms[0] == kFormApplication); // (THAT pending title cancelled)
         if (way != 3) {
-            CHECK(b.con.StepAt("hidden form not taken") >= 0 && b.con.tickets.count(kAm) == 0);
+            CHECK(b.con.StepAt("install refused") >= 0 && b.con.tickets.count(kAm) == 0);
             CHECK(b.con.NoteHas("Result 0xC8A08025 (module 32, summary 5, description 37)") && b.con.NoteHas("AM refused it"));
         } else {
-            CHECK(b.con.StepAt("not on the SD card: where AM put it is not looked at") >= 0 && b.con.StepAt("hidden form not taken") < 0);
+            CHECK(b.con.StepAt("not on the SD card: where AM put it is not looked at") >= 0 && b.con.StepAt("install refused") < 0);
         }
         Guest g;
         CHECK(!FindGuest(kPrepared, &g) && !IsFile(PartPath(kPrepared)) && !IsFile(BlockPath(kPrepared)));
-        CHECK(std::string(Phrase(kErrCannotHide)).find("not installed") != std::string::npos && !CanTryAgain(kErrCannotHide));
-        // ... and the next child tries the hidden form again (no memo with the fallback off): never put in HOME by another game's refusal
+        // ... and the next child tries again (no memo, no other form)
         b.con.calls.clear();
         b.con.begin_forms.clear();
         b.con.steps.clear();
         RunJob(Job(Act::Prepare, 0x12), b.in, b.con, nullptr);
-        CHECK(b.con.begin_forms.size() == 1 && b.con.begin_forms[0] == kFormDlpChild && b.con.StepAt("hidden form skipped: refused earlier in this session") < 0);
+        CHECK(b.con.begin_forms.size() == 1 && b.con.begin_forms[0] == kFormApplication);
     }
-    // the memo of a session where the hidden form was refused does nothing with the fallback off: the hidden form is tried
-    Clean();
-    {
-        Bench b;
-        std::atomic<bool> memo{true};
-        b.in.hidden_refused = &memo;
-        CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), 0);
-        CHECK(b.con.begin_forms.size() == 1 && b.con.begin_forms[0] == kFormDlpChild && b.con.StepAt("hidden form skipped: refused earlier in this session") < 0);
-    }
-    // the migration refused: the old child (visible in HOME) stays as it was - never deleted before the new one is there, no fallback made
+    // the migration refused: the old child (M3c1) stays as it was - never deleted before the new one is there; kErrInstall, the record the old child's
     Clean();
     {
         Bench b;
         CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), 0);
-        MakeOtherForm(b, kFormApplication, 1);
+        MakeOtherForm(b, kFormDlpChild, 4);
         b.con.refuse_hidden_finish = true;
         b.con.calls.clear();
         b.con.steps.clear();
         b.con.deleted_ids.clear();
-        // (DPAPP-2j-rev) said as it is: the old guest works and HOME shows it (kErrShownInHome) - never "not installed"
-        CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), kErrShownInHome);
-        CHECK(std::string(Phrase(kErrShownInHome)).find("not installed") == std::string::npos && std::string(Phrase(kErrShownInHome)).find("HOME shows it") != std::string::npos);
-        CHECK(b.con.StepAt("fallback: the old form kept") < 0 && b.con.Count("open") == 1 && b.con.Count("begin") == 1);
-        CHECK(b.con.titles.count(kPrepared) == 1 && b.con.titles.count(kAm) == 0 && std::find(b.con.deleted_ids.begin(), b.con.deleted_ids.end(), kPrepared) == b.con.deleted_ids.end());
+        CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), kErrInstall);
+        CHECK(b.con.Count("open") == 1 && b.con.Count("begin") == 1);
+        CHECK(b.con.titles.count(kOld) == 1 && b.con.titles.count(kPrepared) == 0 && std::find(b.con.deleted_ids.begin(), b.con.deleted_ids.end(), kOld) == b.con.deleted_ids.end());
         Guest g;
-        CHECK(FindGuest(kPrepared, &g) && g.form == kFormApplication && g.composer == 1 && g.state == GuestState::Installed && FormOf(kPrepared) == kFormApplication);
+        CHECK(FindGuest(kPrepared, &g) && g.form == kFormDlpChild && g.composer == 4 && g.state == GuestState::Installed && FormOf(kPrepared) == kFormDlpChild);
     }
-    // the fallback is off (DPAPP-2j): a refusal leaves no child in HOME (kErrCannotHide)
-    CHECK(!kFallbackToApplicationForm);
-    // a hidden child that AM took before: a Finish that fails over it is a fault of the moment (kErrInstall), never the fallback
+    // a child of the form made that AM took before: a Finish that fails over it is a fault of the moment (kErrInstall) - the old child stays, the record too
     Clean();
     {
         Bench b;
@@ -1317,100 +1510,102 @@ static void TestForms() {
         CHECK_EQ(RunJob(Job(Act::Prepare, 0x11), b.in, b.con, nullptr), kErrInstall);
         CHECK(b.con.begin_forms.size() == 1 && b.con.titles.count(kAm) == 1);
         Guest g;
-        CHECK(FindGuest(kPrepared, &g) && g.form == kFormDlpChild && g.game_version == 0x10);
+        CHECK(FindGuest(kPrepared, &g) && g.form == kFormApplication && g.game_version == 0x10);
     }
-    // ... and a hidden child whose title was taken away by hand (the review of the build 2f: the fallback looked at prev_installed only, the memo at
-    // the record): a write refused over it is a fault of the moment too - kErrInstall, no memo, no fallback, the record of the hidden form kept
+    // ... and a child whose title was taken away by hand: a write refused over it is a fault of the moment too - kErrInstall, the record kept
     Clean();
     {
         Bench b;
-        std::atomic<bool> memo{false};
-        b.in.hidden_refused = &memo;
         CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), 0);
         b.con.titles.clear();
         b.con.refuse_hidden_write = true;
         b.con.begin_forms.clear();
         b.con.deleted_ids.clear();
         CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), kErrInstall);
-        CHECK(!memo.load() && b.con.StepAt("hidden form not taken") < 0 && b.con.begin_forms.size() == 1 && b.con.deleted_ids.empty());
+        CHECK(b.con.StepAt("install refused") >= 0 && b.con.begin_forms.size() == 1);
         Guest g;
-        CHECK(FindGuest(kPrepared, &g) && g.form == kFormDlpChild && g.state == GuestState::Installed && FormOf(kPrepared) == kFormDlpChild);
+        CHECK(FindGuest(kPrepared, &g) && g.form == kFormApplication && g.state == GuestState::Installed && FormOf(kPrepared) == kFormApplication);
     }
     // a migration whose old title's product code does not read: the build 2h's R6 - a LISTED title whose code does not read is never deleted on the
     // record alone (only a Broken one; the fake lists Present titles): kept and said ("old form unverified: kept"), the new one made
     Clean();
     {
         Bench b;
-        std::atomic<bool> memo{false};
-        b.in.hidden_refused = &memo;
         CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), 0);
-        MakeOtherForm(b, kFormApplication, 1); // (DPAPP-2j: a child of the old form, as the 2i left them - the fallback is off: made by hand)
-        Guest old;
-        CHECK(FindGuest(kPrepared, &old));
-        old.composer = 1;
-        CHECK(SaveGuest(old));
-        b.con.titles[kPrepared].second = ""; // (listed, its code unread)
-        b.in.hidden_refused = nullptr;
+        MakeOtherForm(b, kFormDlpChild, 4);
+        b.con.titles[kOld].second = ""; // (listed, its code unread)
         b.con.deleted_ids.clear();
         CHECK_EQ(RunJob(Job(Act::Prepare, 0x11), b.in, b.con, nullptr), 0);
-        CHECK(b.con.deleted_ids.empty() && b.con.titles.count(kPrepared) == 1 && b.con.titles.count(kAm) == 1 && b.con.StepAt("old form unverified: kept") >= 0);
+        CHECK(b.con.deleted_ids.empty() && b.con.titles.count(kOld) == 1 && b.con.titles.count(kPrepared) == 1 && b.con.StepAt("old form unverified: kept") >= 0);
     }
-    // a stop in the middle of a migration: the old child is untouched, the record as it was (the old form)
+    // a stop in the middle of a migration: the old child is untouched, the record as it was (M3c1)
     Clean();
     {
         Bench b;
-        std::atomic<bool> memo{false};
-        b.in.hidden_refused = &memo;
         CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), 0);
-        MakeOtherForm(b, kFormApplication, 1); // (DPAPP-2j: a child of the old form, as the 2i left them - the fallback is off: made by hand)
-        Guest old;
-        CHECK(FindGuest(kPrepared, &old));
-        old.composer = 1;
-        CHECK(SaveGuest(old));
-        memo.store(false);
+        MakeOtherForm(b, kFormDlpChild, 4);
         b.con.stop = true;
         CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), kErrCancel);
         Guest g;
-        CHECK(FindGuest(kPrepared, &g) && g.form == kFormApplication && g.composer == 1 && g.state == GuestState::Installed && FormOf(kPrepared) == kFormApplication);
-        CHECK(b.con.titles.count(kPrepared) == 1 && b.con.titles.count(kAm) == 0 && b.con.Count("delete") == 0);
+        CHECK(FindGuest(kPrepared, &g) && g.form == kFormDlpChild && g.composer == 4 && g.state == GuestState::Installed && FormOf(kPrepared) == kFormDlpChild);
+        CHECK(b.con.titles.count(kOld) == 1 && b.con.titles.count(kPrepared) == 0 && b.con.Count("delete") == 0);
     }
     // Remove: the record's form, and the other form's id when it is ours (the same product code); never one of another product
     Clean();
     {
         Bench b;
         CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), 0);
-        b.con.titles[kPrepared] = b.con.titles[kAm]; // (the half of a migration that was cut)
+        b.con.titles[kOld] = b.con.titles[kAm]; // (the half of a migration that was cut)
         b.con.deleted_ids.clear();
         CHECK_EQ(RunJob(Job(Act::Remove), b.in, b.con, nullptr), 0);
-        CHECK(b.con.deleted_ids.size() == 2 && b.con.deleted_ids[0] == kAm && b.con.deleted_ids[1] == kPrepared && b.con.titles.empty());
-        CHECK(!IsFile(GuestPath(kPrepared)) && !IsOwnedGuestTid(kAm) && !IsOwnedGuestTid(kPrepared));
+        CHECK(b.con.deleted_ids.size() == 2 && b.con.deleted_ids[0] == kAm && b.con.deleted_ids[1] == kOld && b.con.titles.empty());
+        CHECK(!IsFile(GuestPath(kPrepared)) && !IsOwnedGuestTid(kAm) && !IsOwnedGuestTid(kOld));
         Clean();
         Bench c;
         CHECK_EQ(RunJob(Job(Act::Prepare), c.in, c.con, nullptr), 0);
-        c.con.titles[kPrepared] = {7, "CTR-N-HBRW"};
+        c.con.titles[kOld] = {7, "CTR-N-HBRW"};
         c.con.deleted_ids.clear();
         CHECK_EQ(RunJob(Job(Act::Remove), c.in, c.con, nullptr), 0);
-        CHECK(c.con.deleted_ids.size() == 1 && c.con.deleted_ids[0] == kAm && c.con.titles.count(kPrepared) == 1 && c.con.StepAt("other form not ours: kept") >= 0);
+        CHECK(c.con.deleted_ids.size() == 1 && c.con.deleted_ids[0] == kAm && c.con.titles.count(kOld) == 1 && c.con.StepAt("other form not ours: kept") >= 0);
     }
-    // Repair: the other form's id of our child goes; Adopt: the hidden form first
+    // Repair: the other form's id of our child goes; Adopt: the form made first
     Clean();
     {
         Bench b;
         CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), 0);
-        b.con.titles[kPrepared] = b.con.titles[kAm];
+        b.con.titles[kOld] = b.con.titles[kAm];
         b.con.deleted_ids.clear();
         CHECK_EQ(RunJob(Job(Act::Repair), b.in, b.con, nullptr), 0);
-        CHECK(b.con.deleted_ids.size() == 1 && b.con.deleted_ids[0] == kPrepared && b.con.titles.count(kAm) == 1 && b.con.StepAt("repair: other form removed") >= 0);
+        CHECK(b.con.deleted_ids.size() == 1 && b.con.deleted_ids[0] == kOld && b.con.titles.count(kAm) == 1 && b.con.StepAt("repair: other form removed") >= 0);
     }
     Clean();
     {
         Bench b;
         CHECK_EQ(RunJob(Job(Act::Probe), b.in, b.con, nullptr), 0);
         const ChildSeen s = LoadChildrenCache()[0];
-        b.con.titles[kAm] = {s.child_version, std::string(s.product, 15)};
+        // a title at the application id at the child's own version (a black one, a record lost) or at the raise: ours by its code - adopted, made again by the
+        // next look (composer 0), the record naming the version AM lists. At the raise only a composer that makes children visible makes it: the record says that
+        // composer (VersionAdd of it is the raise), so the adopted child is not "to update" (1.1.5, the console's 2026-11-23)
+        for (const u16 listed : {s.child_version, static_cast<u16>(s.child_version + 1), static_cast<u16>(s.child_version + VersionAdd(kComposerVersion))}) {
+            b.con.titles.clear();
+            b.con.titles[kAm] = {listed, std::string(s.product, 15)};
+            CHECK_EQ(RunJob(Job(Act::Adopt), b.in, b.con, nullptr), 0);
+            Guest g;
+            CHECK(FindGuest(kPrepared, &g) && g.form == kFormApplication && g.composer == (listed == s.child_version ? 0 : kVisibleSince - 1 + (listed - s.child_version)) && IsOwnedGuestTid(kAm) &&
+                  FormOf(kPrepared) == kFormApplication);
+            CHECK(g.child_version == s.child_version && g.am_version_known && AmVersionOf(g) == listed);
+            CHECK_EQ(RunJob(Job(Act::Remove), b.in, b.con, nullptr), 0);
+        }
+        // another version: not this child - never taken
+        b.con.titles.clear();
+        b.con.titles[kAm] = {static_cast<u16>(s.child_version + 1 + VersionAdd(kComposerVersion)), std::string(s.product, 15)};
+        CHECK_EQ(RunJob(Job(Act::Adopt), b.in, b.con, nullptr), kErrIdTaken);
+        // M3c1's title, the old child of a lost record: adopted in its own form (the next look migrates it)
+        b.con.titles.clear();
+        b.con.titles[kOld] = {s.child_version, std::string(s.product, 15)};
         CHECK_EQ(RunJob(Job(Act::Adopt), b.in, b.con, nullptr), 0);
         Guest g;
-        CHECK(FindGuest(kPrepared, &g) && g.form == kFormDlpChild && g.composer == 0 && IsOwnedGuestTid(kAm) && FormOf(kPrepared) == kFormDlpChild);
+        CHECK(FindGuest(kPrepared, &g) && g.form == kFormDlpChild && g.composer == 0 && AmVersionOf(g) == s.child_version);
     }
 }
 
@@ -1470,11 +1665,36 @@ static void TestGames(const Guest& installed) {
     Guest rec = installed;
     s.guest = &rec;
     s.present = true;
+    s.prepared_installed = true; // (AM lists the child: a record whose title is gone is "not prepared", below)
     CHECK(ShownOf(s, nullptr, Act::Nothing) == Shown::On);
     CHECK(ShownOf(s, nullptr, Act::Check) == Shown::On);       // (the check runs quietly when the page Download Play opens)
     CHECK(ShownOf(s, &failure, Act::Nothing) == Shown::NotRead); // (the review of spec 9) the look at the game's new version failed: not On for ever
     CHECK(ShownOf(s, &failure, Act::Prepare) == Shown::ToUpdate);
     CHECK(ShownOf(s, nullptr, Act::Prepare) == Shown::ToUpdate);
+    {
+        // (1.1.5, the console's 2026-11-23) a child deleted with FBI leaves its record: AM does not list it - "not prepared" (Off, A prepares it), never "to update", never "On"
+        Seen gone = s;
+        gone.am_known = true;
+        gone.prepared_installed = false;
+        CHECK(ShownOf(gone, nullptr, Act::Prepare) == Shown::Off && ShownOf(gone, nullptr, Act::Nothing) == Shown::Off && ShownOf(gone, &failure, Act::Prepare) == Shown::Off);
+        gone.am_known = false; // (AM said nothing: nothing is decided on a failure)
+        CHECK(ShownOf(gone, nullptr, Act::Prepare) == Shown::ToUpdate);
+        gone.am_known = true;
+        gone.present = false; // (the game itself is gone: the record's own removal)
+        CHECK(ShownOf(gone, nullptr, Act::Remove) == Shown::Hidden && ShownOf(gone, nullptr, Act::Nothing) == Shown::Hidden); // (not listed, as the counters say)
+        Guest running = installed;
+        running.state = GuestState::Preparing; // (a run that died: "to update" as ever)
+        gone.guest = &running;
+        gone.present = true;
+        CHECK(ShownOf(gone, nullptr, Act::Prepare) == Shown::ToUpdate);
+        // the counters: ready only when AM still lists the title (Unknown counts: nothing is decided on a failure of AM)
+        CHECK(CountsAsReady(installed, true, Presence::Present) && CountsAsReady(installed, true, Presence::Broken) && CountsAsReady(installed, true, Presence::Unknown));
+        CHECK(!CountsAsReady(installed, true, Presence::Absent) && !CountsAsReady(installed, false, Presence::Present) && !CountsAsReady(running, true, Presence::Present));
+        // (DPAPP-visible-3, the console's 2026-11-24) a removal tells about the guests that are THERE - "Remove all N", the megabytes - and a record whose title was deleted with
+        // FBI is no guest: not counted (it is cleaned up in silence by the same removal). A guest that is being made or removed and is there counts; Unknown counts
+        CHECK(RemovalCounts(true, Presence::Present) && RemovalCounts(true, Presence::Broken) && RemovalCounts(true, Presence::Unknown));
+        CHECK(!RemovalCounts(true, Presence::Absent) && !RemovalCounts(false, Presence::Present) && !RemovalCounts(false, Presence::Absent));
+    }
     {
         Seen c; // the game was updated: a Check, once; one that failed with this boot9.bin is not made again by itself
         c.game = rec.game;
@@ -1588,16 +1808,17 @@ static void TestIds2h() {
         int err;
     };
     const Case cases[] = {
-        {"SD, the system id", [](Fake& f) { f.titles[kAm] = {7, "CTR-N-HBRW"}; }, kErrIdTaken},
-        {"SD, the key", [](Fake& f) { f.titles[kPrepared] = {7, "CTR-N-HBRW"}; }, kErrIdTaken},
-        {"SD, M3c1's id", [](Fake& f) { f.titles[kM3c1] = {7, "CTR-N-HBRW"}; }, kErrIdTaken},
-        {"NAND, the system id", [](Fake& f) { f.nand.insert(kAm); }, kErrIdSystem},
-        {"NAND, the key", [](Fake& f) { f.nand.insert(kPrepared); }, kErrIdSystem},
+        {"SD, the made id", [](Fake& f) { f.titles[kAm] = {7, "CTR-N-HBRW"}; }, kErrIdTaken},
+        {"SD, M3c1's id", [](Fake& f) { f.titles[kOld] = {7, "CTR-N-HBRW"}; }, kErrIdTaken},
+        {"SD, the system form's id", [](Fake& f) { f.titles[kM3c1] = {7, "CTR-N-HBRW"}; }, kErrIdTaken},
+        {"NAND, the made id", [](Fake& f) { f.nand.insert(kAm); }, kErrIdSystem},
+        {"NAND, M3c1's id", [](Fake& f) { f.nand.insert(kOld); }, kErrIdSystem},
+        {"NAND, the system form's id", [](Fake& f) { f.nand.insert(kM3c1); }, kErrIdSystem},
         {"NAND, a title begun", [](Fake& f) { f.pending_nand.insert(kAm); }, kErrIdSystem},
         {"a ticket of another title", [](Fake& f) { f.tickets.insert(kAm); }, kErrIdTicket},
         {"the game card", [](Fake& f) { f.card.insert(kAm); }, kErrIdTaken},
         {"a closed game still in memory (the key)", [](Fake& f) { f.processes.insert(kPrepared); }, kErrIdRunning},
-        {"a process of the system id, another low byte", [](Fake& f) { f.processes.insert(kAm | 0x3F); }, kErrIdRunning},
+        {"a process of the key, another low byte", [](Fake& f) { f.processes.insert(kAm | 0x3F); }, kErrIdRunning},
         {"a title begun by nobody of ours", [](Fake& f) { f.pending_sd.insert(kAm); }, kErrIdTaken},
         {"a list of AM not read", [](Fake& f) { f.ids_fail_from = 0; }, kErrInstall},
     };
@@ -1609,7 +1830,7 @@ static void TestIds2h() {
         CHECK_EQ(rc, c.err);
         Guest g;
         const bool clean = b.con.Count("begin") == 0 && b.con.Count("open") == 0 && b.con.Count("delete") == 0 && !FindGuest(kPrepared, &g) &&
-                           !IsOwnedGuestTid(kPrepared) && b.con.titles.count(kAm) == (c.err == kErrIdTaken && std::string(c.what) == "SD, the system id" ? 1u : 0u);
+                           !IsOwnedGuestTid(kPrepared) && b.con.titles.count(kAm) == (c.err == kErrIdTaken && std::string(c.what) == "SD, the made id" ? 1u : 0u);
         CHECK(clean);
         if (rc != c.err || !clean) {
             std::fprintf(stderr, "    (case: %s)\n", c.what);
@@ -1626,14 +1847,14 @@ static void TestIds2h() {
         b.in.ids = &cache;
         CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), kErrIdStale);
         CHECK(b.con.Count("begin") == 0 && b.con.Count("open") == 0 && !IsFile(GuestPath(kPrepared)));
-        CHECK(SlotIn(cache, kPrepared).mask[kFormDlpChild] == 0); // (the cache took what the console says)
+        CHECK(SlotIn(cache, kPrepared).mask[kHiddenForm] == 0); // (the cache took what the console says)
         bool said = false;
         for (const std::string& n : b.con.id_notes) {
-            said = said || (n.find("the cache said dlp sd") != std::string::npos && n.find("the console says dlp -") != std::string::npos); // (DPAPP-2j: M3c1 first)
+            said = said || (n.find("the cache said app sd") != std::string::npos && n.find("the console says app -") != std::string::npos); // (DPAPP-visible: the application form first)
         }
         CHECK(said);
         CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), 0);
-        CHECK(b.con.titles.count(kAm) == 1 && SlotIn(cache, kPrepared).mask[kFormDlpChild] == (SrcBit(kSrcSd) | SrcBit(kSrcTicket)));
+        CHECK(b.con.titles.count(kAm) == 1 && SlotIn(cache, kPrepared).mask[kHiddenForm] == (SrcBit(kSrcSd) | SrcBit(kSrcTicket)));
     }
     // a change between the first guard and AM (a ticket of somebody else's comes while the child is composed): stopped before the Begin, the record
     // undone, nothing of AM written
@@ -1676,7 +1897,7 @@ static void TestIds2h() {
         CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), kErrPutInNand);
         Guest g;
         CHECK(b.con.Count("begin") == 1 && b.con.Count("delete") == 0 && b.con.nand.count(kAm) == 1 && !FindGuest(kPrepared, &g));
-        CHECK(b.con.StepAt("NAND after the install: PRESENT") >= 0 && b.con.StepAt("hidden form not taken") < 0);
+        CHECK(b.con.StepAt("NAND after the install: PRESENT") >= 0 && b.con.StepAt("install refused") < 0);
         // ... and from then on the slot is the NAND's: every install refused before anything (R2)
         b.con.finish_to_nand = false;
         b.con.calls.clear();
@@ -1689,7 +1910,7 @@ static void TestIds2h() {
     {
         Bench b;
         b.con.refuse_hidden_finish = true;
-        CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), kErrCannotHide);
+        CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), kErrInstall);
         CHECK(b.con.tickets_dropped.size() == 1 && b.con.tickets_dropped[0] == kAm && b.con.tickets.count(kAm) == 0);
         CHECK(b.con.begin_forms.size() == 1 && b.con.titles.empty());
         Guest g;
@@ -1721,8 +1942,6 @@ static void TestIds2h() {
     Clean();
     {
         Bench b;
-        std::atomic<bool> memo{false};
-        b.in.hidden_refused = &memo;
         CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), 0);
         MakeOtherForm(b, kFormApplication, 1); // (DPAPP-2j: a child of the old form, as the 2i left them - the fallback is off: made by hand)
         Guest g;
@@ -1761,13 +1980,13 @@ static void TestIds2h() {
         b.con.folders.clear();
         b.con.steps.clear();
         CHECK_EQ(RunJob(Job(Act::Prepare, 0x11), b.in, b.con, nullptr), 0);
-        CHECK(b.con.begin_forms.size() == 1 && b.con.begin_forms[0] == kFormDlpChild);
+        CHECK(b.con.begin_forms.size() == 1 && b.con.begin_forms[0] == kHiddenForm);
         CHECK(b.con.titles.count(kAm) == 1 && b.con.titles.count(kM3c1) == 0 && b.con.deleted_ids.size() == 1 && b.con.deleted_ids[0] == kM3c1);
         CHECK(b.con.tickets_dropped.size() == 1 && b.con.tickets_dropped[0] == kM3c1);
         CHECK(b.con.StepAt("old form removed (the system form of the build 2h)") > b.con.StepAt("media after the install: SD"));
         CHECK(b.con.folders.size() == 2 && b.con.folders[0].first == kPrepared && b.con.folders[0].second && b.con.folders[1].first == kM3c1 &&
               !b.con.folders[1].second); // (the key's folder first, the system id's taken away after it)
-        CHECK(FindGuest(kPrepared, &g) && g.form == kFormDlpChild && g.composer == kComposerVersion && FormOf(kPrepared) == kFormDlpChild && AmTitleOf(kPrepared) == kAm);
+        CHECK(FindGuest(kPrepared, &g) && g.form == kHiddenForm && g.composer == kComposerVersion && FormOf(kPrepared) == kHiddenForm && AmTitleOf(kPrepared) == kAm);
     }
     // ... a closed game of M3c1 still in memory (the 2g zombie): refused before anything, "restart the console"
     Clean();
@@ -1842,8 +2061,8 @@ static void TestIds2h() {
         b.con.refuse_hidden_finish = true;
         b.con.begin_forms.clear();
         b.con.deleted_ids.clear();
-        CHECK_EQ(RunJob(Job(Act::Prepare, 0x11), b.in, b.con, nullptr), kErrCannotHide);
-        CHECK(b.con.begin_forms.size() == 1 && b.con.begin_forms[0] == kFormDlpChild);
+        CHECK_EQ(RunJob(Job(Act::Prepare, 0x11), b.in, b.con, nullptr), kErrInstall);
+        CHECK(b.con.begin_forms.size() == 1 && b.con.begin_forms[0] == kHiddenForm);
         CHECK(b.con.titles.count(kPrepared) == 0 && b.con.titles.count(kM3c1) == 1 && b.con.StepAt("fallback: the old form kept") < 0);
         CHECK(FindGuest(kPrepared, &g) && g.form == kFormSystem && g.composer == 2 && g.state == GuestState::Installed);
         for (const u8 f : b.con.begin_forms) {
@@ -1866,7 +2085,7 @@ static void TestIds2h() {
         CHECK_EQ(RunJob(Job(Act::Prepare, 0x11), b.in, b.con, nullptr), 0);
         CHECK(b.con.stop && b.con.titles.count(kAm) == 1 && b.con.titles[kAm].first == made && b.con.Count("finish") == 2);
         Guest g;
-        CHECK(FindGuest(kPrepared, &g) && g.state == GuestState::Installed && g.child_version == made);
+        CHECK(FindGuest(kPrepared, &g) && g.state == GuestState::Installed && AmVersionOf(g) == made); // (the version AM lists: the child's own + the composer's raise)
     }
     // Adopt: never with an id of the slot in the NAND, in a process, on the card
     Clean();
@@ -1884,7 +2103,7 @@ static void TestIds2h() {
         CHECK_EQ(RunJob(Job(Act::Adopt), b.in, b.con, nullptr), kErrIdTaken);
         b.con.card.clear();
         CHECK_EQ(RunJob(Job(Act::Adopt), b.in, b.con, nullptr), 0);
-        CHECK(FindGuest(kPrepared, &g) && g.form == kFormDlpChild && !g.ticket_known);
+        CHECK(FindGuest(kPrepared, &g) && g.form == kHiddenForm && !g.ticket_known);
     }
 }
 
@@ -1965,7 +2184,7 @@ static void TestIds2hRev() {
         CHECK_EQ(RunJob(Job(Act::Prepare, 0x11), b.in, b.con, nullptr), 0);
         CHECK(b.con.titles.count(kAm) == 1 && b.con.titles.count(kM3c1) == 0);
         // (R2) when M3c1's title was deleted the record was already the new child's: Installed, in the system form
-        CHECK(b.con.record_state_at_delete == static_cast<int>(GuestState::Installed) && b.con.record_form_at_delete == kFormDlpChild);
+        CHECK(b.con.record_state_at_delete == static_cast<int>(GuestState::Installed) && b.con.record_form_at_delete == kHiddenForm);
     }
     // a removal whose title is gone: the ticket the record says is ours goes with it; with the tickets' list not read the record stays (Removing)
     for (int unread = 0; unread < 2; ++unread) {
@@ -2020,7 +2239,7 @@ static void TestIds2hRev() {
         Guest g;
         CHECK(b.con.Count("begin") == 1 && b.con.Count("delete") == 0 && !FindGuest(kPrepared, &g));
         CHECK(b.con.StepAt("NAND after the install: NOT READ") >= 0 && b.con.StepAt("not on the SD card, the NAND not read: nothing more done") >= 0);
-        CHECK(b.con.StepAt("hidden form not taken") < 0);
+        CHECK(b.con.StepAt("install refused") < 0);
     }
     // ... read and absent: AM answered 0 and does not list it - no refusal of the form, no fallback (DPAPP-2j): kErrInstallCheck, its ticket dropped
     Clean();
@@ -2028,7 +2247,7 @@ static void TestIds2hRev() {
         Bench b;
         b.con.hidden_not_listed = true;
         CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), kErrInstallCheck);
-        CHECK(b.con.StepAt("NAND after the install: absent") >= 0 && b.con.StepAt("hidden form not taken") < 0 && b.con.tickets.count(kAm) == 0);
+        CHECK(b.con.StepAt("NAND after the install: absent") >= 0 && b.con.StepAt("install refused") < 0 && b.con.tickets.count(kAm) == 0);
         Guest g;
         CHECK(!FindGuest(kPrepared, &g));
     }
@@ -2044,7 +2263,7 @@ static void TestSec2h() {
     {
         Bench b;
         b.con.refuse_hidden_finish = true;
-        CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), kErrCannotHide);
+        CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), kErrInstall);
         CHECK(b.con.record_at_open.size() == 1 && b.con.record_at_open[0].empty());
         Guest g;
         CHECK(!FindGuest(kPrepared, &g) && b.con.tickets.count(kAm) == 0);
@@ -2064,7 +2283,7 @@ static void TestSec2h() {
         CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), kErrCancel);
         Guest g;
         CHECK(b.con.tickets.count(kAm) == 1 && b.con.tickets_dropped.empty());
-        CHECK(FindGuest(kPrepared, &g) && g.state == GuestState::Removing && g.form == kFormDlpChild && TicketWordHere(g) && g.ticket_ours &&
+        CHECK(FindGuest(kPrepared, &g) && g.state == GuestState::Removing && g.form == kHiddenForm && TicketWordHere(g) && g.ticket_ours &&
               IsOwnedGuestTid(kPrepared));
         b.con.on_read = nullptr;
         b.con.ids_fail_from = -1;
@@ -2120,7 +2339,7 @@ static void TestSec2h() {
         CHECK(b.con.StepAt("old form removed (the system form of the build 2h)") < 0);
         // the record on the card is still the migration's: the start keeps the new child (KeepNew: the old form is never installed again, DPAPP-2j),
         // never takes it away alone
-        CHECK(FindGuest(kPrepared, &g) && g.state == GuestState::Preparing && g.prev_other && g.prev_other_form == kFormSystem && g.form == kFormDlpChild);
+        CHECK(FindGuest(kPrepared, &g) && g.state == GuestState::Preparing && g.prev_other && g.prev_other_form == kFormSystem && g.form == kHiddenForm);
         CHECK(DecideAtStart(g, Presence::Present, b.con.titles[kAm].first, b.con.titles[kAm].second.c_str(), Presence::Present, b.con.titles[kM3c1].first,
                             b.con.titles[kM3c1].second.c_str()) == StartAct::KeepNew);
     }
@@ -2128,8 +2347,6 @@ static void TestSec2h() {
     Clean();
     {
         Bench b;
-        std::atomic<bool> memo{false};
-        b.in.hidden_refused = &memo;
         b.con.install_fail_at = 1;
         b.con.on_install_fail = [](Fake& f) {
             f.free = 1024; // (the card full when AM refuses the write)
@@ -2137,39 +2354,33 @@ static void TestSec2h() {
         };
         CHECK_EQ(RunJob(Job(Act::Prepare), b.in, b.con, nullptr), kErrNoSpace);
         Guest g;
-        CHECK(!memo.load() && b.con.begin_forms.size() == 1 && b.con.StepAt("hidden form not taken") < 0 && !FindGuest(kPrepared, &g));
+        CHECK(b.con.begin_forms.size() == 1 && b.con.StepAt("install refused") < 0 && !FindGuest(kPrepared, &g));
         CHECK(b.con.StepAt("install write: the SD card is full") >= 0);
         // ... with room left the same refusal of the write is AM's: kErrCannotHide (DPAPP-2j: no memo, no fallback)
         Clean();
         Bench b2;
-        std::atomic<bool> memo2{false};
-        b2.in.hidden_refused = &memo2;
         b2.con.refuse_hidden_write = true;
-        CHECK_EQ(RunJob(Job(Act::Prepare), b2.in, b2.con, nullptr), kErrCannotHide);
-        CHECK(!memo2.load() && b2.con.begin_forms.size() == 1);
+        CHECK_EQ(RunJob(Job(Act::Prepare), b2.in, b2.con, nullptr), kErrInstall);
+        CHECK(b2.con.begin_forms.size() == 1);
         // ... and a Finish refused with the card full: no memo, no fallback
         Clean();
         Bench b3;
-        std::atomic<bool> memo3{false};
-        b3.in.hidden_refused = &memo3;
         b3.con.refuse_hidden_finish = true;
         b3.con.on_finish = [](Fake& f) {
             f.free = 1024;
             f.free_back_at_cancel = 1ull << 34; // (DPAPP-2h-sec, second pass: read before the cancel)
         };
         CHECK_EQ(RunJob(Job(Act::Prepare), b3.in, b3.con, nullptr), kErrNoSpace);
-        CHECK(!memo3.load() && b3.con.begin_forms.size() == 1 && b3.con.StepAt("install finish: the SD card is full") >= 0 &&
-              b3.con.StepAt("hidden form not taken") < 0);
+        CHECK(b3.con.begin_forms.size() == 1 && b3.con.StepAt("install finish: the SD card is full") >= 0 &&
+              b3.con.StepAt("install refused") < 0);
         // ... and a Finish refused with room at that moment but too little for the fallback after it: no memo, no fallback (the check after the cancel)
         Clean();
         Bench b4;
-        std::atomic<bool> memo4{false};
-        b4.in.hidden_refused = &memo4;
         b4.con.refuse_hidden_finish = true;
         b4.con.on_finish = [](Fake& f) { f.free = (4ull << 20) + 1; };
         CHECK_EQ(RunJob(Job(Act::Prepare), b4.in, b4.con, nullptr), kErrNoSpace);
-        CHECK(!memo4.load() && b4.con.begin_forms.size() == 1 && b4.con.StepAt("install finish: the SD card is full") < 0 &&
-              b4.con.StepAt("hidden form not taken: the SD card is full, no fallback") >= 0);
+        CHECK(b4.con.begin_forms.size() == 1 && b4.con.StepAt("install finish: the SD card is full") < 0 &&
+              b4.con.StepAt("install refused: the SD card is full") >= 0);
     }
     // F5 (the fake as the console): a delete AM did not do keeps the ticket of the title still listed; the record stays (Removing)
     Clean();
@@ -2268,7 +2479,7 @@ static void TestSec2hSecond() {
 
 // (DPAPP-2j, R-D) an error of the SD card in the middle of the install is no refusal of the form: the Result AM or FS gave is in the log, and it
 // says which - FS/FSI/SDMC (and a short write) kErrSdIo, FS 210 kErrNoSpace, AM's state (4) and a number of no module kErrInstall; only AM's
-// own refusal is kErrCannotHide. Never the memo, never a fallback; nothing of the run left (no record, no ticket, no work file)
+// own refusal is kErrInstall with the step "install refused". Never a fallback; nothing of the run left (no record, no ticket, no work file)
 static void TestSdErrors2j() {
     struct Case {
         RunResult rc;
@@ -2283,14 +2494,12 @@ static void TestSdErrors2j() {
         {static_cast<RunResult>(0xC86044D2u), kErrNoSpace, "the SD card is full"},    // FS 210 (partition full)
         {static_cast<RunResult>(0xC8A08004u), kErrInstall, "AM was busy"},            // AM 4 (its state)
         {static_cast<RunResult>(0x00000123u), kErrInstall, "not known"},              // no module (DPAPP-2j-rev: no code of 3DS Link's - 300-330 are its own)
-        {kAmRefusal, kErrCannotHide, "AM refused it"},                                // AM's own refusal
+        {kAmRefusal, kErrInstall, "AM refused it"},                                   // AM's own refusal
     };
     for (const Case& k : cases) {
         for (int at_finish = 0; at_finish < 2; ++at_finish) {
             Clean();
             Bench b;
-            std::atomic<bool> memo{false};
-            b.in.hidden_refused = &memo;
             b.con.ticket_at_write = true;
             if (at_finish) {
                 b.con.finish_rc = k.rc;
@@ -2301,11 +2510,11 @@ static void TestSdErrors2j() {
             const RunResult rc = RunJob(Job(Act::Prepare), b.in, b.con, nullptr);
             CHECK_EQ(rc, k.err);
             CHECK(b.con.NoteHas("Result 0x" + HexDigits(static_cast<u32>(k.rc), 8)) && b.con.NoteHas(k.word));
-            CHECK(b.con.NoteHas(at_finish ? "guest: install finish 000400010F8F8200" : "guest: install write 000400010F8F8200"));
+            CHECK(b.con.NoteHas(at_finish ? "guest: install finish 000400000F8F8200" : "guest: install write 000400000F8F8200"));
             Guest g;
-            CHECK(!memo.load() && b.con.begin_forms.size() == 1 && b.con.StepAt("fallback: made again in the old form") < 0 && !FindGuest(kPrepared, &g));
+            CHECK(b.con.begin_forms.size() == 1 && b.con.StepAt("fallback: made again in the old form") < 0 && !FindGuest(kPrepared, &g));
             CHECK(b.con.tickets.count(kAm) == 0 && !IsFile(PartPath(kPrepared)) && b.con.titles.empty());
-            CHECK((k.err == kErrCannotHide) == (b.con.StepAt("hidden form not taken") >= 0)); // (only AM's refusal is the form's)
+            CHECK((k.rc == kAmRefusal) == (b.con.StepAt("install refused") >= 0)); // (only AM's own refusal is a refusal of the child: the step says it)
             if (rc != k.err) {
                 for (const std::string& n : b.con.notes) {
                     std::fprintf(stderr, "    note: %s\n", n.c_str());
@@ -2340,9 +2549,9 @@ static void TestSdErrors2j() {
         b.con.notes.clear();
         CHECK_EQ(RunJob(Job(Act::Prepare, 0x11), b.in, b.con, nullptr), k == 0 ? kErrSdIo : kErrNoSpace);
         CHECK(b.con.Count("finish") == 1 && b.con.Count("delete") == 1 && b.con.Count("begin") == 2);
-        CHECK(b.con.NoteHas("guest: install write again 000400010F8F8200: Result 0x" + HexDigits(bad, 8)));
+        CHECK(b.con.NoteHas("guest: install write again 000400000F8F8200: Result 0x" + HexDigits(bad, 8)));
         CHECK(!b.con.NoteHas("Result 0x0000013B") && !b.con.NoteHas("Result 0x0000014A") && !b.con.NoteHas("Result 0x00000137"));
-        CHECK(b.con.NoteHas("guest: install finish 000400010F8F8200: 3DS Link's own code " + std::to_string(k == 0 ? kErrSdIo : kErrNoSpace)));
+        CHECK(b.con.NoteHas("guest: install finish 000400000F8F8200: 3DS Link's own code " + std::to_string(k == 0 ? kErrSdIo : kErrNoSpace)));
     }
 }
 

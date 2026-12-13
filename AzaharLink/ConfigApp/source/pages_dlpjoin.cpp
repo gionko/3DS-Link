@@ -36,7 +36,7 @@ using namespace ui;
 
 namespace {
 
-constexpr const char* kTitle = "Download Play > Join lobby";
+constexpr const char* kTitle = "Download Play"; // (DPAPP-visible-3: the top bar says "Download Play" alone; the bar of the touch screen says how the search goes)
 constexpr const char* kShortTitle = "Download Play";
 constexpr std::size_t kIconUnits = static_cast<std::size_t>(setup::kLargeIcon) * setup::kLargeIcon;
 static_assert(kIconUnits * 2 == azl::dlp_children::kBlockTransferAt - azl::dlp_children::kBlockIconAt, "a block's icon is the big icon of the SMDH");
@@ -806,8 +806,8 @@ private:
         gfx::DrawText(26, 128, 0.55f, col::kText, gfx::Ellipsize(phase, 0.55f, 350));
         // (DPAPP-2j-rev) the closed game of the guest is freed at the start of 3DS Link only: said before the jump
         gfx::DrawWrapped(26, 150, 354, 0.40f, col::kDim,
-                         "The game starts when the host starts; nothing is downloaded. When you close it, open 3DS Link before another game: it frees "
-                         "the memory the closed game keeps.",
+                         "The game starts when the host starts; nothing is downloaded. If another game fails to start after it, open 3DS Link once "
+                         "(it frees what a child made by 1.1.4 keeps).",
                          3);
     }
 
@@ -828,7 +828,7 @@ private:
         if (join) {
             gfx::DrawText(26, 142, 0.5f, col::kOn, "Ready: A joins");
             gfx::DrawWrapped(26, 158, 354, 0.40f, col::kDim,
-                             "Its guest is on this console: nothing is downloaded. After the game, open 3DS Link before another game (it frees its memory).", 3); // (DPAPP-2j-rev)
+                             "Its guest is on this console: nothing is downloaded. If another game fails to start after it, open 3DS Link once (it frees what a child made by 1.1.4 keeps).", 3); // (DPAPP-2j-rev, 12/12)
         } else {
             gfx::DrawText(26, 142, 0.5f, col::kWarn, gfx::Ellipsize(std::string("Cannot join: ") + GreyValue(h), 0.5f, 350));
             gfx::DrawWrapped(26, 158, 354, 0.40f, col::kDim, GreyNote(h), 3);

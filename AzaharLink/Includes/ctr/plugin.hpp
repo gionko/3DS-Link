@@ -31,7 +31,7 @@
 namespace azl {
 namespace ctr {
 
-constexpr const char* kVersion = "1.1.4"; // (the log header and the menu text; the menu's ints and plgInfo say 1.1.4: Tests/set_version.py writes all of them)
+constexpr const char* kVersion = "1.1.5"; // (the log header and the menu text; the menu's ints and plgInfo say 1.1.5: Tests/set_version.py writes all of them)
 
 /// "Mon DD YYYY HH:MM:SS" of the last build that changed any object: Sources/ctr/build_id.cpp, which the Makefile recompiles
 /// after every other object. The log header prints it instead of plugin.cpp's own __DATE__ / __TIME__, which stay as old as
@@ -58,6 +58,19 @@ struct Config {
     bool chat = ini::kChatDefault;        ///< ini key chat: the chat of the room over the title (set at runtime by SetChatOn); OFF without a file or the key (DPAPP-2j, the user: chat, debug and menu off by default)
     std::string chat_key = ini::kDefaultChatKey; ///< ini key chat_key: the chord that opens it
     int chat_pos = ini::kChatPosDefault;  ///< ini key chat_pos: the corner of the chat's lines on the top screen (ini::ChatPos)
+};
+
+/// 1.1.5: the child's file as the plugin's thread reads it for the feed of the child (azl/dlp_child_feed.hpp, its File: Sources/ctr/plugin.cpp's
+/// OpenChildFile and the others), and what the log says of the send under way (Plugin::ServeChildFeed). The plugin's thread only.
+struct ChildFile {
+    Handle handle = 0;      ///< the child's file while a send is under way (0: none)
+    Result failed = 0;      ///< the last file call that failed (the log's line of the refusal or the stop)
+    u32 reads = 0;          ///< the reads of this send ...
+    u32 read_us_max = 0;    ///< ... and the longest one
+    u64 began_ms = 0;       ///< when the send started
+    u32 total = 0;          ///< the client's count of fragments
+    u32 told = 0;           ///< the fragments the last line of progress said
+    u8 node = 0;            ///< the client's node (0: no send under way)
 };
 
 class Plugin {
@@ -115,6 +128,14 @@ public:
     /// everything is written; off: what is left is written, the files are closed and nothing is written again.
     /// Returns false if the capture ring could not be allocated (the main log is on all the same).
     bool SetDebugLevel(int level);
+    /// 1.1.5 (DPAPP-visible-4), the frame callback, every frame: is it time to tell the player "this is the Download Play child" (azl/child_home.hpp)? Only the prepared child
+    /// of a game ever says true, once per start, when its scans heard no host and it tried no connection (a start from HOME, not the Join of 3DS Link); `can_open`
+    /// false (the chat's keyboard is open) says false without deciding anything. Logs, with debug on, the numbers of the signal as they come. The plugin's thread.
+    bool ChildNoticeDue(bool can_open);
+    /// The game's name for that notice, from the rows of azl/title_rules.hpp (a static text: nothing is allocated for it), "" when the row has none.
+    const char* ChildNoticeName() const { return child_notice_name_; }
+    /// The notice was shown (or could not be): never again for this start.
+    void ChildNoticeDone();
     int debug_level() const {
         return config_.debug;
     }
@@ -275,8 +296,13 @@ private:
     void NoteClntSeam();
     /// 1.1.4 (H5/H3), the plugin's thread (Tick), a game that hosts the real Download Play only (the adapter, not the Download Play application):
     /// the line of how the host's wait for its guests' children ended (H5), and the notice on the screen that names a guest ejected because it
-    /// asked for the content (H3: the room's name of the player, never a MAC; once per guest for the game's run).
+    /// asked for the content and was not sent it (H3: the room's name of the player, never a MAC; once per guest for the game's run).
+    /// 1.1.5: first the feed of the child (ServeChildFeed), when the game sends it.
     void NoteRealDlpHost();
+    /// 1.1.5, the plugin's thread (NoteRealDlpHost): the feed of the child (azl/dlp_child_feed.hpp) served - the open the adapter asked for, the
+    /// reads ahead, what a finished send held given back - and what happened, on the screen (D9: the room's name, never a MAC) and in the log (the
+    /// node, the counts, the times and the cause: never a MAC, never a name).
+    void ServeChildFeed();
     /// 1.1.4 (G4, contract K8), EarlyInit, a title of the band of the prepared children only: is it the Download Play child the app prepared (the
     /// index's row whose `prepared` is this title)? If so, its rules and name are that row's game, and the plugin loader's words of this launch
     /// (the 16 bytes of the jump, G3) are taken and wiped from the header. No row: nothing changes.
@@ -333,6 +359,9 @@ private:
     /// to it - would go first (it never goes: the plugin is a leaked singleton).
     /// 1.1.4 (G1): the book of dlp:CLNT (azl/dlp_clnt_book.hpp), only for the system's Download Play application in the room; made with the adapter
     /// that feeds it and the hub that serves it, declared before them (they point to it), never replaced.
+    /// 1.1.5: the feed of the child (azl/dlp_child_feed.hpp), only for a game that sends its child to an Azahar that asks for it (dlp_real::SendsChild:
+    /// every RealDlp row); made with the hub, given to the adapter, declared before it (it points to it), never replaced; null for every other title.
+    std::unique_ptr<dlp_real::ChildFeed> child_feed_;
     std::unique_ptr<DlpClntBook> dlp_book_;
     std::unique_ptr<RealDlpNet> dlp_real_;
     /// The fake Download Play lobby (azl/dlp_hub.hpp): only for the games in Lobby mode (the Download Play column of azl/title_rules.hpp), null for the others.
@@ -362,6 +391,9 @@ private:
     u64 clnt_seam_armed_ = 0;       ///< the seam to G3 as NoteClntSeam last logged it (the plugin's thread)
     bool clnt_seam_pass_ = false;
     dlp_real::ContentNotices content_notices_;  ///< 1.1.4 (H3): the guests ejected for the content already named on the screen (the plugin's thread)
+    ChildFile child_file_;          ///< 1.1.5: the child's file of the feed and the log's counts of the send under way (the plugin's thread)
+    const char* child_notice_name_ = ""; ///< 1.1.5 (DPAPP-visible-4): NameOf(the child's game), a static text of title_rules.hpp ("" without a row of names)
+    u8 child_home_logged_ = 0;      ///< 1.1.5: which numbers of the child's start signal the log already said (bit 0 first scan, 1 host heard, 2 connect, 3 verdict, 4 the room's outcome)
     bool prepared_child_ = false;   ///< 1.1.4 (G4): this title is the Download Play child the app prepared (its row is in the index); EarlyInit, once
     u64 rules_id_ = 0;              ///< the title whose row of azl/title_rules.hpp gives the rules and the name: game_id_, or a prepared child's game
     bool config_read_early_ = false; ///< the settings were read in EarlyInit (EarlyConnect asks it)

@@ -36,6 +36,10 @@ public:
     int route_k() const {
         return k_rc_;
     }
+    /// The module's words for a route K that failed (the title's virtual CIA could not be made: "certs.db: ..." and the like), empty when it did not, for the log.
+    const char* route_k_why() const {
+        return why_;
+    }
 
 private:
     Handle file_ = 0;
@@ -44,6 +48,7 @@ private:
     u8* scratch_ = nullptr;
     Result f_rc_ = 0;
     int k_rc_ = 1;
+    char why_[160] = {};
 };
 
 } // namespace dlpguest

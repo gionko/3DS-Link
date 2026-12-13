@@ -31,21 +31,53 @@ static int rxq_h, rxq_t;
 static bool rx_signal;                                        // the bind event: one-shot, set when a packet arrives, cleared by a successful wait
 static int fail_create_n;                                     // make the next udsCreateNetwork calls fail
 static bool g_has_version, g_mute_all;                        // the console says it already has the app / never answers
+// an ejection that takes effect later (eject_delay_ms > 0): on the console udsEjectClient may not take the node out at once (or it fails and the node stays)
+static u32 eject_delay_ms;
+static u64 eject_at, eject_done_at;                           // when the pending ejection takes effect / when it did
+static int ejects, talk_while_ejecting;                       // udsEjectClient calls for the console / packets sent to it while it was being ejected
+// the system takes the network down by itself (the wireless switch of an Old 3DS / 2DS, sleep): the status is not "host" any more, the host's bit 0 is gone
+static bool sys_off, sys_fail;                                // the wireless is off (udsCreateNetwork fails) / udsGetConnectionStatus fails
+static u32 sys_status;                                        // the status reported instead of the normal one (0 = normal: 6 with the network up, 3 without)
 static void client_reset(void);
 static u64 clean_at(int node);
 
+// libctru's bind slots (15): udsCreateNetwork takes one before it asks the service, and a bind the service refuses leaves it taken
+static u32 slots;
+static int slots_taken(void) { int n = 0; for (u32 m = slots; m; m &= m - 1) n++; return n; }
+// the service itself stopped (what the wireless switch does on a console): it stays stopped, switch on or not, until the app closes and opens it again
+static bool svc_stopped;
+static int creates_tried, ready_calls, ready_saw_off;
+static bool ready_allow = true, ready_blind;                  // ready_blind: the app does not see it in the status, only in the result of a failed room
+static bool on_radio_ready(void *user, uint32_t create_rc)
+{
+    (void)user; ready_calls++;
+    if (create_rc == 0xC9411002u) { ready_saw_off++; ready_blind = false; }
+    if (!ready_allow) return false;
+    if (svc_stopped && !ready_blind) {                        // what the app does: closed now, opened again at a later call, and only with the switch on
+        if (!sys_off) { svc_stopped = false; sys_status = 0; slots = 0; }
+        return false;
+    }
+    return true;
+}
 Result udsCreateNetwork(const udsNetworkStruct *n, const void *p, size_t ps, udsBindContext *c, u8 ch, u32 rb)
 {
-    (void)c; (void)rb;
+    (void)rb;
+    creates_tried++;
     CHECK(n->wlancommID == 0x2810 && n->id8 == 0x55 && n->unk_x15 == 1 && n->max_nodes == expect_nodes, "network identity (id 0x%X id8 0x%X unk %u nodes %u)", n->wlancommID, n->id8, n->unk_x15, n->max_nodes);
     CHECK(ps == 18 && !memcmp(p, "0km@tsa$uhmy1a0sa\0", 18) && ch == 2, "passphrase / data channel");
     g_now += 1070;                                            // udsCreateNetwork takes ~1.07 s on the console
-    if (fail_create_n > 0) { fail_create_n--; return 0xC8A10001u; }
+    u32 pos = 1; while (pos < 16 && (slots & (1u << pos))) pos++;
+    memset(c, 0, sizeof(*c));
+    if (pos == 16) return 0xFFFFFFFFu;                       // every slot taken: libctru answers -1 from now on
+    slots |= 1u << pos; c->BindNodeID = pos << 1;
+    if (svc_stopped) return 0xC9411002u;                      // the service refuses the bind: the slot stays taken
+    if (sys_off) return 0xC8A10001u;                          // the wireless is off: no network can be made (the slot stays taken too)
+    if (fail_create_n > 0) { fail_create_n--; udsUnbind(c); return 0xC8A10001u; }      // a later step fails: libctru unbinds by itself
     net_up = true; net_blocked = false; rooms_created++;
     memset(last_leave, 0, sizeof(last_leave));                // a new network has every seat clean
     return 0;
 }
-Result udsUnbind(udsBindContext *c) { (void)c; return 0; }
+Result udsUnbind(udsBindContext *c) { if (c->BindNodeID) slots &= ~(1u << (c->BindNodeID >> 1)); memset(c, 0, sizeof(*c)); return 0; }
 Result udsDestroyNetwork(void) { net_up = false; client_joined = false; foreign_node = 0; rxq_h = rxq_t = 0; rx_signal = false; client_reset(); return 0; }
 Result udsSetNewConnectionsBlocked(bool b, bool c, bool f) { (void)c; (void)f; net_blocked = b; blocked_calls++; return 0; }
 static const char *g_client_name = "Marco";
@@ -56,7 +88,14 @@ Result udsGetNodeInformation(u16 id, udsNodeInfo *o)
     snprintf(o->name, sizeof(o->name), "%s", g_client_name);
     return 0;
 }
-Result udsEjectClient(u16 n) { if (n == client_node) { client_joined = false; last_leave[n] = g_now; } return 0; }
+Result udsEjectClient(u16 n)
+{
+    if (n != client_node) return 0;
+    if (client_joined) ejects++;
+    if (!eject_delay_ms) { client_joined = false; last_leave[n] = g_now; }
+    else if (client_joined && !eject_at) eject_at = g_now + eject_delay_ms;  // it stays in the room until then
+    return 0;
+}
 bool udsWaitDataAvailable(const udsBindContext *c, bool next, bool wait) { (void)c; (void)next; (void)wait; bool r = rx_signal && rxq_h != rxq_t; rx_signal = false; return r; }
 Result udsPullPacket(const udsBindContext *c, void *buf, size_t size, size_t *actual, u16 *src)
 {
@@ -70,6 +109,10 @@ Result udsPullPacket(const udsBindContext *c, void *buf, size_t size, size_t *ac
 Result udsGetConnectionStatus(udsConnectionStatus *o)
 {
     memset(o, 0, sizeof(*o));
+    if (sys_fail) return 0xC8A10002u;                         // the service is going down: the call itself fails for a moment
+    if (!net_up) { o->status = sys_status ? sys_status : 3; return 0; }                       // not the host: no node in the mask, not even this console
+    o->status = sys_status ? sys_status : 6;                  // ConnectedAsHost (or a passing state the test asks for)
+    if (eject_at && g_now >= eject_at) { if (client_joined) { client_joined = false; last_leave[client_node] = g_now; } eject_at = 0; eject_done_at = g_now; }
     o->node_bitmask = (u16)(0x1 | (client_joined ? 1u << (client_node - 1) : 0) | (foreign_node ? 1u << (foreign_node - 1) : 0));
     return 0;
 }
@@ -178,6 +221,7 @@ Result udsSendTo(u16 dst, u8 ch, u8 flags, const void *buf, size_t size)
         return 0;
     }
     if (foreign_node && dst == foreign_node) return 0;        // somebody else's node: nobody answers
+    if (eject_at && dst == client_node) talk_while_ejecting++;  // the console that was sent away is still in the room: the host must leave it alone
     CHECK(ch == 2 && client_joined && dst == client_node, "unicast to node %u channel %u (client in the room: %d, its seat %d)", dst, ch, client_joined, client_node);
     client_rx(p, size);
     return 0;
@@ -241,6 +285,7 @@ static void open_lib(bool persistent, u8 nodes, u32 quarantine)
     dlph_cfg cfg; memset(&cfg, 0, sizeof(cfg)); memset(cfg.iv, 0x5A, 16);
     cfg.child_path = getenv("DLPH_CHILD") ? getenv("DLPH_CHILD") : "DlpLink/probe/out/ChildProbe.cia";
     cfg.lang = 1; cfg.gap_us = 3000; cfg.log = on_log; cfg.event = on_event; cfg.persistent = persistent; cfg.max_nodes = nodes; cfg.quarantine_ms = quarantine;
+    cfg.radio_ready = on_radio_ready;
     static const u8 mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 } /* PLACEHOLDER MAC: to compare with a capture of a real console, set the MAC of that console here */;
     memcpy(cfg.mac, mac, 6);
     expect_nodes = nodes ? nodes : 2;
@@ -252,6 +297,123 @@ static void open_lib(bool persistent, u8 nodes, u32 quarantine)
     assert(dlph_start() && net_up);
     dlph_poll();                                              // the first beacon goes out: a console has seen it before it joins
     CHECK(xfer == G.transfer_size, "beacon announces %lu bytes, child has %lu", (unsigned long)xfer, (unsigned long)G.transfer_size);
+}
+
+// persistent room: a console sent away (from the screen at 30%, or after FINAL_MS because it has the app and does not leave) whose ejection takes effect
+// only 2 s later. While it is still in the room the host must not take it back as a new console (auth again, the download from the start).
+static void eject_late_case(const char *label, bool from_screen)
+{
+    open_lib(true, 8, 0);
+    loss_permille = 0; mute_after = 0; rng = 7;
+    client_reset(); memset(got_data, 0, G.cia_size);
+    eject_delay_ms = 2000; eject_at = eject_done_at = 0; ejects = talk_while_ejecting = 0;
+    client_node = lowest_free(); client_joined = true;
+    bool asked = false;
+    for (int it = 0; it < 30000 && !(eject_done_at && g_now >= eject_done_at + 1000); it++) {
+        g_now += 16;
+        if (downloading && g_now >= next_ack_at) { send_ack(); next_ack_at = g_now + 100; }
+        if (from_screen && !asked && dlph_get_stats().percent >= 30) { dlph_request_kick(); asked = true; }
+        dlph_poll();
+    }
+    dlph_visit h[8];
+    int nh = dlph_history(h, 8);
+    dlph_stats st = dlph_get_stats();
+    printf("%-52s ejected %d time(s), %d packet(s) to it while it was being ejected\n", label, ejects, talk_while_ejecting);
+    CHECK(ejects == 1 && eject_done_at, "%s: the console must be ejected once (%d) and the ejection must take effect", label, ejects);
+    CHECK(talk_while_ejecting == 0, "%s: the host spoke %d time(s) to the console it had sent away while it was still in the room: it took it back as a new one", label, talk_while_ejecting);
+    CHECK(nh == 1 && h[0].result == (from_screen ? DLPH_V_KICKED : DLPH_V_SERVED), "%s: one visit in the history, %s (visits %d, newest result %d)", label, from_screen ? "sent away" : "served", nh, nh ? (int)h[0].result : -1);
+    CHECK(st.served == (from_screen ? 0u : 1u) && st.lost == (from_screen ? 1u : 0u), "%s: served %lu lost %lu", label, (unsigned long)st.served, (unsigned long)st.lost);
+    eject_delay_ms = 0;
+    dlph_close();
+}
+
+// the system takes the network down by itself while nobody is in the room (the wireless switch, sleep): the status call fails for a moment, then says 11
+// (service stopped) and 3 (not connected), and this console is not in the mask any more. The library must notice it, the screen must not say "Room open"
+// while there is no room, the room must be made again once the wireless is back, and the next console must be served. A status that passes in 300 ms
+// (the firmware shows 4, 5 and 8 for ~100 ms) must not re-make anything.
+static void system_takes_network(void) { net_up = false; client_joined = false; foreign_node = 0; rxq_h = rxq_t = 0; rx_signal = false; client_reset(); }
+static void wireless_off_case(const char *label)
+{
+    // nobody in: a node left on a seat by the case before (the 3DS Link receiver of the persistent room) goes away first, and the room is
+    // let settle, so that what follows sees only the status of the system (with a big child the seat of that node is looked at again here)
+    foreign_node = 0;
+    for (int it = 0; it < 200 && dlph_get_stats().state != DLPH_ROOM_OPEN; it++) { g_now += 16; dlph_poll(); }
+    for (int it = 0; it < 32; it++) { g_now += 16; dlph_poll(); }
+    CHECK(dlph_get_stats().state == DLPH_ROOM_OPEN, "%s: the room must be open and empty before the wireless goes (state %d)", label, (int)dlph_get_stats().state);
+    int created0 = rooms_created, lost0 = (int)dlph_get_stats().lost;
+    sys_status = 8;                                           // a passing state for 300 ms
+    for (int it = 0; it < 19; it++) { g_now += 16; dlph_poll(); }
+    sys_status = 0;
+    for (int it = 0; it < 100; it++) { g_now += 16; dlph_poll(); }
+    CHECK(rooms_created == created0 && net_up && dlph_get_stats().state == DLPH_ROOM_OPEN, "%s: a status that passes in 300 ms must not re-make the room (rooms %d -> %d, state %d)", label, created0, rooms_created, (int)dlph_get_stats().state);
+    system_takes_network(); sys_off = true;
+    u64 off_at = g_now;
+    int open_shown = 0, polls = 0;
+    while (g_now < off_at + 8000) {                           // the call fails for 0.5 s, then status 11 until 1.5 s, then 3
+        g_now += 16;
+        u64 dt = g_now - off_at;
+        sys_fail = dt < 500; sys_status = dt < 1500 ? 11 : 3;
+        dlph_poll();
+        if (dt >= 1600) { dlph_stats st = dlph_get_stats(); polls++; if (st.state == DLPH_ROOM_OPEN || !strncmp(dlph_state_text(st), "Room open", 9)) open_shown++; }
+    }
+    sys_fail = false; sys_status = 0;
+    CHECK(open_shown == 0, "%s: with the wireless off the screen said the room is open %d time(s) out of %d", label, open_shown, polls);
+    sys_off = false;                                          // the wireless is back
+    u64 on_at = g_now;
+    while (g_now < on_at + 6000 && !net_up) { g_now += 16; dlph_poll(); }
+    printf("%-52s room made again: %s (after %.1f s), rooms %d -> %d\n", label, net_up ? "yes" : "NO", (double)(g_now - on_at) / 1000.0, created0, rooms_created);
+    CHECK(net_up && rooms_created == created0 + 1 && dlph_get_stats().state == DLPH_ROOM_OPEN, "%s: the room must be made again once the wireless is back (rooms %d -> %d, state %d)", label, created0, rooms_created, (int)dlph_get_stats().state);
+    CHECK((int)dlph_get_stats().lost == lost0, "%s: nobody was in the room, nobody is lost (%d -> %lu)", label, lost0, (unsigned long)dlph_get_stats().lost);
+    double s, ja;
+    CHECK(run_client(label, 0, 0, 20000, &s, &ja) && !memcmp(got_data, ref, xfer), "%s: the next console must be served in the room made again", label);
+}
+
+// The wireless stays off for 40 s: some twenty attempts at a room, each refused. None of them may keep a bind slot: with the fifteen taken no room
+// could be made again until the app starts again (the Old 3DS of 2026-12-04).
+static void long_off_case(const char *label)
+{
+    for (int it = 0; it < 200 && dlph_get_stats().state != DLPH_ROOM_OPEN; it++) { g_now += 16; dlph_poll(); }
+    int created0 = rooms_created, tried0 = creates_tried;
+    system_takes_network(); sys_off = true; sys_status = 11;
+    u64 off_at = g_now;
+    while (g_now < off_at + 40000) { g_now += 16; dlph_poll(); }
+    int tried = creates_tried - tried0;
+    sys_off = false; sys_status = 0;
+    u64 on_at = g_now;
+    while (g_now < on_at + 6000 && !net_up) { g_now += 16; dlph_poll(); }
+    printf("%-52s %d attempts refused, room made again: %s, bind slots taken %d\n", label, tried, net_up ? "yes" : "NO", slots_taken());
+    CHECK(tried >= 15, "%s: the case needs at least fifteen refused attempts (%d)", label, tried);
+    CHECK(net_up && rooms_created == created0 + 1, "%s: the room must be made again after a long time without wireless (rooms %d -> %d)", label, created0, rooms_created);
+    CHECK(slots_taken() == 1, "%s: one bind slot for the one room (taken %d)", label, slots_taken());
+}
+
+// The service stays stopped until it is closed and opened again: the library asks the app (cfg.radio_ready) before every attempt, tells it the result
+// of a refused one, makes no attempt while the app says "not now", and the room comes back once the app has brought the wireless back.
+static void service_stopped_case(const char *label, bool blind)
+{
+    for (int it = 0; it < 200 && dlph_get_stats().state != DLPH_ROOM_OPEN; it++) { g_now += 16; dlph_poll(); }
+    int created0 = rooms_created;
+    system_takes_network(); sys_off = true; svc_stopped = true; sys_status = blind ? 0 : 11; ready_blind = blind; ready_saw_off = 0;
+    u64 off_at = g_now;
+    while (g_now < off_at + 10000) { g_now += 16; dlph_poll(); }
+    CHECK(!net_up && dlph_get_stats().state != DLPH_ROOM_OPEN, "%s: no room with the wireless off", label);
+    if (blind) CHECK(ready_saw_off >= 1, "%s: the app must be told the result of the refused attempt", label);
+    ready_allow = false;
+    int tried0 = creates_tried, calls0 = ready_calls;
+    u64 wait_at = g_now;
+    while (g_now < wait_at + 4000) { g_now += 16; dlph_poll(); }
+    CHECK(creates_tried == tried0, "%s: no attempt while the app says the wireless is not ready (%d)", label, creates_tried - tried0);
+    CHECK(ready_calls - calls0 >= 6 && ready_calls - calls0 <= 10, "%s: the app is asked about twice a second while it works (%d times in 4 s)", label, ready_calls - calls0);
+    ready_allow = true;
+    sys_off = false;                                          // the switch is on again
+    u64 on_at = g_now;
+    while (g_now < on_at + 8000 && !net_up) { g_now += 16; dlph_poll(); }
+    printf("%-52s room made again: %s (after %.1f s), bind slots taken %d\n", label, net_up ? "yes" : "NO", (double)(g_now - on_at) / 1000.0, slots_taken());
+    CHECK(net_up && rooms_created == created0 + 1 && dlph_get_stats().state == DLPH_ROOM_OPEN, "%s: the room must come back once the service has been opened again (rooms %d -> %d)", label, created0, rooms_created);
+    CHECK(slots_taken() == 1, "%s: one bind slot for the one room (taken %d)", label, slots_taken());
+    svc_stopped = false; sys_off = false; sys_status = 0; ready_blind = false;     // (a failed case must not spoil the next)
+    double s, ja;
+    CHECK(run_client(label, 0, 0, 20000, &s, &ja) && !memcmp(got_data, ref, xfer), "%s: the next console must be served in the room made again", label);
 }
 
 int main(int argc, char **argv)
@@ -403,7 +565,12 @@ int main(int argc, char **argv)
         CHECK(rooms_created == created0 + 1 && (int)dlph_get_stats().remade == remade0b + 1, "one room made in the end (%d -> %d)", created0, rooms_created);
         CHECK(run_client("console after the room came back", 0, 0, 20000, &s, &ja) && !memcmp(got_data, ref, xfer), "the console after a failed re-make must be served");
     }
+    wireless_off_case("room of 2: wireless off with nobody in, then on");
+    long_off_case("room of 2: wireless off for 40 s");
+    service_stopped_case("room of 2: the service stays stopped", false);
+    service_stopped_case("room of 2: stopped, seen only from a refused room", true);
     dlph_close();
+    CHECK(slots_taken() == 0, "no bind slot left taken after dlph_close (%d)", slots_taken());
 
     // =========================================================================================================== PERSISTENT ROOM
     printf("\n== persistent room of 8: nothing is kicked, a used seat is closed for 45 s ==\n");
@@ -421,7 +588,12 @@ int main(int argc, char **argv)
     CHECK(run_client("a 3DS Link receiver sits on seat 2, console 3 on seat 3", 0, 0, 20000, &s, &ja) && !memcmp(got_data, ref, xfer), "persistent: a foreign node must not stop the delivery");
     CHECK(client_node == 3, "persistent: the console should have gone to seat 3 (went to %d)", client_node);
     CHECK(rooms_created == 1, "persistent: the room must still be the first one (created %d)", rooms_created);
+    wireless_off_case("persistent: wireless off with nobody in, then on");
     dlph_close();
+
+    // the ejection takes effect only later: the console sent away is not taken back while it is still in the room
+    eject_late_case("persistent: sent away at 30%, the ejection takes 2 s", true);
+    eject_late_case("persistent: has the app, stays, ejected after FINAL_MS in 2 s", false);
 
     // negative control: without quarantine the next console lands on the dirty seat and is not served in time
     open_lib(true, 8, 1);

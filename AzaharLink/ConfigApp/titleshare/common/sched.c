@@ -5,6 +5,21 @@
 
 #define NONE 0xFFFFFFFFu
 
+// Interruttori delle varianti, SOLO per il simulatore (-DS1_SIM). Nell'app valgono le costanti: la proposta.
+#ifdef S1_SIM
+int s1_policy = 1;   // scelta fra piu' lenti: 0 = il primo posto (ingenua), 1 = a giro, 2 = il lead minore, 3 = chi ha avuto meno scelte
+int s1_run = TS_SLOW_RUN; // tetto di scelte di precedenza di fila (grande = nessun tetto)
+int s1_busy = 1;     // 1 = per il lento il rimasuglio di un altro titolo non fa eccezione mentre installa
+int s1_cover = 1;    // 1 = il lento gia' coperto dalla precedenza non decide il titolo in corso se c'e' qualcun altro da servire
+int s1_unsend = 1;   // 1 = sched_unsend disfa le scelte di precedenza (anche fuori dal titolo in corso)
+int s1_need = 1;     // 1 = needSent (misura di efficienza) conta solo i blocchi del titolo in corso
+int s1_capfix = 1;   // 1 = il tetto conta i blocchi partiti anche per la scelta con le regole di sempre (sched_unsend lo ripristina)
+int s1_capfor = 1;   // 1 = il turno del tetto spetta ai NON lenti: se fra i candidati delle regole di sempre ci sono solo lenti, resta il giro fra i lenti
+#define S1K(var, def) (var)
+#else
+#define S1K(var, def) (def)
+#endif
+
 static int ge(uint32_t a, uint32_t b) {
     return (int32_t) (a - b) >= 0;
 }
@@ -67,12 +82,15 @@ static uint32_t win_limit(const ts_sclient* c, int t) {
 // Il ricevente sta installando un ALTRO titolo di cui deve ancora ricevere dei blocchi? Allora il titolo t e' per dopo: parcheggiarlo adesso
 // scrive sulla SD su cui AM sta installando e la rallenta (prova su console 12.10: AM da 2 a 0,5 MiB/s), quindi non lo chiede.
 static int busy_elsewhere(const ts_sclient* c, int t) {
-    if(c->remain[t] <= TS_TINY_BLOCKS) {
+    // S1: per un ricevente lento vale la stessa regola con cui scarta (R2): finche' AM scrive un altro titolo (anche se e' gia' tutto scaricato) non
+    // chiede nulla, rimasugli compresi. Senza, un rimasuglio che il lento scarta diventa il titolo in corso e ci resta per sempre.
+    int slow = c->slow && S1K(s1_busy, 1);
+    if(!slow && c->remain[t] <= TS_TINY_BLOCKS) {
         return 0; // un rimasuglio (pochi blocchi per chiudere il titolo) si chiede sempre: parcheggiarlo costa pochi MiB (prova C1: 3 blocchi mancanti di un DLC hanno atteso la fine del titolo da 482 MiB)
     }
 
     for(int u = 0; u < TS_MAX_TITLES; u++) {
-        if(u != t && (c->flags[u] & TS_SF_INSTALLING) && c->remain[u] > 0 && ts_bit(c->want, u)) {
+        if(u != t && (c->flags[u] & TS_SF_INSTALLING) && (slow || c->remain[u] > 0) && ts_bit(c->want, u)) {
             return 1;
         }
     }
@@ -150,6 +168,34 @@ void sched_set_window(ts_sched* S, uint16_t token, uint32_t blocks) {
         S->cl[i].win = blocks;
         S->dirty = 1;
     }
+}
+
+void sched_set_class(ts_sched* S, uint16_t token, uint8_t cls) {
+    int i = sched_find(S, token);
+    uint8_t slow = (cls & TS_CLASS_SLOW) ? 1 : 0;
+    if(i >= 0 && S->cl[i].slow != slow) {
+        S->cl[i].slow = slow;
+        S->dirty = 1;
+    }
+}
+
+// S1: il ricevente lento e' coperto dalla precedenza: risponde, e il titolo che installa ha ancora blocchi che puo' ricevere.
+static int slow_covered(const ts_sched* S, const ts_sclient* c, uint32_t now) {
+    if(!c->used || !c->slow || c->win == 0 || !alive(S, c, now) || !fresh(c, now)) {
+        return 0;
+    }
+
+    for(int t = 0; t < S->m->count; t++) {
+        if((c->flags[t] & TS_SF_INSTALLING) && useful(c, t)) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+int sched_slow_covered(const ts_sched* S, int slot, uint32_t now) {
+    return slot >= 0 && slot < TS_S_MAX && slow_covered(S, &S->cl[slot], now);
 }
 
 int sched_find(const ts_sched* S, uint16_t token) {
@@ -409,9 +455,34 @@ static void decide(ts_sched* S, uint32_t now) {
     for(int t = 0; t < TS_MAX_TITLES; t++) {
         mnh[t] = 0xFFFFFFFFu;
     }
+    // S1: un lento coperto dalla precedenza riceve il suo titolo comunque: se qualcun altro ha qualcosa da ricevere, il titolo in corso lo scelgono gli
+    // altri (altrimenti il titolo in corso puo' restare quello del lento e chi non lo vuole non riceve nulla per tutta la sua durata). Senza lenti
+    // coperti skipCov e' 0 e il conto e' quello di sempre.
+    int skipCov = 0;
+    if(S1K(s1_cover, 1)) {
+        int anyCov = 0, anyFree = 0;
+        for(int i = 0; i < TS_S_MAX; i++) {
+            const ts_sclient* c = &S->cl[i];
+            if(!alive(S, c, now)) {
+                continue;
+            }
+
+            if(slow_covered(S, c, now)) {
+                anyCov = 1;
+                continue;
+            }
+
+            for(int t = 0; t < n && !anyFree; t++) {
+                anyFree = useful(c, t);
+            }
+        }
+
+        skipCov = anyCov && anyFree;
+    }
+
     for(int i = 0; i < TS_S_MAX; i++) {
         const ts_sclient* c = &S->cl[i];
-        if(!alive(S, c, now)) {
+        if(!alive(S, c, now) || (skipCov && slow_covered(S, c, now))) {
             continue;
         }
 
@@ -541,6 +612,117 @@ static int find_cand(const ts_sched* S, const ts_sclient* c, int t, uint32_t now
     return 0;
 }
 
+// S1: il blocco che il ricevente lento nel posto i deve avere subito: il prossimo che gli manca del titolo che sta installando, finche' ha pronto in
+// ordine meno di TS_SLOW_LEAD(win) blocchi. 1 se c'e'. Senza classe "lento" esce al primo controllo e non tocca nulla.
+static int slow_cand(ts_sched* S, int i, uint32_t now, int* title, uint32_t* block, uint32_t* leadOut) {
+    ts_sclient* c = &S->cl[i];
+    if(!c->used || !c->slow || c->win == 0 || !alive(S, c, now) || !fresh(c, now) || !ge(now, c->slowRetryAt)) {
+        return 0;
+    }
+
+    for(int t = 0; t < S->m->count; t++) {
+        if(!(c->flags[t] & TS_SF_INSTALLING) || !useful(c, t)) {
+            continue;
+        }
+
+        uint32_t lead = c->first[t] > c->inst[t] ? c->first[t] - c->inst[t] : 0;
+        if(lead >= TS_SLOW_LEAD(c->win)) {
+            return 0;
+        }
+
+        if(ge(now, c->sweepAt)) { // stessa ripassata della scelta normale: senza, i blocchi persi dietro il suggerimento tornano solo a fine scansione
+            c->hint = NONE;
+            c->sweepAt = now + TS_S_INFLIGHT_MS;
+        }
+
+        if(find_cand(S, c, t, now, block)) {
+            *title = t;
+            *leadOut = lead;
+            return 1;
+        }
+
+        c->slowRetryAt = now + TS_S_RETRY_MS;
+        return 0;
+    }
+
+    return 0;
+}
+
+// S1: sceglie fra i lenti che ne hanno diritto (a giro: ognuno un blocco, e un blocco che serve a due vale per entrambi). 1 se ha scelto.
+static int slow_next(ts_sched* S, uint32_t now, uint32_t* g) {
+    int policy = S1K(s1_policy, 1);
+    int start = policy == 1 ? S->slowNext : 0;
+    int win = -1, wt = 0;
+    uint32_t wb = 0, wlead = 0;
+    for(int k = 0; k < TS_S_MAX; k++) {
+        int i = (start + k) % TS_S_MAX;
+        int t;
+        uint32_t b, lead;
+        if(!slow_cand(S, i, now, &t, &b, &lead)) {
+            continue;
+        }
+
+        if(win < 0 || (policy == 2 && lead < wlead) || (policy == 3 && S->cl[i].slowPicks < S->cl[win].slowPicks)) {
+            win = i;
+            wt = t;
+            wb = b;
+            wlead = lead;
+        }
+
+        if(policy <= 1) {
+            break; // il primo in ordine di giro
+        }
+    }
+
+    if(win < 0) {
+        return 0;
+    }
+
+    int t = wt;
+    uint32_t b = wb;
+    *g = S->m->t[t].firstBlock + b;
+    mark_recent(S, *g, now);
+    if(b + 1 > S->fr[t]) {
+        S->fr[t] = b + 1;
+    }
+
+    uint8_t needMask = 0, hintMask = 0;
+    for(int x = 0; x < TS_S_MAX; x++) {
+        ts_sclient* c = &S->cl[x];
+        if(!alive(S, c, now) || !is_missing(c, t, b)) {
+            continue;
+        }
+
+        // needSent misura l'efficienza SUL TITOLO IN CORSO (sched_ack confronta con remain[cur]): un blocco di un altro titolo non va contato, o
+        // l'efficienza scende a zero senza che il ricevente perda nulla
+        if(t == S->cur || !S1K(s1_need, 1)) {
+            c->needSent++;
+            needMask |= (uint8_t) (1u << x);
+        }
+
+        if(x == win || (c->hintTitle == t && c->hint == b)) { // lui, e chi aspettava proprio questo blocco
+            c->served++;
+            c->hint = b + 1;
+            c->hintTitle = (uint8_t) t;
+            hintMask |= (uint8_t) (1u << x);
+        }
+    }
+
+    S->slowLast = *g + 1;
+    S->slowLastT = (uint8_t) t;
+    S->slowLastWin = (uint8_t) win;
+    S->slowLastNeed = needMask;
+    S->slowLastHint = hintMask;
+    S->slowLastNext = S->slowNext;
+    S->slowLastRun = S->slowRun;
+    S->slowNext = (win + 1) % TS_S_MAX;
+    S->slowRun++;
+    S->cl[win].slowPicks++;
+    S->st.picks++;
+    S->st.slowPicks++;
+    return 1;
+}
+
 int sched_next(ts_sched* S, uint32_t now, uint32_t* g) {
     if(S->dirty || ge(now, S->decideAt)) {
         decide(S, now);
@@ -548,8 +730,19 @@ int sched_next(ts_sched* S, uint32_t now, uint32_t* g) {
         S->decideAt = now + TS_S_DECIDE_MS;
     }
 
+    // S1: prima la precedenza, ma dopo TS_SLOW_RUN scelte di fila tocca alle regole di sempre (se non hanno nulla, di nuovo la precedenza: la radio
+    // non si spreca)
+    int slowFirst = S->slowRun < S1K(s1_run, TS_SLOW_RUN);
+    if(slowFirst && slow_next(S, now, g)) {
+        return 1;
+    }
+
     int t = S->cur;
     if(t < 0) {
+        if(!slowFirst && slow_next(S, now, g)) {
+            return 1;
+        }
+
         S->st.idle++;
         return 0;
     }
@@ -578,9 +771,31 @@ int sched_next(ts_sched* S, uint32_t now, uint32_t* g) {
     }
 
     if(nc == 0) {
+        if(!slowFirst && slow_next(S, now, g)) {
+            return 1;
+        }
+
         S->st.idle++;
         return 0;
     }
+
+    // S1: il turno del tetto serve a chi NON e' lento. Se fra i candidati ci sono solo lenti, decide il giro fra i lenti: senza, quello che ha il titolo in
+    // corso avrebbe in piu' tutto il turno del tetto. Si arriva qui con !slowFirst solo dopo scelte di precedenza.
+    if(!slowFirst && S1K(s1_capfor, 1)) {
+        int other = 0;
+        for(int i = 0; i < TS_S_MAX; i++) {
+            other |= has[i] && !S->cl[i].slow;
+        }
+
+        if(!other && slow_next(S, now, g)) {
+            return 1;
+        }
+    }
+
+    int runBefore = S->slowRun;
+    S->slowRun = 0;
+    S->slowLast = 0;
+    S->normLast = 0;
 
     int win = -1, turn = 0, urgent = 0;
     // un installatore a secco, il cui blocco e' lontano dalla marcia (chi e' entrato dopo, chi ha perso molto): va avanti a tutti, ma mai
@@ -667,6 +882,12 @@ int sched_next(ts_sched* S, uint32_t now, uint32_t* g) {
     uint32_t b = cand[win];
     *g = S->m->t[t].firstBlock + b;
     mark_recent(S, *g, now);
+    if(runBefore != 0 && S1K(s1_capfix, 1)) {
+        // S1: il tetto conta i blocchi PARTITI anche per questa scelta: senza, con la coda del chip piena nel 65% dei tentativi agli altri restava
+        // 1 blocco su 10 invece di 1 su 4 (la scelta rifiutata azzerava comunque il conto)
+        S->normLast = *g + 1;
+        S->normRun = runBefore;
+    }
     if(b + 1 > S->fr[t]) {
         S->fr[t] = b + 1;
     }
@@ -702,6 +923,50 @@ void sched_unsend(ts_sched* S, uint32_t g) {
     }
 
     S->recentG[h] = 0;
+    if(S->normLast != 0 && S->normLast == g + 1) {
+        S->slowRun = S->normRun; // S1: la scelta con le regole di sempre non e' partita: il turno del tetto resta da fare (poi si disfa come sempre)
+        S->normLast = 0;
+    }
+
+    if(S->slowLast != 0 && S->slowLast == g + 1 && S1K(s1_unsend, 1)) {
+        // S1: una scelta di precedenza puo' essere di un titolo che non e' quello in corso: si disfa esattamente cio' che ha fatto
+        int st = S->slowLastT;
+        uint32_t sb = g - S->m->t[st].firstBlock;
+        for(int i = 0; i < TS_S_MAX; i++) {
+            ts_sclient* c = &S->cl[i];
+            if(!c->used) {
+                continue;
+            }
+
+            if((S->slowLastNeed >> i) & 1) {
+                if(c->needSent > 0) {
+                    c->needSent--;
+                }
+            }
+
+            if(((S->slowLastHint >> i) & 1) && c->hintTitle == st && c->hint == sb + 1) {
+                c->hint = sb;
+                if(c->served > 0) {
+                    c->served--;
+                }
+            }
+        }
+
+        S->slowNext = S->slowLastNext; // il giro fra i lenti e il tetto contano i blocchi partiti, non i tentativi
+        S->slowRun = S->slowLastRun;
+        // anche i contatori di precedenza contano i blocchi partiti (con la coda del chip piena i tentativi sono molti piu' dei frame inviati): servono a leggere il costo per le altre console
+        if(S->st.slowPicks > 0) {
+            S->st.slowPicks--;
+        }
+
+        if(S->slowLastWin < TS_S_MAX && S->cl[S->slowLastWin].slowPicks > 0) {
+            S->cl[S->slowLastWin].slowPicks--;
+        }
+
+        S->slowLast = 0;
+        return;
+    }
+
     // il blocco non e' partito (coda del chip piena, lettura fallita): si annulla anche il conto fatto da sched_next, altrimenti l'efficienza
     // dei riceventi scende (con la radio satura meta' dei tentativi falliscono) e il suggerimento salta un blocco che nessuno ha ricevuto
     int t = S->cur;

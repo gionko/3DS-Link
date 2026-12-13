@@ -526,7 +526,13 @@ static void A_HostSeven() {
     std::printf("A: a console hosts Mario Kart 7, seven Azahar clients come in one at a time\n");
     g_rules.Reset();
     MockRoom room;
+    // 1.1.5 (T7): the host has the child's feed, published (the feature on); nobody asks for the content, so every frame is still the
+    // capture's form and the feed is never begun (parts B, C and D have no feed: off)
+    dlp_real::ChildFeed feed;  // (before the host: the adapter holds a pointer to it until it is gone)
+    feed.Publish(dlp_real::ChildFeed::Source{0x0004000000000000ULL | kMk7Low, 0x5000, 1000u * 1440u, kMk7Low, 0});
+    std::printf("   with the child's feed published (1.1.5, T7): nobody asks for the content\n");
     Box h(room, 1, "Mario");
+    h.net.SetChildFeed(&feed);
     Tap wire(h.con);
     std::vector<std::unique_ptr<AzaharDlpClient>> cl;
     std::vector<UdsEngine*> engines = {&h.e()};
@@ -809,6 +815,7 @@ static void A_HostSeven() {
         CHECK_EQ(c.dist, a3);
         CHECK_EQ(c.final, a7);
     }
+    CHECK_EQ(feed.counters().begun + feed.counters().refused, 0u);  // (T7: nobody asked for the content - never begun, nobody refused)
     CHECK_RULES();
 }
 

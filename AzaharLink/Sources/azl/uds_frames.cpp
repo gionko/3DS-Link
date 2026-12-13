@@ -464,9 +464,12 @@ bool ParseNodeMapPacket(const std::vector<u8>& data, std::vector<NodeMapEntry>* 
         return false;
     }
     const u64 count = LoadLE64(data.data());
-    if (count > (data.size() - 8) / 8) {
+    // (2026-12-03: a host lists at most its 16 nodes - ours and Azahar's alike; without the cap any member of the room could make every
+    //  console in a game's UDS allocate about 8,200 nodes, a few hundred KB of the plugin's heap, with one 64 KB packet)
+    if (count > kUdsMaxNodes || count > (data.size() - 8) / 8) {
         return false;
     }
+    out->reserve(static_cast<std::size_t>(count));
     for (u64 i = 0; i < count; ++i) {
         const u8* p = data.data() + 8 + i * 8;
         NodeMapEntry entry;

@@ -17,7 +17,11 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends g++ mak
  && make -j8 install >/dev/null && cd .. && rm -rf curl-8.4.0 curl-8.4.0.tar.xz
 DOCKERFILE
   fi
-  MSYS_NO_PATHCONV=1 docker run --rm -e AZL_UPDATE_HTTP_INNER=1 -v "$(pwd -W 2>/dev/null || pwd):/src:ro" -w /src "$IMAGE" bash Tests/update_http_test.sh "$@"
+  # (Linux, native Docker: with vm.mmap_rnd_bits=32, the default of Ubuntu 23.10 and later, the AddressSanitizer of the image's gcc 12 fails at random
+  #  with endless "AddressSanitizer:DEADLYSIGNAL": the container runs without address randomization (setarch -R needs the personality call, which
+  #  Docker's default seccomp profile refuses). Docker Desktop on Windows needs nothing.)
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) NO_ASLR_OPT=(); NO_ASLR=() ;; *) NO_ASLR_OPT=(--security-opt seccomp=unconfined); NO_ASLR=(setarch "$(uname -m)" -R) ;; esac
+  MSYS_NO_PATHCONV=1 docker run --rm ${NO_ASLR_OPT[@]+"${NO_ASLR_OPT[@]}"} -e AZL_UPDATE_HTTP_INNER=1 -v "$(pwd -W 2>/dev/null || pwd):/src:ro" -w /src "$IMAGE" ${NO_ASLR[@]+"${NO_ASLR[@]}"} bash Tests/update_http_test.sh "$@"
   exit $?
 fi
 

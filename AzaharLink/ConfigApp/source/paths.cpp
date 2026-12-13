@@ -228,7 +228,10 @@ bool MakeDirs(const std::string& path) {
 }
 
 bool IsFirstStart(const Paths& paths) {
-    return !Exists(paths.config_file);
+    // (2026-12-03: a write of 3DSLink.cfg cut between its two renames leaves the file only as .bak - ReadTextFile puts it back when
+    //  LoadAppConfig reads it; a .bak exists only where a 3DSLink.cfg was, written at the end of a first start. Reading only: nothing
+    //  is written before the user said yes.)
+    return !Exists(paths.config_file) && !Exists(paths.config_file + ".bak");
 }
 
 bool Boot9SizeOk(u64 size) {

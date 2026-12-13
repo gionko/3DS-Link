@@ -45,7 +45,36 @@ using u64 = std::uint64_t;
 /// Begin 0; Azahar's simulated AM took it), and the fallback put the children in HOME (324). The form made again is M3c1 (kFormDlpChild), the
 /// only hidden one the real AM took on the SD card (prova-2g); the closed game pm keeps of it is freed by 3DS Link (zombie_free.cpp). Every
 /// child of composer 1-3 - the fallbacks of the 2i in HOME, the system form of the 2h in Azahar, the M3c1 of the 2f/2g - is "to update".
-constexpr u8 kComposerVersion = 4;
+/// 5 since DPAPP-visible (2026-11-23): the child is a NORMAL application of the SD card - ONE id 00040000|low in AM, the ticket, the TMD, the NCCH and the
+/// exheader (kFormApplication), listed in HOME as "[Child] <game>" with the game's icon and a band "CHILD" (dlp_guest_smdh.hpp) - and it closes like
+/// any game, with nothing left in memory: the user's decision after the exit-jump of the build 1.1.5 failed on the console (REGISTRO, "EXIT-JUMP"; M3c1's
+/// two ids - 00040001 for AM, 00040000 for the process - left a closed game in pm for ever). Every child of composer 1-4 - M3c1, the system form, the
+/// black fallbacks of the 2i - is "to update": made again in the new form (the M3c1 one goes after the new one is there; a black one of the same id is
+/// updated in place, its version higher by kVersionAdd).
+/// 6 since DPAPP-visible-2 (2026-11-23, after the console test of the build 9fd0c381): the child carries 3DS Link's own banner in its ExeFS (the top screen of
+/// HOME) and a short description of at most 36 units a line; every child of composer 5 - listed in HOME, made by the build 9fd0c381 - is "to update" (its
+/// version is raised by 2, the composer's count, and AM takes it as an update of the title that is there).
+constexpr u8 kComposerVersion = 6;
+/// The composer from which a child is the visible one, and how much its TMD's and ticket's version is raised (VersionAdd): HOME keeps what it drew of a
+/// title by its id AND version, and the builds 2e-2i left black entries for ids of the band at the versions the children have (0 for most): a child
+/// made now at the same id and the same version would be drawn from that entry. The raise is the composer's own count (5 -> +1, 6 -> +2...), so a
+/// later composer that changes the icon again is a new entry too.
+constexpr u8 kVisibleSince = 5;
+constexpr u16 VersionAdd(u8 composer) {
+    return composer >= kVisibleSince ? static_cast<u16>(composer - kVisibleSince + 1) : static_cast<u16>(0);
+}
+/// Whether a title AM lists at `listed` can be the child of the game whose own version is `own`: at that version (the builds before the composer 5), or raised by the
+/// count of any composer that makes children visible - 1 for composer 5, up to VersionAdd(kComposerVersion). (Adopt: the product is compared too.)
+constexpr bool IsOwnOrRaised(u16 own, u16 listed) {
+    return listed == own || (listed > own && static_cast<u32>(listed - own) <= VersionAdd(kComposerVersion));
+}
+/// The child's own version of a title AM lists at `am_version` and that a composer `composer` made (what Revert, KeepNew and RevertOther of the start say).
+constexpr u16 OriginalVersion(u16 am_version, u8 composer) {
+    return am_version >= VersionAdd(composer) ? static_cast<u16>(am_version - VersionAdd(composer)) : am_version;
+}
+static_assert(VersionAdd(4) == 0 && VersionAdd(5) == 1 && VersionAdd(6) == 2 && OriginalVersion(1, 5) == 0 && OriginalVersion(0x421, 5) == 0x420 &&
+                  OriginalVersion(0x420, 4) == 0x420 && OriginalVersion(0, 5) == 0,
+              "DPAPP-visible: the raise is the composer's count since 5, and it is taken off again for the child's own version");
 
 // ---- the forms of a prepared child (the build 2f, 2026-11-19; the build 2h, 2026-11-19 evening) -----------------------------------------
 /// The KEY of a prepared child (`prepared`, `slot`) is always azl::title_rules::PreparedOf of the game, 00040000|low: the name of the app's files
@@ -53,34 +82,30 @@ constexpr u8 kComposerVersion = 4;
 ///   - the id of AM (the ticket, the TMD, the NCCH's 0x108 and 0x118): AmTitleFor(slot, form);
 ///   - the id of the PROCESS (the exheader's jump id 0x3C8, ACI 0x400, AccessDesc 0x800: the codeset Luma makes, loader.c:430, the id pm keeps,
 ///     launch.c:56, the folder of /luma/plugins Rosalina loads, file_loader.c:14): ProcessIdFor(slot, form).
-/// The form made now (DPAPP-2j) is kFormDlpChild, M3c1: the only hidden form the console's real AM took on the SD card (prova-2g; the system form
-/// 00040010 was refused by every write, prova-2i). pm keeps its process after the game (two ids: pm knows the ACI's, NS unregisters the one it
-/// launched): 3DS Link frees it (zombie_free.cpp, pm:app UnregisterProcess of the key, only for a terminated process of a registered key).
-/// kFormApplication is the builds up to 2e and the fallbacks of the 2i (visible in HOME), kFormSystem the build 2h's (taken only by Azahar): both
-/// read, migrated and removed, never installed again.
+/// The form made now (DPAPP-visible, 2026-11-23) is kFormApplication: ONE id, the key, everywhere - a normal application of the SD card, which HOME
+/// lists as "[Child] <game>" and which closes like any game (pm and NS know it by the same id, nothing is left in memory). The form M3c1
+/// (kFormDlpChild: AM 00040001, the process 00040000) was the only hidden one the console's real AM took (prova-2g; the system form 00040010 was
+/// refused by every write, prova-2i), but pm keeps its process after the game (pm knows the ACI's id, NS unregisters the one it launched): 3DS Link
+/// frees that one (zombie_free.cpp, pm:app UnregisterProcess of the key, only for a terminated process of a registered key) for the children of
+/// that form that are still on the consoles. kFormDlpChild and kFormSystem are the builds 2f-2m's and the test build 2h's: read, migrated (the new
+/// child first, the old one after it) and removed, never installed again.
 enum : u8 {
-    kFormApplication = 0, ///< AM id = process id = the key (00040000): HOME shows it (a black icon with Luma's region free); never installed again
-    kFormDlpChild = 1,    ///< AM id 00040001|low, process id the key (M3c1): hidden from HOME (its category); the form every child is made in
+    kFormApplication = 0, ///< AM id = process id = the key (00040000): a normal application, listed in HOME as the child of its game; the form every child is made in
+    kFormDlpChild = 1,    ///< AM id 00040001|low, process id the key (M3c1): hidden from HOME (its category), a closed game left in pm; never installed again
     kFormSystem = 2,      ///< AM id = process id = 00040010|low (M3a, the build 2h): the real AM refuses it on the SD card; never installed again
 };
 constexpr u8 kFormCount = 3;
 /// The forms, in the order a title with no record is looked for (the form made first).
-constexpr u8 kForms[kFormCount] = {kFormDlpChild, kFormApplication, kFormSystem};
+constexpr u8 kForms[kFormCount] = {kFormApplication, kFormDlpChild, kFormSystem};
 /// The form a child is prepared in.
-constexpr u8 kPreparedForm = kFormDlpChild;
-/// D2 of the plan of the build 2f: when the system does not take the hidden form (AM refuses it, or it is not on the SD card after the Finish),
-/// the child is made again in kFormApplication - it works, and HOME shows it as a black icon: the job ends with kErrShownInHome. DPAPP-2j: OFF -
-/// the user never wants a child in HOME without knowing it, and the 2i showed that the fallback hid the real cause (an error of the SD card is
-/// taken for a refusal of the form). A refusal ends with kErrCannotHide and AM's own Result in the log.
-constexpr bool kFallbackToApplicationForm = false;
-/// Whether AM is ever asked to INSTALL a child in `form` (DPAPP-2j: the M3c1 form; the old form only for a fallback, which is off; the system form
-/// never - dlp_guest_am.cpp BeginInstall holds the same).
+constexpr u8 kPreparedForm = kFormApplication;
+/// Whether AM is ever asked to INSTALL a child in `form` (DPAPP-visible: the one form made; dlp_guest_am.cpp BeginInstall holds the same).
 constexpr bool Installable(u8 form) {
-    return form == kFormDlpChild || (form == kFormApplication && kFallbackToApplicationForm);
+    return form == kFormApplication;
 }
-/// (DPAPP-2j) Whether the Join and main.cpp's jump launch a child in `form`: M3c1 (the closed game it leaves is freed by zombie_free.cpp, and the
-/// Join's gate refuses the jump while one is still in memory: 327) and the old form (one id: pm and NS free it). Never the system form: no console
-/// has it (the real AM refuses it), and Azahar falls on it (DPAPP-2h-azahar).
+/// (DPAPP-2j) Whether the Join and main.cpp's jump launch a child in `form`: the form made (one id: pm and NS free it) and M3c1 (the closed game it
+/// leaves is freed by zombie_free.cpp, and the Join's gate refuses the jump while one is still in memory: 327 - the children of the builds before, until
+/// they are updated). Never the system form: no console has it (the real AM refuses it), and Azahar falls on it (DPAPP-2h-azahar).
 constexpr bool Jumpable(u8 form) {
     return form == kFormDlpChild || form == kFormApplication;
 }
@@ -110,14 +135,14 @@ static_assert(AmTitleFor(0x000400000F8F8200ull, kFormSystem) == 0x000400100F8F82
               "Island Tour's prepared child: ONE id, 000400100F8F8200, in the system form (the build 2h)");
 static_assert(AmTitleFor(0x000400000F8F8200ull, kFormDlpChild) == 0x000400010F8F8200ull && ProcessIdFor(0x000400000F8F8200ull, kFormDlpChild) == 0x000400000F8F8200ull &&
                   AmTitleFor(0x000400000F8F8200ull, kFormApplication) == 0x000400000F8F8200ull && ProcessIdFor(0x000400000F8F8200ull, kFormApplication) == 0x000400000F8F8200ull,
-              "the two forms of before: M3c1 (two ids) and the fallback (the key)");
+              "the forms: M3c1 (two ids, the builds before) and the application form (the key, the one made now)");
 static_assert(SlotKeyOf(0x000400010F8F8200ull) == 0x000400000F8F8200ull && SlotKeyOf(0x000400100F8F8200ull) == 0x000400000F8F8200ull &&
                   SlotKeyOf(0x000400000F8F8200ull) == 0x000400000F8F8200ull && SlotKeyOf(0x00040001000F8200ull) == 0 &&
                   SlotKeyOf(0x0004001000022100ull) == 0 && SlotKeyOf(0x000400120F8F8200ull) == 0,
               "SlotKeyOf: the three highs of the band only (the game's own child 000F8200 and the system's Download Play are not a prepared title's)");
-static_assert(Installable(kFormDlpChild) && !Installable(kFormSystem) && !Installable(kFormApplication) && kPreparedForm == kFormDlpChild &&
+static_assert(Installable(kFormApplication) && !Installable(kFormSystem) && !Installable(kFormDlpChild) && kPreparedForm == kFormApplication &&
                   kForms[0] == kPreparedForm && Jumpable(kFormDlpChild) && Jumpable(kFormApplication) && !Jumpable(kFormSystem),
-              "DPAPP-2j: the M3c1 form is made and jumped to; the system form never again, the old form only jumped to (to update)");
+              "DPAPP-visible: the application form is made and jumped to; M3c1 only jumped to (to update), the system form never");
 /// The children the app makes at most: one row of the index each (azl::dlp_children::kMaxRows). A game switched on past them gets none (Decide:
 /// Act::Full), and the page says so.
 constexpr std::size_t kMaxGuests = 16;
@@ -135,7 +160,7 @@ struct Guest {
     u64 prepared = 0;  ///< azl::title_rules::PreparedOf(game): the hidden title on the SD card
     char where = 'S';  ///< the game was on the SD card ('S') or the game card ('C') when the child was made
     u16 game_version = 0, update_version = 0; ///< the versions of the game and of its update the child was made from
-    u16 child_version = 0;                     ///< the child's TMD version (= the prepared title's version)
+    u16 child_version = 0;                     ///< the child's version as the game's content 2 has it (what a host announces, what the index's row says)
     u8 child_hash8[8] = {};                    ///< the first 8 bytes of the SHA-256 of the child's content as its TMD names it
     u32 transfer = 0, required = 0;            ///< what a host announces for that child (FindChildPackage): the block's two sizes
     char product[kProductBytes] = {};          ///< the child's product code (the NCCH's, which the composer never changes): what adoption compares
@@ -162,7 +187,30 @@ struct Guest {
     /// (DPAPP-2h-sec) the console the ticket word was written on (ThisConsole: key console=, written with it; 0 = not said - the records before). The
     /// ticket is in THAT console's ticket.db, the record on the card: a card in another console must never take that console's ticket for ours
     u32 console = 0;
+    /// (DPAPP-visible) the version AM lists the prepared title at: child_version plus VersionAdd(composer) for a child made by the composer 5 and after
+    /// (key am_version=; a record without it - the builds before - has the title at child_version). Every comparison with what AM says of the title
+    /// reads AmVersionOf, never child_version.
+    u16 am_version = 0;
+    bool am_version_known = false;
 };
+inline u16 AmVersionOf(const Guest& g) {
+    return g.am_version_known ? g.am_version : g.child_version;
+}
+inline void SetAmVersion(Guest& g, u16 version) {
+    g.am_version = version;
+    g.am_version_known = true;
+}
+/// (1.1.5) The child's own version of a title AM lists at `listed`, for a record: when the record already says the version AM lists, its child_version is right and
+/// stays (a record of composer 0 - an adopted title, a run undone - may well be at a raised version: nothing is taken off then); otherwise the composer's raise is taken off.
+inline u16 OwnVersionListed(const Guest& g, u16 listed) {
+    return AmVersionOf(g) == listed ? g.child_version : OriginalVersion(listed, g.composer);
+}
+/// (1.1.5) Whether a record's guest is of an OLDER 3DS Link (M3c1, the black ones of the 2i): its composer is older AND it is not already in the form made now - a title of the
+/// application form at the child's own version raised by the current composer's count is the new form, whatever composer the record says (composer 0: an adopted title, a run undone).
+inline bool MadeByOlderApp(const Guest& g) {
+    const bool new_form = g.form == kFormApplication && g.am_version_known && g.am_version == static_cast<u16>(g.child_version + VersionAdd(kComposerVersion));
+    return g.composer < kComposerVersion && !new_form;
+}
 /// (DPAPP-2h-sec) the stamp of the console the app runs on (dlp_guest_am.cpp StartGuests: a hash of the console's unique id, never 0 when known); 0 =
 /// not known - then no record's ticket word holds (TicketWordHere).
 void SetThisConsole(u32 stamp);

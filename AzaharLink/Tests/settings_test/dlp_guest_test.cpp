@@ -30,6 +30,7 @@
 #include "azl/title_rules.hpp"
 #include "dlp_guest_compose.hpp"
 #include "dlp_guest_logic.hpp"
+#include "dlp_guest_store.hpp"
 #include "dlp_guest_synth.hpp"
 
 extern "C" {
@@ -245,6 +246,8 @@ struct Run {
     u32 slot25_at = 0, candidates = 0;
     int firm_asks = 0;                     // how many times boot.firm was asked for
     std::string line;                      // CryptoLine of the child (game 00040000000F8200)
+    BannerState banner = BannerState::None;  // (DPAPP-visible-2) what became of the banner asked for
+    u64 banner_delta = 0;
 };
 
 // (the review of DPAPP-2e slot25) a made-up clock for the line's time: +3 ms at every reading, +1000 for a read of boot.firm (FirmSource)
@@ -278,7 +281,7 @@ static bool CancelAt(void* ctx, int stage, u64 done, u64 total) {
 
 /// Composes the CIA at `cia_at` of `image` and, only when that worked (the worker's order), emits it into the sink.
 static Run Compose1(const Bytes& image, u64 cia_at, u64 cia_size, const Keys& keys, u64 prepared, u8 variant, std::size_t chunk, StepFn step = nullptr,
-                    void* sctx = nullptr, const Bytes* firm = nullptr, u64 am_title = 0) {
+                    void* sctx = nullptr, const Bytes* firm = nullptr, u64 am_title = 0, u16 version_add = 0, const Bytes* banner = nullptr) {
     Run r;
     Mem src{&image};
     FirmSource fs{firm};
@@ -292,6 +295,9 @@ static Run Compose1(const Bytes& image, u64 cia_at, u64 cia_size, const Keys& ke
     in.prepared = prepared;
     in.am_title = am_title;  // (the build 2f: 0 = the prepared id, the old form)
     in.variant = variant;
+    in.version_add = version_add;  // (DPAPP-visible)
+    in.banner = banner == nullptr ? nullptr : banner->data();  // (DPAPP-visible-2)
+    in.banner_size = banner == nullptr ? 0 : static_cast<u32>(banner->size());
     in.temp = &Temp::Write;
     in.tctx = &r.temp;
     in.step = step;
@@ -313,6 +319,8 @@ static Run Compose1(const Bytes& image, u64 cia_at, u64 cia_size, const Keys& ke
     r.slot25_at = c->slot25_at;
     r.candidates = c->slot25_candidates;
     r.firm_asks = fs.asks;
+    r.banner = c->banner;
+    r.banner_delta = c->banner_delta;
     char line[kCryptoLineBytes];
     CryptoLine(*c, 0x00040000000F8200ull, line, sizeof(line));
     r.line = line;
@@ -479,9 +487,15 @@ static bool ShaIs(const Bytes& b, u64 at, std::size_t n, const Bytes& where, u64
 /// The output of a made-up child, every part looked at.
 // `am` (the build 2f): the id AM installs the title by - the ticket, the TMD, 0x108 and 0x118; 0 = `prepared` (the old form). The exheader's ids
 // (0x3C8, 0x400, 0x800) are `prepared` in both forms.
-static void CheckOutput(const synth::Made& m, const Bytes& out, u64 prepared, bool hidden, u64 am = 0) {
+// `marked` (DPAPP-visible): the child HOME lists - the ExeFS's icon and the meta block's are smdh::BuildChild of the child's own, the title's version (TMD
+// and ticket) is the child's plus `version_add`.
+static void CheckOutput(const synth::Made& m, const Bytes& out, u64 prepared, bool hidden, u64 am = 0, bool marked = false, u16 version_add = 0) {
     if (am == 0) {
         am = prepared;
+    }
+    Bytes expected_smdh(0x36C0, 0);
+    if (marked) {
+        CHECK(smdh::BuildChild(m.plain.data() + m.icon_at, expected_smdh.data()));
     }
     CHECK_EQ(out.size(), m.cia.size());
     if (out.size() != m.cia.size()) {
@@ -492,7 +506,12 @@ static void CheckOutput(const synth::Made& m, const Bytes& out, u64 prepared, bo
     // the ticket: only its title id
     const u64 bt = m.ticket_at + 4 + 0x13C;
     CHECK(B64(out, bt + 0x9C) == am);
+    CHECK_EQ(B16(out, bt + 0xA6), B16(m.cia, bt + 0xA6) + version_add);  // (the ticket's version: the child's plus the raise)
     for (u64 i = 0; i < m.ticket.size(); ++i) {
+        const bool version_word = i >= bt - m.ticket_at + 0xA6 && i < bt - m.ticket_at + 0xA8;
+        if (version_word) {
+            continue;
+        }
         if (i < bt - m.ticket_at + 0x9C || i >= bt - m.ticket_at + 0xA4) {
             if (out[m.ticket_at + i] != m.ticket[i]) {
                 CHECK(!"the ticket changed outside its title id");
@@ -508,7 +527,7 @@ static void CheckOutput(const synth::Made& m, const Bytes& out, u64 prepared, bo
     CHECK(ShaIs(out, info, 0x900, out, b + 0xA4));
     CHECK(ShaIs(out, chunk, 0x30, out, info + 4));
     CHECK(ShaIs(out, m.content_at, m.plain.size(), out, chunk + 0x10));
-    CHECK(B16(out, b + 0x9C) == B16(m.cia, b + 0x9C));
+    CHECK(B16(out, b + 0x9C) == B16(m.cia, b + 0x9C) + version_add);  // (the TMD's version: the child's plus the raise)
     // the content: NCCH in the clear
     Bytes c(out.begin() + static_cast<std::ptrdiff_t>(m.content_at), out.begin() + static_cast<std::ptrdiff_t>(m.content_at + m.plain.size()));
     CHECK(c[0x18B] == 0);
@@ -527,6 +546,11 @@ static void CheckOutput(const synth::Made& m, const Bytes& out, u64 prepared, bo
         changed.push_back({m.icon_hash_at, 32});
         changed.push_back({0x1C0, 32});
     }
+    if (marked) {
+        changed.push_back({m.icon_at, 0x36C0});  // (the whole SMDH: its names, its flags, its two icons)
+        changed.push_back({m.icon_hash_at, 32});
+        changed.push_back({0x1C0, 32});
+    }
     u64 other = 0;
     for (u64 i = 0; i < c.size(); ++i) {
         bool in = false;
@@ -537,7 +561,10 @@ static void CheckOutput(const synth::Made& m, const Bytes& out, u64 prepared, bo
     }
     CHECK_EQ(other, 0);
     const u32 flags = L32(c, m.icon_at + 0x2028);
-    CHECK_EQ(flags, hidden ? (L32(m.plain, m.icon_at + 0x2028) & ~1u) : L32(m.plain, m.icon_at + 0x2028));
+    CHECK_EQ(flags, hidden ? (L32(m.plain, m.icon_at + 0x2028) & ~1u) : (marked ? (L32(m.plain, m.icon_at + 0x2028) | 1u) : L32(m.plain, m.icon_at + 0x2028)));
+    if (marked) {
+        CHECK(std::memcmp(c.data() + m.icon_at, expected_smdh.data(), 0x36C0) == 0);  // (the ExeFS's icon IS the visible child's SMDH, byte for byte)
+    }
     CHECK(ShaIs(c, m.icon_at, 0x36C0, c, m.icon_hash_at));
     CHECK(ShaIs(c, m.exefs_at, 0x200, c, 0x1C0));
     CHECK(ShaIs(c, m.romfs_at, 0x200, c, 0x1E0));
@@ -549,8 +576,13 @@ static void CheckOutput(const synth::Made& m, const Bytes& out, u64 prepared, bo
         }
     }
     Bytes meta(out.begin() + static_cast<std::ptrdiff_t>(m.meta_at), out.end());
-    CHECK_EQ(L32(meta, 0x400 + 0x2028), hidden ? (L32(m.meta, 0x400 + 0x2028) & ~1u) : L32(m.meta, 0x400 + 0x2028));
-    meta[0x400 + 0x2028] = m.meta[0x400 + 0x2028];
+    if (marked) {
+        CHECK(std::memcmp(meta.data() + 0x400, expected_smdh.data(), 0x36C0) == 0);  // (and the meta block's: the same bytes)
+        std::memcpy(meta.data() + 0x400, m.meta.data() + 0x400, 0x36C0);
+    } else {
+        CHECK_EQ(L32(meta, 0x400 + 0x2028), hidden ? (L32(m.meta, 0x400 + 0x2028) & ~1u) : L32(m.meta, 0x400 + 0x2028));
+        meta[0x400 + 0x2028] = m.meta[0x400 + 0x2028];
+    }
     CHECK(meta == m.meta);
 }
 
@@ -654,7 +686,7 @@ static void TestChain() {
             CheckOutput(m, r.sink.bytes, prepared, variant == kHide);
         }
     }
-    CHECK(kDefaultVariant == kHide);
+    CHECK(kDefaultVariant == kMark);
 
     // a container that is NoCrypto already, a content with no title key: the same output, the steps skipped
     {
@@ -710,26 +742,26 @@ static void TestChain() {
     {
         const u8 one = 0;
         PatchList room;
-        for (u64 i = 0; i < 6; ++i) {
+        for (u64 i = 0; i < 14; ++i) {
             CHECK(room.Add(0x100000 + i, &one, 1));
         }
-        CHECK(HeaderPatches(m.plain.data(), prepared, prepared, &room) == NcchWhy::Ok && room.n == 16 && !room.lost);  // (6 + 10: the list full, none lost)
+        CHECK(HeaderPatches(m.plain.data(), prepared, prepared, &room) == NcchWhy::Ok && room.n == 24 && !room.lost);  // (14 + 10: the list full, none lost)
         PatchList full;
-        for (u64 i = 0; i < 7; ++i) {
+        for (u64 i = 0; i < 15; ++i) {
             CHECK(full.Add(0x100000 + i, &one, 1));
         }
-        CHECK(HeaderPatches(m.plain.data(), prepared, prepared, &full) == NcchWhy::Patches && full.lost && full.n == 16);  // (7 + 10: one refused, said)
+        CHECK(HeaderPatches(m.plain.data(), prepared, prepared, &full) == NcchWhy::Patches && full.lost && full.n == 24);  // (15 + 10: one refused, said)
         PatchList bad;
         CHECK(!bad.Add(0x100000, &one, 0) && bad.lost && bad.n == 0);  // (a length out of 1..32: refused, said)
         const IconPlace place{m.icon_at, m.icon_hash_at};
-        for (u64 extra : {13ull, 14ull}) {
+        for (u64 extra : {21ull, 22ull}) {
             PatchList h;
             for (u64 i = 0; i < extra; ++i) {
                 h.Add(0x100000 + i, &one, 1);
             }
             u32 before = 0;
             const NcchWhy why = HidePatches(m.plain.data(), m.exefs_at, m.plain.data() + m.exefs_at, 0x200, place, m.plain.data() + m.icon_at, &h, &before);
-            CHECK(why == (extra == 13 ? NcchWhy::Ok : NcchWhy::Patches));  // (13 + 3 fit, 14 + 3 do not)
+            CHECK(why == (extra == 21 ? NcchWhy::Ok : NcchWhy::Patches));  // (21 + 3 fit, 22 + 3 do not)
         }
     }
     // an icon that is hidden already: still a good child, the bit stays off
@@ -1147,7 +1179,641 @@ static void TestSlot25() {
     }
 }
 
+
+// ---- 6d. DPAPP-visible (2026-11-23): the icon and the names of the child HOME lists -----------------------------------------------------
+
+static std::u16string Field(const Bytes& smdh_bytes, u32 at, u32 units) {
+    std::u16string t;
+    for (u32 i = 0; i < units; ++i) {
+        const char16_t u = static_cast<char16_t>(smdh_bytes[at + 2 * i] | (smdh_bytes[at + 2 * i + 1] << 8));
+        if (u == 0) {
+            break;
+        }
+        t += u;
+    }
+    return t;
+}
+static std::u16string Ascii(const char* s) {
+    std::u16string t;
+    for (; *s != '\0'; ++s) {
+        t += static_cast<char16_t>(static_cast<u8>(*s));
+    }
+    return t;
+}
+static void SetName(Bytes& sm, u32 lang, const std::u16string& name) {
+    u8* at = sm.data() + smdh::kTitlesAt + lang * smdh::kTitleBytes;
+    std::memset(at, 0, smdh::kTitleBytes);
+    for (std::size_t i = 0; i < name.size(); ++i) {
+        at[2 * i] = static_cast<u8>(name[i]);
+        at[2 * i + 1] = static_cast<u8>(name[i] >> 8);
+    }
+}
+
+static void TestSmdh() {
+    std::printf("6d: the visible child's SMDH (DPAPP-visible): names in 16 languages, flags, the band CHILD on both icons\n");
+    using namespace smdh;
+    // the pixels: Morton order, the tiles of 8x8, every pixel of an icon a place of its own
+    CHECK_EQ(Morton(0, 0), 0);
+    CHECK_EQ(Morton(1, 0), 1);
+    CHECK_EQ(Morton(0, 1), 2);
+    CHECK_EQ(Morton(1, 1), 3);
+    CHECK_EQ(Morton(2, 0), 4);
+    CHECK_EQ(Morton(0, 2), 8);
+    CHECK_EQ(Morton(4, 0), 16);
+    CHECK_EQ(Morton(0, 4), 32);
+    CHECK_EQ(Morton(7, 7), 63);
+    CHECK_EQ(PixelAt(48, 8, 0), 64 * 2);           // the second tile of the first row
+    CHECK_EQ(PixelAt(48, 0, 8), 6 * 64 * 2);       // the first tile of the second row of six
+    CHECK_EQ(PixelAt(24, 0, 8), 3 * 64 * 2);       // (the small icon: three tiles a row)
+    CHECK_EQ(PixelAt(48, 47, 47), kLargeBytes - 2);  // (the last pixel of the last tile)
+    for (u32 side : {kLargeSide, kSmallSide}) {
+        std::vector<int> seen(side * side * 2, 0);
+        for (u32 y = 0; y < side; ++y) {
+            for (u32 x = 0; x < side; ++x) {
+                const u32 at = PixelAt(side, x, y);
+                CHECK(at % 2 == 0 && at + 2 <= side * side * 2);
+                if (at + 2 <= side * side * 2) {
+                    ++seen[at];
+                }
+            }
+        }
+        u64 once = 0;
+        for (u32 i = 0; i < side * side * 2; i += 2) {
+            once += seen[i] == 1 ? 1 : 0;
+        }
+        CHECK_EQ(once, side * side);  // (a bijection)
+    }
+    CHECK_EQ(Rgb565(255, 255, 255), 0xFFFF);
+    CHECK_EQ(Rgb565(255, 128, 0), 0xFC00);
+
+    // a child's SMDH: the names of the synthetic child, random icons
+    synth::Rng rng(77);
+    Bytes src = synth::MakeSmdh(rng, 0x145);
+    Bytes out(kSize, 0);
+    CHECK(BuildChild(src.data(), out.data()));
+    CHECK(!BuildChild(src.data(), src.data()));  // (never over itself)
+    Bytes bad = src;
+    bad[0] = 'X';
+    CHECK(!BuildChild(bad.data(), out.data()));
+    CHECK(!BuildChild(nullptr, out.data()) && !BuildChild(src.data(), nullptr));
+    // the names: every one of the sixteen languages
+    for (u32 lang = 0; lang < kLanguages; ++lang) {
+        const u32 at = kTitlesAt + lang * kTitleBytes;
+        CHECK(Field(out, at + kShortAt, kShortUnits) == u"[Child] Made-up Party");
+        const std::u16string want_long = u"Made-up Party\n" + Ascii(lang == kItalian ? kPhraseIt : kPhraseEn);
+        CHECK(Field(out, at + kLongAt, kLongUnits) == want_long);
+        CHECK(Field(out, at + kPublisherAt, kPublisherUnits) == u"3DS Link");
+    }
+    CHECK(Field(out, kTitlesAt + kItalian * kTitleBytes + kLongAt, kLongUnits).find(u"Avvialo con 3DS Link") != std::u16string::npos);
+    CHECK(Field(out, kTitlesAt + kEnglish * kTitleBytes + kLongAt, kLongUnits).find(u"Open with 3DS Link") != std::u16string::npos);
+    // the flags: bit 0 ON whatever the source had, the other bits as they were (0x100, the record of use, among them)
+    CHECK_EQ(Le32(out.data() + kFlagsAt), 0x145u);
+    for (u32 f : {0x144u, 0x145u, 0u, 0x100u, 0xFFFFFFFEu}) {
+        Bytes a = src, b(kSize, 0);
+        PutLe32(a.data() + kFlagsAt, f);
+        CHECK(BuildChild(a.data(), b.data()));
+        CHECK_EQ(Le32(b.data() + kFlagsAt), f | 1u);
+        CHECK(((Le32(b.data() + kFlagsAt) ^ f) & ~1u) == 0);
+    }
+    // nothing else changes: the header, the settings between the titles and the icons, the reserved bytes - and above the band the icons are the game's
+    u64 outside = 0;
+    for (u32 i = 0; i < kSize; ++i) {
+        const bool titles = i >= kTitlesAt && i < kTitlesAt + kLanguages * kTitleBytes, flags = i >= kFlagsAt && i < kFlagsAt + 4,
+                   icons = i >= kSmallAt && i < kSize;
+        outside += (!titles && !flags && !icons && out[i] != src[i]) ? 1 : 0;
+    }
+    CHECK_EQ(outside, 0);
+    u64 above = 0;
+    for (u32 y = 0; y < kLargeBandTop; ++y) {
+        for (u32 x = 0; x < kLargeSide; ++x) {
+            above += GetPixel(out.data() + kLargeAt, kLargeSide, x, y) != GetPixel(src.data() + kLargeAt, kLargeSide, x, y) ? 1 : 0;
+        }
+    }
+    for (u32 y = 0; y < kSmallBandTop; ++y) {
+        for (u32 x = 0; x < kSmallSide; ++x) {
+            above += GetPixel(out.data() + kSmallAt, kSmallSide, x, y) != GetPixel(src.data() + kSmallAt, kSmallSide, x, y) ? 1 : 0;
+        }
+    }
+    CHECK_EQ(above, 0);
+    // the band: orange all over, the letters white, as many white pixels as the letters have bits
+    u32 white_large = 0, white_small = 0, band_large = 0, band_small = 0, bits5 = 0, bits3 = 0;
+    for (u32 y = kLargeBandTop; y < kLargeSide; ++y) {
+        for (u32 x = 0; x < kLargeSide; ++x) {
+            const u16 px = GetPixel(out.data() + kLargeAt, kLargeSide, x, y);
+            white_large += px == kLetterColor ? 1 : 0;
+            band_large += px == kBandColor ? 1 : 0;
+        }
+    }
+    for (u32 y = kSmallBandTop; y < kSmallSide; ++y) {
+        for (u32 x = 0; x < kSmallSide; ++x) {
+            const u16 px = GetPixel(out.data() + kSmallAt, kSmallSide, x, y);
+            white_small += px == kLetterColor ? 1 : 0;
+            band_small += px == kBandColor ? 1 : 0;
+        }
+    }
+    for (u32 l = 0; l < kLetters; ++l) {
+        for (u32 r = 0; r < 7; ++r) {
+            bits5 += static_cast<u32>(__builtin_popcount(kFont5x7[l][r]));
+        }
+        for (u32 r = 0; r < 5; ++r) {
+            bits3 += static_cast<u32>(__builtin_popcount(kFont3x5[l][r]));
+        }
+    }
+    CHECK_EQ(white_large + band_large, (kLargeSide - kLargeBandTop) * kLargeSide);
+    CHECK_EQ(white_large, bits5);
+    CHECK_EQ(white_small + band_small, (kSmallSide - kSmallBandTop) * kSmallSide);
+    CHECK_EQ(white_small, bits3);
+    CHECK(bits5 > 30 && bits3 > 15);  // (a word is drawn: the letters are not empty)
+    // the top-left of the C, in the large icon: row 39 has the bits 01110 from column 9 -> white at 10, 11, 12, orange at 9 and 13
+    CHECK_EQ(GetPixel(out.data() + kLargeAt, kLargeSide, 9, 39), kBandColor);
+    CHECK_EQ(GetPixel(out.data() + kLargeAt, kLargeSide, 10, 39), kLetterColor);
+    CHECK_EQ(GetPixel(out.data() + kLargeAt, kLargeSide, 12, 39), kLetterColor);
+    CHECK_EQ(GetPixel(out.data() + kLargeAt, kLargeSide, 13, 39), kBandColor);
+    CHECK_EQ(GetPixel(out.data() + kLargeAt, kLargeSide, 9, 40), kLetterColor);  // (row 40: 10001)
+    // the D's bowl ends at column 9 + 4 * 6 + 3, the last white column of the word in the large icon is 9 + 4 * 6 + 3
+    u32 last_white = 0;
+    for (u32 y = kLargeBandTop; y < kLargeSide; ++y) {
+        for (u32 x = 0; x < kLargeSide; ++x) {
+            if (GetPixel(out.data() + kLargeAt, kLargeSide, x, y) == kLetterColor && x > last_white) {
+                last_white = x;
+            }
+        }
+    }
+    CHECK_EQ(last_white, 9u + 4 * 6 + 4);  // (the D: 11110 / 10001: the 5th column is white from the second row)
+    CHECK_EQ(GetPixel(out.data() + kSmallAt, kSmallSide, 2, 18), kLetterColor);  // (the C of the small icon: row 18 is 111)
+    CHECK_EQ(GetPixel(out.data() + kSmallAt, kSmallSide, 1, 18), kBandColor);
+    CHECK_EQ(GetPixel(out.data() + kSmallAt, kSmallSide, 5, 18), kBandColor);
+
+    // the languages that have no name use the English one, then the first that has, then "Download Play"
+    {
+        Bytes a = src, b(kSize, 0);
+        SetName(a, kItalian, u"");
+        SetName(a, 0, u"Japanese name");
+        CHECK(BuildChild(a.data(), b.data()));
+        CHECK(Field(b, kTitlesAt + kItalian * kTitleBytes + kShortAt, kShortUnits) == u"[Child] Made-up Party");  // (the English one)
+        SetName(a, kEnglish, u"");
+        CHECK(BuildChild(a.data(), b.data()));
+        CHECK(Field(b, kTitlesAt + kItalian * kTitleBytes + kShortAt, kShortUnits) == u"[Child] Japanese name");  // (the first language that has one)
+        for (u32 l = 0; l < kLanguages; ++l) {
+            SetName(a, l, u"");
+        }
+        CHECK(BuildChild(a.data(), b.data()));
+        CHECK(Field(b, kTitlesAt + 5 * kTitleBytes + kShortAt, kShortUnits) == u"[Child] Download Play");
+        CHECK(Field(b, kTitlesAt + 5 * kTitleBytes + kLongAt, kLongUnits) == u"Download Play\n" + Ascii(kPhraseEn));
+    }
+    // a name too long: the short title keeps 63 units (the tag and 55 of the name), the long one keeps its phrase whole
+    {
+        Bytes a = src, b(kSize, 0);
+        const std::u16string name(63, u'N');
+        SetName(a, kEnglish, name);
+        CHECK(BuildChild(a.data(), b.data()));
+        const std::u16string shortt = Field(b, kTitlesAt + kEnglish * kTitleBytes + kShortAt, kShortUnits);
+        CHECK_EQ(shortt.size(), 63);
+        CHECK(shortt == u"[Child] " + std::u16string(55, u'N'));
+        const std::u16string longt = Field(b, kTitlesAt + kEnglish * kTitleBytes + kLongAt, kLongUnits);
+        const std::size_t phrase_len = Ascii(kPhraseEn).size();
+        CHECK_EQ(longt.size(), 36 + 1 + phrase_len);  // (the name line is cut to 36 units, the phrase stays whole)
+        CHECK(longt.size() <= 127 && longt.size() >= phrase_len + 1);
+        CHECK(longt.substr(longt.size() - phrase_len) == Ascii(kPhraseEn));
+        CHECK(longt[longt.size() - phrase_len - 1] == u'\n');
+        // the field ends with its 0
+        CHECK_EQ(b[kTitlesAt + kEnglish * kTitleBytes + kShortAt + 2 * 63], 0);
+        CHECK_EQ(b[kTitlesAt + kEnglish * kTitleBytes + kShortAt + 2 * 63 + 1], 0);
+        // a pair of surrogates at the cut is never split: 54 letters, then U+1F600 (D83D DE00): the cut is after the 54
+        std::u16string pair(54, u'N');
+        pair += u"\xD83D\xDE00";
+        SetName(a, kEnglish, pair);
+        CHECK(BuildChild(a.data(), b.data()));
+        const std::u16string cut = Field(b, kTitlesAt + kEnglish * kTitleBytes + kShortAt, kShortUnits);
+        CHECK(cut == u"[Child] " + std::u16string(54, u'N'));
+        CHECK(cut.back() < 0xD800 || cut.back() > 0xDBFF);
+        // and exactly 55 letters fit whole
+        SetName(a, kEnglish, std::u16string(55, u'M'));
+        CHECK(BuildChild(a.data(), b.data()));
+        CHECK(Field(b, kTitlesAt + kEnglish * kTitleBytes + kShortAt, kShortUnits) == u"[Child] " + std::u16string(55, u'M'));
+    }
+    // the description fits HOME's top screen (about 37-38 characters a line; the console test of 2026-11-23 cut the long phrase): in EVERY language of the SMDH
+    // both lines of the long text are 36 UTF-16 units at most, the phrase whole, and a language without its own phrase shows the English one
+    {
+        CHECK(Ascii(kPhraseEn) == u"Open with 3DS Link");
+        CHECK(Ascii(kPhraseIt) == u"Avvialo con 3DS Link");
+        CHECK_EQ(Ascii(kPhraseEn).size(), 18);
+        CHECK_EQ(Ascii(kPhraseIt).size(), 20);
+        Bytes a = src, b(kSize, 0);
+        for (const std::u16string& name : {std::u16string(u"Made-up Party"), std::u16string(63, u'W'), std::u16string(u"Short")}) {
+            for (u32 l = 0; l < kLanguages; ++l) {
+                SetName(a, l, name);
+            }
+            CHECK(BuildChild(a.data(), b.data()));
+            for (u32 lang = 0; lang < kLanguages; ++lang) {
+                const std::u16string longt = Field(b, kTitlesAt + lang * kTitleBytes + kLongAt, kLongUnits);
+                const std::size_t lf = longt.find(u'\n');
+                CHECK(lf != std::u16string::npos);
+                CHECK(lf <= 36 && longt.size() - lf - 1 <= 36);  // (each line, at most 36 units)
+                CHECK(longt.substr(lf + 1) == Ascii(lang == kItalian ? kPhraseIt : kPhraseEn));  // (Italian its own, all the others the English one)
+                CHECK(longt.substr(0, lf) == name.substr(0, 36));
+            }
+        }
+    }
+    const smdh::u16 abc[3] = {'a', 'b', 'c'}, lone[2] = {'a', 0xD83D}, pairs[3] = {'a', 0xD83D, 0xDE00};
+    CHECK(Trim(abc, 3, 5) == 3 && Trim(abc, 3, 2) == 2 && Trim(lone, 2, 5) == 1 && Trim(pairs, 3, 2) == 1 && Trim(pairs, 3, 3) == 3 && Trim(abc, 0, 4) == 0);
+}
+
+// ---- 6e. the child HOME lists, made by the composer (kMark) -----------------------------------------------------------------------------------
+
+static void TestMark() {
+    std::printf("6e: the composer's kMark (DPAPP-visible): the SMDH of the ExeFS and of the meta block, the version raised\n");
+    const synth::Made m = synth::Make(synth::Opts());
+    const Keys keys = KeysOf(m.keys);
+    const u64 prepared = 0x000400000F8F8200ull;
+    for (std::size_t chunk : {std::size_t(16), std::size_t(4096 + 16), std::size_t(256 * 1024)}) {
+        for (u16 add : {static_cast<u16>(0), static_cast<u16>(1), static_cast<u16>(2)}) {
+            // the form of the builds now: ONE id, the prepared one, everywhere (am_title = the process's id)
+            Run r = Compose1(m.cia, 0, m.cia.size(), keys, prepared, kMark, chunk, nullptr, nullptr, nullptr, prepared, add);
+            CHECK_EQ(r.compose, 0);
+            CHECK_EQ(r.emit, 0);
+            CHECK(r.temp.in_order && r.sink.in_order);
+            CheckOutput(m, r.sink.bytes, prepared, false, prepared, true, add);
+        }
+    }
+    // the same with M3c1's two ids (the old form is still made by the tests of the form)
+    {
+        const u64 am = 0x000400010F8F8200ull;
+        Run r = Compose1(m.cia, 0, m.cia.size(), keys, prepared, kMark, 4096, nullptr, nullptr, nullptr, am, 1);
+        CHECK(r.compose == 0 && r.emit == 0);
+        CheckOutput(m, r.sink.bytes, prepared, false, am, true, 1);
+    }
+    // the same child through the three variants: kVisible and kHide are as they were, kMark never is
+    {
+        Run v = Compose1(m.cia, 0, m.cia.size(), keys, prepared, kVisible, 4096);
+        Run h = Compose1(m.cia, 0, m.cia.size(), keys, prepared, kHide, 4096);
+        Run k = Compose1(m.cia, 0, m.cia.size(), keys, prepared, kMark, 4096);
+        CHECK(v.compose == 0 && h.compose == 0 && k.compose == 0);
+        CHECK(v.sink.bytes != k.sink.bytes && h.sink.bytes != k.sink.bytes && v.sink.bytes != h.sink.bytes);
+    }
+    // refusals: both kMark and kHide, kFixCrr, a version that cannot be raised, a child with no icon, an icon whose hash does not hold
+    CHECK_EQ(Compose1(m.cia, 0, m.cia.size(), keys, prepared, kMark | kHide, 4096).compose, kErrVariant);
+    CHECK_EQ(Compose1(m.cia, 0, m.cia.size(), keys, prepared, kMark | kFixCrr, 4096).compose, kErrVariant);
+    {
+        synth::Opts o;
+        o.version = 0xFFFF;
+        const synth::Made top = synth::Make(o);
+        const Keys tk = KeysOf(top.keys);
+        CHECK_EQ(Compose1(top.cia, 0, top.cia.size(), tk, prepared, kMark, 4096, nullptr, nullptr, nullptr, prepared, 1).compose, kErrVariant);
+        CHECK_EQ(Compose1(top.cia, 0, top.cia.size(), tk, prepared, kMark, 4096, nullptr, nullptr, nullptr, prepared, 0).compose, 0);  // (no raise: it is made)
+        o.version = 0xFFFE;
+        const synth::Made near_top = synth::Make(o);
+        const Keys nk = KeysOf(near_top.keys);
+        CHECK_EQ(Compose1(near_top.cia, 0, near_top.cia.size(), nk, prepared, kMark, 4096, nullptr, nullptr, nullptr, prepared, 1).compose, 0);
+        CHECK_EQ(Compose1(near_top.cia, 0, near_top.cia.size(), nk, prepared, kMark, 4096, nullptr, nullptr, nullptr, prepared, 2).compose, kErrVariant);
+    }
+    {
+        synth::Opts o;
+        o.icon = false;
+        o.rng = 5;
+        const synth::Made none = synth::Make(o);
+        CHECK_EQ(Compose1(none.cia, 0, none.cia.size(), KeysOf(none.keys), prepared, kMark, 4096).compose, kErrCannotHide);
+    }
+    // the words of the refusal: the icon, never "hidden"
+    CHECK(std::string(Phrase(kErrCannotHide)).find("icon") != std::string::npos && std::string(Phrase(kErrCannotHide)).find("hidden") == std::string::npos);
+    // the list of patches: a region is applied over the bytes, a small patch over the region, in every chunking; ShaPatched sees both
+    {
+        PatchList list;
+        Bytes region(100, 0xAA);
+        CHECK(list.AddRegion(10, 100, region.data()));
+        const u8 one = 0x55;
+        CHECK(list.Add(20, &one, 1));
+        Bytes whole(200, 0);
+        ApplyPatches(list, 0, whole.data(), whole.size());
+        CHECK(whole[9] == 0 && whole[10] == 0xAA && whole[19] == 0xAA && whole[20] == 0x55 && whole[21] == 0xAA && whole[109] == 0xAA && whole[110] == 0);
+        for (std::size_t piece : {std::size_t(1), std::size_t(7), std::size_t(64)}) {
+            Bytes parts(200, 0);
+            for (std::size_t at = 0; at < parts.size(); at += piece) {
+                ApplyPatches(list, at, parts.data() + at, std::min(piece, parts.size() - at));
+            }
+            CHECK(parts == whole);
+        }
+        u8 h1[32], h2[32];
+        const Bytes zeros(200, 0);
+        ShaPatched(zeros.data(), 0, 200, list, h1);
+        sha256(whole.data(), whole.size(), h2);
+        CHECK(std::memcmp(h1, h2, 32) == 0);
+        CHECK(list.AddRegion(150, 10, region.data()) && !list.AddRegion(160, 10, region.data()) && list.lost);  // (two regions at most)
+        PatchList empty;
+        CHECK(!empty.AddRegion(0, 0, region.data()) && empty.lost);
+        PatchList none;
+        CHECK(!none.AddRegion(0, 5, nullptr) && none.lost);
+    }
+}
+
 // ---- 10. the words --------------------------------------------------------------------------------------------------------------------
+
+// ---- 6f. 3DS Link's banner in the ExeFS of the marked child (DPAPP-visible-2) ----------------------------------------------------------------
+
+static u64 UpTo(u64 x, u64 a) {
+    return (x + a - 1) / a * a;
+}
+
+/// A made-up banner of `n` bytes: the magic of a CBMD, then noise.
+static Bytes MadeUpBanner(std::size_t n, u64 seed) {
+    synth::Rng rng(seed);
+    Bytes b(n, 0);
+    rng.Fill(b.data(), n);
+    std::memcpy(b.data(), "CBMD", 4);
+    return b;
+}
+
+/// The ExeFS of a plain content, read as a reader that knows only the format: every entry is aligned, lies inside the ExeFS, and holds the hash the header has for it; the
+/// ExeFS ends where its last file does (rounded up to 0x200). The names go to `names` (entry order).
+static void CheckExefsWhole(const Bytes& c, std::vector<std::string>* names) {
+    const u64 at = static_cast<u64>(L32(c, 0x1A0)) * 0x200, size = static_cast<u64>(L32(c, 0x1A4)) * 0x200;
+    u64 end = 0;
+    for (u64 i = 0; i < 10; ++i) {
+        const u64 e = at + 16 * i;
+        if (c[e] == 0) {
+            continue;
+        }
+        const u64 off = L32(c, e + 8), n = L32(c, e + 12);
+        CHECK(off % 0x200 == 0 && 0x200 + off + n <= size);
+        CHECK(ShaIs(c, at + 0x200 + off, static_cast<std::size_t>(n), c, at + 0xC0 + (9 - i) * 32));
+        end = std::max(end, off + UpTo(n, 0x200));
+        std::string name;
+        for (u64 k = 0; k < 8 && c[e + k] != 0; ++k) {
+            name += static_cast<char>(c[e + k]);
+        }
+        names->push_back(name);
+    }
+    CHECK_EQ(0x200 + end, size);
+}
+
+/// `with` (the marked child composed with `banner`) against `without` (the same child, composed with none, that CheckOutput has held): the content is longer by the banner's
+/// room, and the only differences are the banner's - the NCCH header's three sizes and places, the new ExeFS entry and its hash, the ExeFS header's hash, the banner and the
+/// zeros after it, the RomFS moved whole; the CIA header's and the TMD's content size and the hashes that hang from it; nothing else.
+static void CheckBannerOutput(const synth::Made& m, const Bytes& with, const Bytes& without, const Bytes& banner, bool has_romfs) {
+    const u64 room = UpTo(banner.size(), 0x200), delta = UpTo(room, 0x1000);
+    CHECK_EQ(with.size(), without.size() + delta);
+    if (with.size() != without.size() + delta) {
+        return;
+    }
+    const u64 old_size = m.plain.size(), new_size = old_size + delta;
+    const u64 P = m.exefs_at + m.exefs_size;
+    // the CIA header: only the content size
+    CHECK_EQ(L64(with, 0x18), new_size);
+    CHECK(std::memcmp(with.data(), without.data(), 0x18) == 0 && std::memcmp(with.data() + 0x20, without.data() + 0x20, m.cert_at - 0x20) == 0);
+    // the certificates and the ticket as they were
+    CHECK(std::memcmp(with.data() + m.cert_at, without.data() + m.cert_at, m.tmd_at - m.cert_at) == 0);
+    // the TMD: the content size, and what hangs from it; nothing else
+    const u64 b = m.tmd_at + 4 + 0x13C, info = b + 0xC4, chunk = info + 0x900;
+    CHECK_EQ(B64(with, chunk + 8), new_size);
+    CHECK(ShaIs(with, info, 0x900, with, b + 0xA4));
+    CHECK(ShaIs(with, chunk, 0x30, with, info + 4));
+    CHECK(ShaIs(with, m.content_at, static_cast<std::size_t>(new_size), with, chunk + 0x10));
+    u64 tmd_other = 0;
+    for (u64 i = 0; i < m.tmd.size(); ++i) {
+        const u64 at = m.tmd_at + i;
+        const bool hanging = (at >= chunk + 8 && at < chunk + 0x30) || (at >= info + 4 && at < info + 0x24) || (at >= b + 0xA4 && at < b + 0xC4);
+        tmd_other += (!hanging && with[at] != without[at]) ? 1 : 0;
+    }
+    CHECK_EQ(tmd_other, 0);
+    // the content
+    const Bytes c1(with.begin() + static_cast<std::ptrdiff_t>(m.content_at), with.begin() + static_cast<std::ptrdiff_t>(m.content_at + new_size));
+    const Bytes c0(without.begin() + static_cast<std::ptrdiff_t>(m.content_at), without.begin() + static_cast<std::ptrdiff_t>(m.content_at + old_size));
+    CHECK_EQ(static_cast<u64>(L32(c1, 0x104)) * 0x200, new_size);
+    CHECK_EQ(static_cast<u64>(L32(c1, 0x1A4)) * 0x200, m.exefs_size + room);
+    CHECK_EQ(static_cast<u64>(L32(c1, 0x1B0)) * 0x200, has_romfs ? m.romfs_at + delta : 0);
+    // the first free entry of the ExeFS header takes the banner: its name, its offset (the end of the ExeFS's data) and its size
+    u64 slot = 10;
+    for (u64 i = 0; i < 10 && slot == 10; ++i) {
+        slot = c0[m.exefs_at + 16 * i] == 0 ? i : 10;
+    }
+    CHECK(slot < 10);
+    const u64 entry = m.exefs_at + 16 * slot;
+    CHECK(std::memcmp(c1.data() + entry, "banner\0\0", 8) == 0);
+    CHECK_EQ(L32(c1, entry + 8), m.exefs_size - 0x200);
+    CHECK_EQ(L32(c1, entry + 12), banner.size());
+    CHECK(ShaIs(banner, 0, banner.size(), c1, m.exefs_at + 0xC0 + (9 - slot) * 32));
+    CHECK(ShaIs(c1, m.exefs_at, 0x200, c1, 0x1C0));
+    // the banner itself, and zeros to the end of its room; the gap and the RomFS after them as they were
+    CHECK(std::memcmp(c1.data() + P, banner.data(), banner.size()) == 0);
+    u64 not_zero = 0;
+    for (u64 i = P + banner.size(); i < P + delta; ++i) {
+        not_zero += c1[i] != 0 ? 1 : 0;
+    }
+    CHECK_EQ(not_zero, 0);
+    CHECK(std::memcmp(c1.data() + P + delta, c0.data() + P, static_cast<std::size_t>(old_size - P)) == 0);
+    // before the banner: as it was but for the changes of the headers
+    std::vector<std::pair<u64, u64>> changed = {{0x104, 4}, {0x1A4, 4}, {entry, 16}, {m.exefs_at + 0xC0 + (9 - slot) * 32, 32}, {0x1C0, 32}};
+    if (has_romfs) {
+        changed.push_back({0x1B0, 4});
+    }
+    u64 other = 0;
+    for (u64 i = 0; i < P; ++i) {
+        bool in = false;
+        for (const auto& r : changed) {
+            in = in || (i >= r.first && i < r.first + r.second);
+        }
+        other += (!in && c1[i] != c0[i]) ? 1 : 0;
+    }
+    CHECK_EQ(other, 0);
+    // the RomFS is where the header says, whole, and its hash holds
+    if (has_romfs) {
+        CHECK(ShaIs(c1, m.romfs_at + delta, 0x200, c1, 0x1E0));
+        CHECK(std::memcmp(c1.data() + m.romfs_at + delta, "IVFC", 4) == 0);
+    }
+    // the ExeFS read as the format says
+    std::vector<std::string> names;
+    CheckExefsWhole(c1, &names);
+    CHECK(std::find(names.begin(), names.end(), "banner") != names.end());
+    // the padding after the content and the meta block, at their new place
+    const u64 meta_at = m.content_at + UpTo(new_size, 64);
+    CHECK_EQ(with.size(), meta_at + m.meta.size());
+    for (u64 i = m.content_at + new_size; i < meta_at; ++i) {
+        if (with[i] != 0) {
+            CHECK(!"the padding after the content is not zeros");
+            break;
+        }
+    }
+    CHECK(std::equal(with.begin() + static_cast<std::ptrdiff_t>(meta_at), with.end(), without.begin() + static_cast<std::ptrdiff_t>(m.meta_at)));
+}
+
+static void TestBanner() {
+    std::printf("6f: 3DS Link's banner in the ExeFS of the marked child (DPAPP-visible-2): the ExeFS, the NCCH header, the hashes, the CIA, at every chunk\n");
+    const u64 prepared = 0x000400000F8F8200ull;
+    const u16 add = 2;
+    // the child of the generator, every chunk size (one cutting the ExeFS's end - 4096 + 16 - and one that holds the whole), every banner size (a whole number of units, one
+    // byte over, an odd one, the size of the app's own banner)
+    {
+        const synth::Made m = synth::Make(synth::Opts());
+        const Keys keys = KeysOf(m.keys);
+        Run none = Compose1(m.cia, 0, m.cia.size(), keys, prepared, kMark, 4096, nullptr, nullptr, nullptr, prepared, add);
+        CHECK(none.compose == 0 && none.emit == 0 && none.banner == BannerState::None && none.banner_delta == 0);
+        CheckOutput(m, none.sink.bytes, prepared, false, prepared, true, add);
+        for (const std::size_t size : {std::size_t(0x200), std::size_t(0x1000), std::size_t(0x1001), std::size_t(0x2345), std::size_t(159876)}) {
+            const Bytes banner = MadeUpBanner(size, 7 + size);
+            std::string md5;
+            Bytes first;
+            for (const std::size_t chunk : {std::size_t(16), std::size_t(4096 + 16), std::size_t(256 * 1024)}) {
+                Run r = Compose1(m.cia, 0, m.cia.size(), keys, prepared, kMark, chunk, nullptr, nullptr, nullptr, prepared, add, &banner);
+                CHECK_EQ(r.compose, 0);
+                CHECK_EQ(r.emit, 0);
+                CHECK(r.temp.in_order && r.sink.in_order);
+                CHECK(r.banner == BannerState::Added && r.banner_delta == UpTo(UpTo(size, 0x200), 0x1000));
+                CheckBannerOutput(m, r.sink.bytes, none.sink.bytes, banner, true);
+                if (md5.empty()) {
+                    md5 = r.sink.md5.Hex();
+                    first = r.sink.bytes;
+                } else {
+                    CHECK(first.size() == r.sink.bytes.size());
+                    for (std::size_t i = 0; i < first.size() && i < r.sink.bytes.size(); ++i) {
+                        if (first[i] != r.sink.bytes[i]) {
+                            std::fprintf(stderr, "  chunk %zu, banner %zu: first difference at 0x%zX\n", chunk, size, i);
+                            CHECK(!"the output depends on the chunk");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // a child with no RomFS: the banner ends the content (nothing after the ExeFS moves)
+    {
+        synth::Opts o;
+        o.romfs_units = 0;
+        const synth::Made m = synth::Make(o);
+        const Keys keys = KeysOf(m.keys);
+        const Bytes banner = MadeUpBanner(0x1234, 3);
+        Run none = Compose1(m.cia, 0, m.cia.size(), keys, prepared, kMark, 4096, nullptr, nullptr, nullptr, prepared, add);
+        Run r = Compose1(m.cia, 0, m.cia.size(), keys, prepared, kMark, 4096, nullptr, nullptr, nullptr, prepared, add, &banner);
+        CHECK(none.compose == 0 && r.compose == 0 && r.emit == 0 && r.temp.in_order && r.banner == BannerState::Added);
+        CheckBannerOutput(m, r.sink.bytes, none.sink.bytes, banner, false);
+    }
+    // method 1 (the secondary key for .code and the logo, the primary one for the icon and the banner): the banner goes in plain next to them, the layer is as it was
+    {
+        synth::Opts o;
+        o.method = 1;
+        o.logo = true;
+        o.rng = 11;
+        const synth::Made m = synth::Make(o);
+        const Keys keys = KeysOf(m.keys);
+        const synth::Firm firm = synth::MakeFirm(m.keys.slot25_x, synth::FirmOpts());
+        const Bytes banner = MadeUpBanner(0x2345, 5);
+        for (const std::size_t chunk : {std::size_t(16), std::size_t(4096 + 16), std::size_t(256 * 1024)}) {
+            Run none = Compose1(m.cia, 0, m.cia.size(), keys, prepared, kMark, chunk, nullptr, nullptr, &firm.bytes, prepared, add);
+            Run r = Compose1(m.cia, 0, m.cia.size(), keys, prepared, kMark, chunk, nullptr, nullptr, &firm.bytes, prepared, add, &banner);
+            CHECK(none.compose == 0 && none.emit == 0 && r.compose == 0 && r.emit == 0 && r.temp.in_order && r.banner == BannerState::Added);
+            CHECK(r.slot25 == Slot25Step::Found);
+            CheckBannerOutput(m, r.sink.bytes, none.sink.bytes, banner, true);
+        }
+    }
+    // a child that has a banner of its own keeps it: nothing is inserted, the output is the one with none asked for
+    {
+        synth::Opts o;
+        o.method = 1;
+        o.banner = true;
+        o.logo = true;
+        o.rng = 11;
+        const synth::Made m = synth::Make(o);
+        const Keys keys = KeysOf(m.keys);
+        const synth::Firm firm = synth::MakeFirm(m.keys.slot25_x, synth::FirmOpts());
+        const Bytes banner = MadeUpBanner(0x2345, 5);
+        Run none = Compose1(m.cia, 0, m.cia.size(), keys, prepared, kMark, 4096, nullptr, nullptr, &firm.bytes, prepared, add);
+        Run r = Compose1(m.cia, 0, m.cia.size(), keys, prepared, kMark, 4096, nullptr, nullptr, &firm.bytes, prepared, add, &banner);
+        CHECK(none.compose == 0 && r.compose == 0 && r.emit == 0 && r.banner == BannerState::Kept && r.banner_delta == 0);
+        CHECK(r.sink.bytes == none.sink.bytes && r.sink.bytes.size() == m.cia.size());
+    }
+    // a banner that is not one (no CBMD), one too large, none at all: the child is as it was, and it is said (Skipped / None); the variants that do not mark ignore it
+    {
+        const synth::Made m = synth::Make(synth::Opts());
+        const Keys keys = KeysOf(m.keys);
+        Run none = Compose1(m.cia, 0, m.cia.size(), keys, prepared, kMark, 4096, nullptr, nullptr, nullptr, prepared, add);
+        Bytes notbanner = MadeUpBanner(0x2000, 1);
+        notbanner[0] = 'X';
+        const Bytes huge = MadeUpBanner(kBannerMax + 1, 2);
+        const Bytes* const bads[2] = {&notbanner, &huge};
+        for (const Bytes* bad : bads) {
+            Run r = Compose1(m.cia, 0, m.cia.size(), keys, prepared, kMark, 4096, nullptr, nullptr, nullptr, prepared, add, bad);
+            CHECK(r.compose == 0 && r.emit == 0 && r.banner == BannerState::Skipped && r.banner_delta == 0 && r.sink.bytes == none.sink.bytes);
+        }
+        const Bytes banner = MadeUpBanner(0x2000, 3);
+        Run hidden = Compose1(m.cia, 0, m.cia.size(), keys, prepared, kHide, 4096, nullptr, nullptr, nullptr, 0, 0, &banner);
+        Run hidden0 = Compose1(m.cia, 0, m.cia.size(), keys, prepared, kHide, 4096);
+        CHECK(hidden.compose == 0 && hidden.banner == BannerState::None && hidden.sink.bytes == hidden0.sink.bytes);
+        // a cancel in the middle of the stream, past the banner: nothing is emitted, and no write of the work file went out of order
+        u64 stop_at = m.exefs_at + m.exefs_size + 0x100;
+        Run c = Compose1(m.cia, 0, m.cia.size(), keys, prepared, kMark, 4096, &CancelAt, &stop_at, nullptr, prepared, add, &banner);
+        CHECK(c.compose == kErrCancel && c.emit == -1 && c.temp.in_order);
+    }
+    // PlanBanner alone, on headers that are not makerom's: the banner never goes where it would break the child
+    {
+        u8 ncch[0x200] = {}, exefs[0x200] = {};
+        NcchPlan plan{};
+        plan.exefs_at = 0xA00;
+        plan.exefs_size = 0x4200;
+        plan.romfs_at = 0x4C00;
+        plan.romfs_size = 0x10000;
+        std::memcpy(exefs, ".code\0\0\0", 8);
+        StoreLe32(exefs + 8, 0);
+        StoreLe32(exefs + 12, 0x400);
+        std::memcpy(exefs + 16, "icon\0\0\0\0", 8);
+        StoreLe32(exefs + 16 + 8, 0x400);
+        StoreLe32(exefs + 16 + 12, 0x3800);
+        const Bytes banner = MadeUpBanner(0x3000, 9);
+        BannerPlan bp;
+        PlanBanner(ncch, exefs, plan, 0x14C00, banner.data(), static_cast<u32>(banner.size()), &bp);
+        CHECK(bp.state == BannerState::Added && bp.at == 0x4C00 && bp.delta == 0x3000 && bp.slot == 2 && bp.rel_off == 0x4000 && bp.size == 0x3000);
+        CHECK(bp.has_romfs && bp.units_total == (0x14C00 + 0x3000) / 0x200 && bp.units_exefs == (0x4200 + 0x3000) / 0x200 && bp.units_romfs == (0x4C00 + 0x3000) / 0x200);
+        PlanBanner(ncch, exefs, plan, 0x14C00, nullptr, 0, &bp);
+        CHECK(bp.state == BannerState::None);
+        PlanBanner(ncch, exefs, plan, 0x14C00, banner.data(), 0, &bp);
+        CHECK(bp.state == BannerState::None);
+        // ten entries: no free slot
+        u8 full[0x200];
+        std::memcpy(full, exefs, sizeof(full));
+        for (int i = 2; i < 10; ++i) {
+            std::memcpy(full + 16 * i, "file\0\0\0\0", 8);
+            StoreLe32(full + 16 * i + 8, 0);
+            StoreLe32(full + 16 * i + 12, 0x10);
+        }
+        PlanBanner(ncch, full, plan, 0x14C00, banner.data(), static_cast<u32>(banner.size()), &bp);
+        CHECK(bp.state == BannerState::Skipped);
+        // a file that ends after the ExeFS does (a header that lies)
+        u8 lie[0x200];
+        std::memcpy(lie, exefs, sizeof(lie));
+        StoreLe32(lie + 16 + 12, 0x40000);
+        PlanBanner(ncch, lie, plan, 0x14C00, banner.data(), static_cast<u32>(banner.size()), &bp);
+        CHECK(bp.state == BannerState::Skipped);
+        // the RomFS before the end of the ExeFS; the plain region or the logo after the ExeFS's start
+        NcchPlan odd = plan;
+        odd.romfs_at = 0x2000;
+        PlanBanner(ncch, exefs, odd, 0x14C00, banner.data(), static_cast<u32>(banner.size()), &bp);
+        CHECK(bp.state == BannerState::Skipped);
+        u8 head2[0x200];
+        std::memcpy(head2, ncch, sizeof(head2));
+        StoreLe32(head2 + 0x190, 0x30);  // the plain region at 0x6000 (media units 0x30), after the ExeFS's start
+        StoreLe32(head2 + 0x194, 1);
+        PlanBanner(head2, exefs, plan, 0x14C00, banner.data(), static_cast<u32>(banner.size()), &bp);
+        CHECK(bp.state == BannerState::Skipped);
+        std::memcpy(head2, ncch, sizeof(head2));
+        StoreLe32(head2 + 0x198, 2);  // a logo region before the ExeFS: fine
+        StoreLe32(head2 + 0x19C, 1);
+        PlanBanner(head2, exefs, plan, 0x14C00, banner.data(), static_cast<u32>(banner.size()), &bp);
+        CHECK(bp.state == BannerState::Added);
+        // a content that would pass 4 GiB
+        PlanBanner(ncch, exefs, plan, 0xFFFFF000ull, banner.data(), static_cast<u32>(banner.size()), &bp);
+        CHECK(bp.state == BannerState::Skipped);
+        // an ExeFS with a "banner" already: kept; the entries of a name that only begins like it are not
+        u8 own[0x200];
+        std::memcpy(own, exefs, sizeof(own));
+        std::memcpy(own + 32, "banner\0\0", 8);
+        PlanBanner(ncch, own, plan, 0x14C00, banner.data(), static_cast<u32>(banner.size()), &bp);
+        CHECK(bp.state == BannerState::Kept);
+        std::memcpy(own + 32, "bannerx\0", 8);
+        StoreLe32(own + 32 + 8, 0x3C00);
+        StoreLe32(own + 32 + 12, 0x10);
+        PlanBanner(ncch, own, plan, 0x14C00, banner.data(), static_cast<u32>(banner.size()), &bp);
+        CHECK(bp.state == BannerState::Added && bp.slot == 3);
+    }
+}
 
 static void TestWords() {
     std::printf("10: every result has its words\n");
@@ -1200,13 +1866,21 @@ static void TestRealFiles() {
     // (the build 2h) the fourth: the form made now, M3a - ONE id 000400100F8F8200 in the ticket, the TMD, the NCCH and the exheader
     // (prova-2e-2026-11-19/prova-pc/varianti/IT-M3a.cia, made by componi_m3.py from IT-V2; componi_figlio.py of the build 2h makes it again from the
     // child's own CIA with the same md5, and leggi_cia.py, which shares no code with either, reads every id of it as 000400100F8F8200)
-    const char* const kOracles[4] = {"analysis/piano-1.1.4-2026-11-15/home-figlio-2026-11-18/varianti/IT-V2vis.cia",
+    // (DPAPP-visible, 2026-11-23) the fifth: the form made now - ONE id 000400000F8F8200 everywhere, the SMDH of the visible child ("[Child] ...", the band
+    // CHILD), the version raised by one. No PC tool made it: analysis/figlio-visibile-2026-11-23/verifiche/dump_figlio.cpp (the app's composer, in a program
+    // of its own - a test never writes the game's bytes) wrote it and leggi_figlio.py read it with no code of the app's; its md5 here is the one that was read
+    // (DPAPP-visible-2, 2026-11-23) the sixth: the child of the composer 6 - the same, the version raised by two, the short phrase, and 3DS Link's banner (the app's resource
+    // ConfigApp/data/banner.bin) in its ExeFS, the content 0x28000 bytes longer. dump_figlio.cpp made it, leggi_figlio.py read it (the ExeFS file by file, the RomFS, the hashes, the banner
+    // byte for byte) and `ctrtool --verify` checked it. The fifth is the composer 5's own (the build 9fd0c381's, now with the short phrase of composer 6's text: the md5 moved with it).
+    const char* const kOracles[6] = {"analysis/piano-1.1.4-2026-11-15/home-figlio-2026-11-18/varianti/IT-V2vis.cia",
                                      "analysis/piano-1.1.4-2026-11-15/home-figlio-2026-11-18/varianti/IT-V2.cia",
                                      "analysis/piano-1.1.4-2026-11-15/prova-2e-2026-11-19/prova-pc/varianti/IT-M3c1.cia",
-                                     "analysis/piano-1.1.4-2026-11-15/prova-2e-2026-11-19/prova-pc/varianti/IT-M3a.cia"};
-    const char* const kMd5[4] = {"a3774a9d6e22d4bc221afdfefef78a24", "50482992c22b89727dca37491a6c23c8", "9896d8d132208da5d63fb13ad62aa83f",
-                                 "0709e310f52fe9e64c27ba521986f1f8"};
-    const char* const kNames[4] = {"V2vis (visible)", "V2 (hidden)    ", "M3c1 (hidden)  ", "M3a (hidden)   "};
+                                     "analysis/piano-1.1.4-2026-11-15/prova-2e-2026-11-19/prova-pc/varianti/IT-M3a.cia",
+                                     "analysis/figlio-visibile-2026-11-23/verifiche/IT-visibile.cia",
+                                     "analysis/figlio-visibile-2026-11-23/verifiche/IT-visibile-banner.cia"};
+    const char* const kMd5[6] = {"a3774a9d6e22d4bc221afdfefef78a24", "50482992c22b89727dca37491a6c23c8", "9896d8d132208da5d63fb13ad62aa83f",
+                                 "0709e310f52fe9e64c27ba521986f1f8", "b29d3766653300d39677cc382c30b747", "64b31f42068f8fa9247a7d9aa4075fc3"};
+    const char* const kNames[6] = {"V2vis (visible)", "V2 (hidden)    ", "M3c1 (hidden)  ", "M3a (hidden)   ", "marked c5      ", "marked c6+banner"};
     Bytes source, boot9;
     if (!ReadFile(kSource, &source) || !ReadFile(kBoot9, &boot9)) {
         std::printf("   *** TestRealFiles SKIPPED: %s or %s is not here (a published tree has neither): the md5 of V2vis and V2 were NOT checked ***\n",
@@ -1219,13 +1893,18 @@ static void TestRealFiles() {
     CHECK_EQ(keyed, 0);
     const u64 prepared = azl::title_rules::PreparedOf(0x00040000000F8200ull);
     CHECK_EQ(prepared, 0x000400000F8F8200ull);
-    for (int v = 0; v < 4; ++v) {
-        const u8 variant = v == 0 ? kVisible : kHide;
+    Bytes banner;
+    const bool banner_here = ReadFile("ConfigApp/data/banner.bin", &banner) && banner.size() > 4 && std::memcmp(banner.data(), "CBMD", 4) == 0;
+    if (!banner_here) {
+        std::printf("   *** the sixth oracle (the banner in the ExeFS) SKIPPED: ConfigApp/data/banner.bin is not here (DlpLink/tools/make_banner.sh makes it) ***\n");
+    }
+    for (int v = 0; v < (banner_here ? 6 : 5); ++v) {
+        const u8 variant = v == 0 ? kVisible : (v >= 4 ? kMark : kHide);
         const u64 am = v == 2 ? 0x000400010F8F8200ull : (v == 3 ? 0x000400100F8F8200ull : 0);
         // (the build 2h) the system form: the process's id (the exheader's) is the system id too - what dlp_guest_run.cpp gives the composer
         const u64 process = v == 3 ? azl::title_rules::PreparedSystemOf(prepared) : prepared;
         CHECK(v != 3 || process == am);
-        Run r = Compose1(source, 0, source.size(), keys, process, variant, 256 * 1024, nullptr, nullptr, nullptr, am);
+        Run r = Compose1(source, 0, source.size(), keys, process, variant, 256 * 1024, nullptr, nullptr, nullptr, am, v == 4 ? VersionAdd(5) : (v == 5 ? VersionAdd(6) : 0), v == 5 ? &banner : nullptr);
         CHECK_EQ(r.compose, 0);
         CHECK_EQ(r.emit, 0);
         const std::string md5 = r.sink.md5.Hex();
@@ -1255,6 +1934,9 @@ int main() {
     TestChain();
     TestTwoIds();
     TestSystemForm();
+    TestSmdh();
+    TestMark();
+    TestBanner();
     TestWords();
     TestSlot25();
     TestRealFiles();

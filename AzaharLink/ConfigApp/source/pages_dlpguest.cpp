@@ -17,7 +17,7 @@
 //                         makes it again. A look that failed: grey "not read", A reads it again. Games not read yet (stopped): "N games not checked
 //                         yet", A reads them. Games whose look stopped at the keys: "N games wait for boot9.bin", not read again by themselves.
 //                         X removes them all,
-//                         Y opens the guide of boot9.bin.
+//                         Y "Guide" (a footer button, and a touch one) opens the guide of boot9.bin - ONLY while boot9.bin is missing; the page of the options has it too (DPAPP-visible-3).
 //                         The top screen, as Enable Titles and Titles Delivery show it: the selected game's icon and name, its status, what A does
 //                         and the size, then the SD card with the bar of Titles Delivery (ui::DrawSpaceBar). The bar of the touch screen: "Enabled n / x".
 //   the run page          the worker at work: which game of how many, the bar, the time left; B: "stop after this game?". HOME and sleep are off for
@@ -70,11 +70,7 @@ std::string AdviceText(int err) {
 // The games enabled: a guest made and ours (its record Installed) - one "to update" or "not read" too, whose row says what it needs. The row Enable
 // games of the page Download Play and the bar "Enabled n / x" of the page count the same (the review of 2026-11-18: "1 game ready" over "Enabled 0 / 1").
 int EnabledGuests() {
-    int n = 0;
-    for (const dlpguest::Guest& guest : dlpguest::LoadGuests()) {
-        n += guest.state == dlpguest::GuestState::Installed && dlpguest::IsOwnedGuestTid(guest.prepared) ? 1 : 0;
-    }
-    return n;
+    return dlpguest::ReadyGuests(); // (1.1.5: a record whose title AM does not list - deleted with FBI - is not an enabled game)
 }
 
 // (the review of the build 2h) the game has a guest of ours that works after a run given up: its record Installed (an Update stopped, AM kept the old)
@@ -145,8 +141,8 @@ public:
         gfx::DrawText(26, 124, 0.46f, col::kText, Fmt("%d%%", static_cast<int>(v.fraction * 100.0)));
         gfx::DrawText(382, 124, 0.44f, col::kText, v.stopping ? std::string("stopping...") : dlp::TimeLeftText(v.seconds_left), gfx::Align::Right);
         gfx::DrawWrapped(26, 146, 354, 0.40f, col::kDim,
-                         heavy_ ? "HOME is off while a guest is prepared: the console must stay on. The guest is hidden from HOME: 3DS Link starts it "
-                                  "from Download Play > Join lobby."
+                         heavy_ ? "HOME is off while a guest is prepared: the console must stay on. HOME will list it as \"[Child]\" and the game's name: "
+                                  "start it from Download Play > Join lobby."
                                 : (Removals() ? "A few seconds: 3DS Link removes the Download Play guest, its title and its files."
                                               : "A few seconds: 3DS Link looks at the Download Play data of your games."),
                          4);
@@ -218,7 +214,7 @@ private:
         for (const dlpguest::Planned& p : jobs_) {
             asked += p.act == dlpguest::Act::Prepare ? 1 : 0;
         }
-        std::string failed, hosts, cancelled, kept;
+        std::string failed, cancelled, kept;
         for (const dlpguest::JobEnd& e : ends) {
             if (e.result == dlpguest::kErrCancel && e.job.act == dlpguest::Act::Prepare) {
                 // (the build 2h, U2: B stopped it - said once, never as a failure. The review of the build 2h: an Update that was stopped keeps the
@@ -228,14 +224,14 @@ private:
                 continue;
             }
             const bool told = heavy_ || asked_ || e.job.act == dlpguest::Act::Remove || e.job.act == dlpguest::Act::Disown || e.job.act == dlpguest::Act::Repair;
-            // (the build 2f) kErrShownInHome: the guest is made and works (the old form, a black icon in HOME): ready, and said with the failures
-            const bool made = e.job.act == dlpguest::Act::Prepare && (e.result == 0 || e.result == dlpguest::kErrShownInHome);
+            const bool made = e.job.act == dlpguest::Act::Prepare && e.result == 0;
             if (made) {
                 ++ready;
-                hosts += "\n" + dlpguest::GameName(e.job.game) + " - " + dlp::HostsNote(e.job.game); // (B2: who can host it; " - ", the note starts with "Hosts:")
             }
             if (e.result != 0 && told && failed.size() < 600) {
-                failed += "\n" + dlpguest::GameName(e.job.game) + ": " + dlpguest::Phrase(e.result) + " " + AdviceText(e.result);
+                failed += "\n" + dlpguest::GameName(e.job.game) + ": " + dlpguest::Phrase(e.result) + " " + AdviceText(e.result) +
+                          (e.note.am_result != 0 ? Fmt(" (AM 0x%08lX)", static_cast<unsigned long>(e.note.am_result)) : std::string()) +
+                          (e.note.old_removed ? std::string(" The guest it had was removed first, so there is none now: enable the game again.") : std::string());
             }
         }
         const bool stopped = ends.size() < jobs_.size();
@@ -249,9 +245,8 @@ private:
                     text += " " + kept + (kept.find(", ") == std::string::npos ? " keeps its guest as it was." : " keep their guests as they were.");
                 }
             } else if (stopped) {
-                text += " Stopped: enable the game again in Enable games when you like."; // (before the hosts: never on the last game's line)
+                text += " Stopped: enable the game again in Enable games when you like.";
             }
-            text += hosts;
             PushPage(pages::NewMessagePage(kTitle, text + failed));
         } else if (!failed.empty()) {
             PushPage(pages::NewMessagePage(kTitle, "Not everything went well:" + failed));
@@ -369,7 +364,7 @@ public:
 
 protected:
     const char* Title() const override {
-        return "Download Play > Enable games";
+        return kTitle; // (DPAPP-visible-3: "Download Play" alone - the name of the page is the bar of the touch screen's, "Enable games")
     }
     const char* BarTitle() const override {
         return "Enable games";
@@ -403,39 +398,44 @@ protected:
         default: return "";
         }
     }
-    const char* Hint() const override {
-        return keys_ ? "" : dlp::kGuideHint;
-    }
     bool StartButton() const override {
         return false;
     }
+    // The buttons after A (DPAPP-visible-3, the console's 2026-11-24): X "Remove" on a row whose guest is there and has no switch of its own - "to update" and "not read": A
+    // updates or reads it, X takes it away - else X "Remove all" while two guests or more are there (counted as the removal counts them: a record whose title is gone is no
+    // guest); Y "Guide" ONLY while boot9.bin is missing (it was a key nobody could see: no footer drew its hint). Every button is a touch button too.
     int ExtraKeys(FooterKey* out) const override {
         if (phase_ != Phase::List) {
             return 0;
         }
+        int n = 0;
         const Item* it = SelectedItem();
-        if (it != nullptr && it->shown == dlpguest::Shown::NotRead && it->child >= 0) {
-            out[0] = FooterKey{"X", "Remove", KEY_X}; // (a game with a guest whose new version could not be read: A reads it again, X removes the guest)
-            return 1;
+        if (it != nullptr && (it->shown == dlpguest::Shown::NotRead || it->shown == dlpguest::Shown::ToUpdate) && ThereToRemove(*it)) {
+            out[n++] = FooterKey{"X", "Remove", KEY_X};
+        } else if (Installed(children_).size() >= 2) {
+            out[n++] = FooterKey{"X", "Remove all", KEY_X};
         }
-        if (Owned(children_).size() < 2) {
-            return 0;
+        if (!keys_) {
+            out[n++] = FooterKey{"Y", "Guide", KEY_Y};
         }
-        out[0] = FooterKey{"X", "Remove all", KEY_X};
-        return 1;
+        return n;
     }
-    void OnExtra(int, const Row*) override {
+    void OnExtra(int index, const Row*) override {
+        FooterKey keys[3];
+        const int n = ExtraKeys(keys);
+        if (index < 0 || index >= n) {
+            return;
+        }
+        if (keys[index].mask == KEY_Y) {
+            Guide();
+            return;
+        }
         const Item* it = SelectedItem();
-        if (it != nullptr && it->shown == dlpguest::Shown::NotRead && it->child >= 0) {
+        if (it != nullptr && (it->shown == dlpguest::Shown::NotRead || it->shown == dlpguest::Shown::ToUpdate) && ThereToRemove(*it)) {
             AskRemove(Owned({children_[static_cast<std::size_t>(it->child)]}));
             return;
         }
         AskRemove(Owned(children_));
-    }
-    void OnKeys(const Input& in) override {
-        if (phase_ == Phase::List && (in.down & KEY_Y)) {
-            Guide();
-        }
     }
 
     void BuildRows(std::vector<Row>& rows) override {
@@ -605,8 +605,8 @@ private:
         u32 child_bytes = 0;
         int child = -1; // its row of children_ (On, to update)
         u64 bytes = 0;  // (child) what it takes on the SD card
-        bool shown_in_home = false; // (the build 2f) its guest is Installed in the old form: HOME shows it as a black icon
-        bool old_form = false;      // ... of the builds before 2f (composer < 2): "to update" hides it
+        bool home_form = false;     // (DPAPP-visible-2) ... and it is already listed in HOME as "[Child]" (composer 5): it lacks the banner and the short description only
+        bool old_form = false;      // (DPAPP-visible) its guest was made by an older 3DS Link (composer < kComposerVersion): M3c1 hidden, or a black icon in HOME
         bool test_form = false;     // (DPAPP-2j) its guest is of the system form of the test build 2h: no console takes it, Azahar falls on it
         int id_taken = 0;           // (the build 2h) the kErr* of an id of its guest that is somebody else's: Enable is never offered
     };
@@ -793,8 +793,8 @@ private:
                     it.child = static_cast<int>(c);
                     it.bytes = children_[c].title_bytes + children_[c].plugin_bytes + children_[c].block_bytes;
                     const dlpguest::Guest& guest = children_[c].guest;
-                    it.shown_in_home = guest.state == dlpguest::GuestState::Installed && guest.form == dlpguest::kFormApplication;
-                    it.old_form = it.shown_in_home && guest.composer < dlpguest::kComposerVersion;
+                    it.old_form = guest.state == dlpguest::GuestState::Installed && dlpguest::MadeByOlderApp(guest);
+                    it.home_form = it.old_form && guest.form == dlpguest::kFormApplication && guest.composer >= dlpguest::kVisibleSince;
                     it.test_form = guest.form == dlpguest::kFormSystem;
                 }
             }
@@ -819,7 +819,7 @@ private:
             return false;
         }
         const dlpguest::ChildRow& c = children_[static_cast<std::size_t>(it.child)];
-        return c.guest.state == dlpguest::GuestState::Installed && c.owned;
+        return dlpguest::CountsAsReady(c.guest, c.owned, c.at);
     }
 
     // The top screen of the list (2026-11-18, the console test: "it looks bad"), as Enable Titles and Titles Delivery show theirs: the selected game,
@@ -863,14 +863,7 @@ private:
             verb = "Disable";
             action = ": removes its Download Play guest";
             size = it.child >= 0 ? "Size: " + Mb(it.bytes) + " on the SD card" : std::string("Size: not known");
-            note = std::string("Ready. ") + dlp::HostsNote(it.game); // (B2 of the build 2f: who can host it)
-            if (it.shown_in_home) {
-                // (the build 2f, D2: the fallback, said while it lasts. The review of the build 2f: a guest of an older 3DS Link shown On - no
-                // boot9.bin, a Repair first - was said "refused" too)
-                note = it.old_form ? "HOME shows it as a black icon: an older 3DS Link made it."
-                                   : "HOME shows it as a black icon: the system refused the hidden guest.";
-                note_color = col::kWarn;
-            }
+            note = "Ready.";
             break;
         case dlpguest::Shown::ToUpdate:
             dot = col::kWarn;
@@ -881,7 +874,8 @@ private:
                 size += ", " + Mb(it.bytes) + " now"; // (the red of the SD card is the difference: the guest made again takes the old one's place)
             }
             note = it.test_form ? "Made by a test build: it does not start on a console. Update it." // (DPAPP-2j: the system form of the build 2h)
-                                : (it.old_form ? "Its guest shows in HOME as a black icon: update it to hide it." // (the build 2f: composer 1, the old form)
+                                : (it.home_form ? "Made by an older 3DS Link: update it for the 3DS Link banner and a shorter description in HOME." // (DPAPP-visible-2: composer 5)
+                                 : it.old_form ? "Made by an older 3DS Link: update it, and HOME lists it as \"[Child]\" and the game's name." // (DPAPP-visible)
                                                : "Its guest is of another version of the game, or it was not finished.");
             break;
         case dlpguest::Shown::NotRead:
@@ -1081,22 +1075,47 @@ private:
         }
         return out;
     }
+    // (DPAPP-visible-3) The guests that are THERE: the rows a removal tells about (RemovalCounts - a record whose title was deleted with FBI is not one).
+    static std::vector<dlpguest::ChildRow> Installed(const std::vector<dlpguest::ChildRow>& rows) {
+        std::vector<dlpguest::ChildRow> out;
+        for (const dlpguest::ChildRow& c : rows) {
+            if (dlpguest::RemovalCounts(c.owned, c.at)) {
+                out.push_back(c);
+            }
+        }
+        return out;
+    }
+    // Whether the row's game has a guest that is there to remove one by one (X "Remove").
+    bool ThereToRemove(const Item& it) const {
+        return it.child >= 0 && it.child < static_cast<int>(children_.size()) &&
+               dlpguest::RemovalCounts(children_[static_cast<std::size_t>(it.child)].owned, children_[static_cast<std::size_t>(it.child)].at);
+    }
 
+    // The question and the removal. The count and the megabytes are those of the guests that are THERE (a record whose title is gone is not counted, nor its megabytes: "Remove
+    // all 2 guests" over one guest was the console's 2026-11-24); the records of the others go with them, in silence, in the same run (their Remove drops the record).
     void AskRemove(const std::vector<dlpguest::ChildRow>& which) {
         if (which.empty()) {
             return;
         }
         u64 bytes = 0;
         std::vector<dlpguest::Planned> jobs;
+        std::vector<dlpguest::ChildRow> there;
         for (const dlpguest::ChildRow& c : which) {
-            bytes += c.title_bytes + c.plugin_bytes + c.block_bytes;
+            if (dlpguest::RemovalCounts(c.owned, c.at)) {
+                bytes += c.title_bytes + c.plugin_bytes + c.block_bytes;
+                there.push_back(c);
+            }
             dlpguest::Planned p;
             p.game = c.guest.game;
             p.act = dlpguest::Act::Remove;
             p.card = c.guest.where == 'C';
             jobs.push_back(p);
         }
-        const std::string what = which.size() == 1 ? "the Download Play guest of " + which[0].name : Fmt("all %d Download Play guests", static_cast<int>(which.size()));
+        if (there.empty()) {
+            PushPage(new RunPage(jobs, false)); // (only records of guests that are gone: cleaned, nothing to ask)
+            return;
+        }
+        const std::string what = there.size() == 1 ? "the Download Play guest of " + there[0].name : Fmt("all %d Download Play guests", static_cast<int>(there.size()));
         PushPage(pages::NewConfirmPage("Remove?", "Remove " + what + "? It frees " + Mb(bytes) + ".", "Remove", "Keep", [jobs](bool yes) {
             if (yes) {
                 PushPage(new RunPage(jobs, false));
@@ -1186,6 +1205,17 @@ protected:
     bool StartButton() const override {
         return false;
     }
+    // (DPAPP-visible-3) The guide of boot9.bin from the page of the options, in the footer after A - only while boot9.bin is missing; a touch button too.
+    int ExtraKeys(FooterKey* out) const override {
+        if (keys_) {
+            return 0;
+        }
+        out[0] = FooterKey{"Y", "Guide", KEY_Y};
+        return 1;
+    }
+    void OnExtra(int, const Row*) override {
+        Guide();
+    }
 
     void BuildRows(std::vector<Row>& rows) override {
         rows.clear();
@@ -1211,8 +1241,8 @@ protected:
         games.value = enabled_ > 0 ? Fmt("%d enabled", enabled_) : std::string("none enabled");
         games.value_color = enabled_ > 0 ? col::kOn : col::kDim;
         games.note_title = "Enable games";
-        games.note = "Your games that have Download Play. Enable one and 3DS Link prepares its guest: a hidden title made from your copy of the game, "
-                     "which joins a lobby in the room. Disable it to remove it.";
+        games.note = "Your games that have Download Play. Enable one and 3DS Link prepares its guest: a title made from your copy of the game, "
+                     "which HOME lists as \"[Child]\" and the game's name. Start it from Join lobby; Disable removes it.";
         if (looking_ && pending_ == kGames) {
             games.value = "one moment...";
             games.value_color = col::kDim;
@@ -1261,9 +1291,11 @@ private:
 
     void Count() {
         enabled_ = EnabledGuests(); // (the records, read once, not every frame)
+        keys_ = dlpguest::KeysReady(); // (read here, not at every frame: the footer asks the page)
     }
 
     int enabled_ = 0;
+    bool keys_ = false; // boot9.bin is there (the Y button of the footer is for when it is not)
     bool looked_ = false;
     bool looking_ = false;
     dlp::WorkHolds holds_;

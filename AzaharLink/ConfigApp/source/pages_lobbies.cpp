@@ -724,6 +724,10 @@ private:
                             static_cast<int>(lobbies::kMaxSecretChars), false)) {
                 return;
             }
+            if (!setup::PasswordKeptByIni(password)) { // (AzaharLink.ini would give the plugin another password than the one the test uses)
+                g.ShowToast("A password cannot start or end with a space: the game would not get it whole.", col::kOff, 6000);
+                return;
+            }
             lobbies::SetLocal(local_, e.room, e.own_name ? e.room.name : std::string(), password == e.list_secret ? std::string() : password);
             SaveLocal();
             entries_[idx].room.secret = password;

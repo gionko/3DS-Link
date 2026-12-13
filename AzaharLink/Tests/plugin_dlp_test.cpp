@@ -10,6 +10,10 @@
 // 1.1.4, L4: the table is the Download Play column of Includes/azl/title_rules.hpp (the slice's functions read it through title_rules::DlpOf);
 // kDlpGames below is a view of it in the shape of the plugin's old table, and AZL_DLP_AS_BEFORE holds every one of the thirty ids to what
 // the old table answered, at compile time.
+// 1.1.5, the review of 2026-12-08 (R2): the extractor also cuts Plugin::ServeChildFeed (plugin_dlp_feed.inc), and ChildFeedLogTest runs it,
+// unchanged, in a stand-in of the plugin over an image of the child's file (Tests/dlp_child_feed_rig.hpp): the line of a stop says the time and
+// the reads of the child's file only for a send whose start the plugin's thread saw.
+// 1.1.5 (issue 14): also plugin_dlp_yield.inc, the lines of Plugin::EarlyInit that give UdsHle the rule of the HLE of the title's row (StatusYieldTest).
 //   python3 Tests/plugin_dlp_extract.py Sources/ctr/plugin.cpp "$OUT/plugin_dlp_slice.inc"
 //   g++ -std=c++17 -O1 -g -Wall -Wextra -IIncludes -I"$OUT" -pthread -fsanitize=address,undefined
 //       Tests/plugin_dlp_test.cpp Sources/azl/dlp_hub.cpp Sources/azl/dlp_lobby_net.cpp Sources/azl/dlp_real_net.cpp Sources/azl/dlp_real_wire.cpp
@@ -39,6 +43,8 @@
 #undef protected
 #include "azl/title_rules.hpp"
 #include "ctr/text_search_guard.hpp"  // (1.1.4, G1: DlpModeOf says SystemClient for the six ids of the Download Play application)
+#include "azl/dlp_content_notice.hpp"  // (1.1.5, the review of 2026-12-08: the words of the notices and of the log of the send)
+#include "dlp_child_feed_rig.hpp"      // (... and the image of the child's file the plugin's thread reads)
 
 namespace azl {
 namespace ctr {
@@ -618,10 +624,16 @@ struct FakeHle {
         clnt_ = on && hub_ != nullptr;
         ++clnt_sets_;
     }
+    void SetStatusYield(u32 ns) {  // (1.1.5, issue 14: UdsHle's, once before the hooks)
+        status_yield_ns_ = ns;
+        ++yield_sets_;
+    }
     DlpHub* hub_ = nullptr;
     int sets_ = 0;
     bool clnt_ = false;
     int clnt_sets_ = 0;
+    u32 status_yield_ns_ = 0;
+    int yield_sets_ = 0;
 };
 struct FakePlugin {
     FakePlugin(u64 tid, bool active) : engine_(NewEngine(&kernel_)), hle_(new FakeHle()), game_id_(tid), active_(active) {}
@@ -639,12 +651,17 @@ struct FakePlugin {
     void Wire() {
 #include "plugin_dlp_wiring.inc"
     }
+    void Yield() {  // (1.1.5, issue 14: the lines of EarlyInit that give the HLE the rule of the row, as they are)
+#include "plugin_dlp_yield.inc"
+    }
     FakeKernel kernel_;
     std::unique_ptr<UdsEngine> engine_;
     std::unique_ptr<FakeHle> hle_;
     u64 game_id_;
     bool active_;
+    u64 rules_id_ = game_id_;  // (EarlyInit: the title's own id, or the game of a prepared child's row of the index - NotePreparedChild)
     Mac console_mac_ = Mac{0x00, 0x1F, 0x32, 0x12, 0x34, 0x56};
+    std::unique_ptr<dlp_real::ChildFeed> child_feed_;  // (1.1.5: the feed of the child, before the adapter that points to it - as the plugin's)
     std::unique_ptr<DlpClntBook> dlp_book_;
     std::unique_ptr<RealDlpNet> dlp_real_;
     std::unique_ptr<DlpHub> dlp_hub_;
@@ -851,7 +868,7 @@ static void WiringTest() {
     titles.push_back(0x0004001000022000ull);
     titles.push_back(0x0004000000022100ull);
     // 1.1.4 (G4): the prepared child of every id of every row (title_rules::PreparedOf) and 3DS Link: no hub, no adapter - the prepared child is a
-    // client of its game's own network, and the Download Play child never travels through the room
+    // client of its game's own network, and a console never receives a Download Play child through the room
     for (std::size_t r = 0; r < title_rules::kRowCount; ++r) {
         for (const u32 low : title_rules::kRows[r].low) {
             if (low != 0) {
@@ -861,6 +878,7 @@ static void WiringTest() {
     }
     titles.push_back(title_rules::kAppTid);
     u32 lobby_hubs = 0, real_hubs = 0, none = 0, eight_hubs = 0, members_engines = 0, island_hubs = 0, island_region_hubs = 0, clnt_hubs = 0;
+    u32 feeds = 0;  // (1.1.5: the hosts that send their child)
     for (const u64 tid : titles) {
         for (const bool active : {true, false}) {
             FakePlugin p(tid, active);
@@ -882,6 +900,15 @@ static void WiringTest() {
             // thing that turns the engine's kind)
             const bool want_real = active && (mode == DlpGameMode::RealDlp || system_client);
             CHECK_EQ(p.dlp_real_ != nullptr, want_real);
+            // 1.1.5: the feed of the child (azl/dlp_child_feed.hpp) for a host that sends it - every RealDlp row, the plugin active - given to its
+            // adapter before the room starts, with nothing published yet (LateInit publishes the source); the Download Play application's searcher
+            // and every other title have none
+            const bool want_feed = active && mode == DlpGameMode::RealDlp;
+            CHECK_EQ(p.child_feed_ != nullptr, want_feed);
+            CHECK_EQ(want_feed, active && dlp_real::SendsChild(tid));
+            CHECK(p.dlp_real_ == nullptr || p.dlp_real_->feed_ == p.child_feed_.get());
+            CHECK(p.child_feed_ == nullptr || !p.child_feed_->published());
+            feeds += p.child_feed_ != nullptr ? 1u : 0u;
             CHECK(p.engine_->lobby_beacon_kind_ == (want_real ? UdsEngine::LobbyBeaconKind::RealDlp : UdsEngine::LobbyBeaconKind::Ours));
             CHECK(!p.engine_->initialized());
             // the engine's switch of the title (the Logoff of an admission to the members of the game's own network one by one): on for the
@@ -938,6 +965,7 @@ static void WiringTest() {
                 CHECK(hub.lobby_.net() == static_cast<LobbyNet*>(p.dlp_real_.get()));
                 CHECK_EQ(p.dlp_real_->players(), ceiling);  // the adapter has the ceiling of the row, as the lobby: 4 for Luigi's Mansion, 8 for Mario Kart 7
                 CHECK(p.log_[0].find("the real Download Play is carried by the room") != std::string::npos);
+                CHECK(p.log_[0].find(" and " + std::to_string(sizeof(dlp_real::ChildFeed)) + " of the child's feed") != std::string::npos);
                 CHECK_EQ(p.dlp_real_->me_.seed, hub.lobby_.id_.seed);
             } else {
                 ++lobby_hubs;
@@ -954,6 +982,7 @@ static void WiringTest() {
     CHECK_EQ(eight_hubs, 5u);  // Mario Kart 7 and nobody else plays in eight
     CHECK_EQ(members_engines, 5u);  // ... and nobody else has the admissions of its own network sent to the members one by one
     CHECK_EQ(clnt_hubs, 6u);  // the six ids of the system's Download Play application (1.1.4, G1), and only with the plugin active
+    CHECK_EQ(feeds, real_hubs);  // 1.1.5: every host of the real Download Play sends its child (D2/D3), and nobody else
     CHECK_EQ(none, static_cast<u32>(titles.size() * 2 - 32));  // (32 ids with a hub: the Lobby and the RealDlp ones, 26, + 6 of the Download Play application)
 }
 
@@ -992,8 +1021,8 @@ static void PreparedChildTest() {
     const dlp_children::Row island = {child, game, prepared, 1024, 'S'};
     const dlp_children::Row mk7 = {0x0004000100030700ull, 0x0004000000030700ull, title_rules::PreparedOf(0x0004000000030700ull), 3, 'C'};
     const std::string both = IndexText({mk7, island});
-    // with its row: the child and the game of that row, whose rules and name it takes - never its Download Play column (the child never travels
-    // through the room: no hub, no adapter, as WiringTest holds for every prepared id); the process's own id has no rules of its own
+    // with its row: the child and the game of that row, whose rules and name it takes - never its Download Play column (a console never receives
+    // a child through the room: no hub, no adapter, as WiringTest holds for every prepared id); the process's own id has no rules of its own
     dlp_children::Row row = {};
     CHECK(PreparedChildRow(prepared, both.data(), both.size(), &scratch, &row));
     CHECK(SameRow(row, island));
@@ -1142,6 +1171,279 @@ static void PreparedChildTest() {
     CHECK_EQ(header[kLoaderWords - 1], 0u);
 }
 
+// ---- 1.1.5 (issue 14, the user's decision of 2026-12-07): the rule of the HLE that a row gives, as EarlyInit gives it -------------------------------
+// plugin_dlp_yield.inc is EarlyInit's text (Tests/plugin_dlp_extract.py), run in the stand-in once its rules_id_ is what EarlyInit makes it: the title's
+// own id, or the game of the row of the index for a prepared Download Play child (NotePreparedChild; PreparedChildRow above). Culdcept - the game, its
+// 00040001 child and its prepared child with its row - gives UdsHle 0.1 ms in GetConnectionStatus and says so in the log; the prepared child without
+// its row, every id of every other row with its child and its prepared child, Culdcept's neighbours and the titles of no row give 0 and say nothing.
+static void StatusYieldTest() {
+    std::printf("plugin/EarlyInit's rule of the HLE (1.1.5, issue 14): Culdcept and its prepared child with its row wait 0.1 ms in GetConnectionStatus,"
+                " no other title\n");
+    const u64 culdcept = 0x0004000000039A00ull;
+    const u64 prepared = title_rules::PreparedOf(culdcept);
+    CHECK_EQ(prepared, 0x000400000F839A00ull);
+    // the prepared child with its row of the index: rules_id_ is the row's game, as NotePreparedChild sets it
+    dlp_children::Index scratch;
+    const dlp_children::Row culdcept_row = {culdcept | 0x0000000100000000ull, culdcept, prepared, 1, 'S'};
+    const std::string index = IndexText({culdcept_row});
+    dlp_children::Row row = {};
+    CHECK(PreparedChildRow(prepared, index.data(), index.size(), &scratch, &row));
+    CHECK_EQ(row.game, culdcept);
+    struct Case {
+        const char* what;
+        u64 process;   // the process's own id (game_id_)
+        u64 rules_id;  // what EarlyInit makes of it
+        u32 want;
+    };
+    const u64 prepared_system = title_rules::PreparedSystemOf(prepared);
+    const Case cases[] = {
+        {"the game", culdcept, culdcept, 100000},
+        {"its Download Play child", culdcept | 0x0000000100000000ull, culdcept | 0x0000000100000000ull, 100000},
+        {"its prepared child, with its row of the index", prepared, row.game, 100000},
+        {"its prepared child under its system id, with its row", prepared_system, row.game, 100000},
+        {"its prepared child, no row of the index", prepared, prepared, 0},
+        {"its prepared child under its system id, no row", prepared_system, prepared_system, 0},
+        {"an update of the game", 0x0004000E00039A00ull, 0x0004000E00039A00ull, 0},
+        {"a system title of its low word", 0x0004001000039A00ull, 0x0004001000039A00ull, 0},
+        {"the next title", 0x0004000000039B00ull, 0x0004000000039B00ull, 0},
+        {"a step away", 0x0004000000039A01ull, 0x0004000000039A01ull, 0},
+        {"no title", 0, 0, 0},
+        {"3DS Link", title_rules::kAppTid, title_rules::kAppTid, 0},
+        {"the system's Download Play application", 0x0004001000022100ull, 0x0004001000022100ull, 0},
+    };
+    for (const Case& c : cases) {
+        for (const bool active : {true, false}) {  // (the HLE's configuration, as SetDlpProbeFake: without the hooks it is never reached)
+            FakePlugin p(c.process, active);
+            p.rules_id_ = c.rules_id;
+            p.Yield();
+            CHECK_EQ(p.hle_->yield_sets_, 1);
+            CHECK_EQ(p.hle_->status_yield_ns_, c.want);
+            CHECK_EQ(p.log_.size(), c.want != 0 ? 1u : 0u);
+            if (p.hle_->status_yield_ns_ != c.want) {
+                std::printf("  %s (%016llx): %lu ns\n", c.what, static_cast<unsigned long long>(c.process),
+                            static_cast<unsigned long>(p.hle_->status_yield_ns_));
+            }
+            if (c.want != 0 && p.log_.size() == 1) {
+                CHECK(p.log_[0].find("uds: GetConnectionStatus (0x0B) ") == 0);
+                CHECK(p.log_[0].find(" 100 us ") != std::string::npos);
+                CHECK(p.log_[0].find("Culdcept") != std::string::npos);
+            }
+        }
+    }
+    // every id of every row: the application, its Download Play child, its prepared child without its row and with it (its game's rules) - Culdcept's
+    // three, and no other
+    u32 runs = 0, yielding = 0;
+    for (std::size_t r = 0; r < title_rules::kRowCount; ++r) {
+        const title_rules::Row& each = title_rules::kRows[r];
+        for (const u32 low : each.low) {
+            if (low == 0) {
+                continue;
+            }
+            const u64 app = 0x0004000000000000ull | low;
+            const u64 child_of_row = title_rules::PreparedOf(app);
+            const u64 pairs[][2] = {{app, app}, {app | 0x0000000100000000ull, app | 0x0000000100000000ull}, {child_of_row, child_of_row}, {child_of_row, app}};
+            for (const auto& pair : pairs) {
+                FakePlugin p(pair[0], true);
+                p.rules_id_ = pair[1];
+                p.Yield();
+                const bool want = std::string(each.name) == "Culdcept" && pair[1] != child_of_row;
+                CHECK_EQ(p.hle_->status_yield_ns_, want ? 100000u : 0u);
+                CHECK_EQ(p.log_.size(), want ? 1u : 0u);
+                ++runs;
+                yielding += p.hle_->status_yield_ns_ != 0 ? 1u : 0u;
+            }
+        }
+    }
+    CHECK(runs > 4u);
+    CHECK_EQ(yielding, 3u);  // (Culdcept: the game, its Download Play child, its prepared child with its row)
+}
+
+// ---- 1.1.5, the review of 2026-12-08 (R2): the plugin's thread's side of the child's feed, Plugin::ServeChildFeed as plugin.cpp has it
+// (plugin_dlp_feed.inc), in a stand-in of the plugin ----
+namespace serve_child_feed {
+
+FakeChildFile* g_image = nullptr;  // the image of the child's file the File below opens (the test's)
+
+/// Includes/ctr/plugin.hpp's ChildFile, the members ServeChildFeed reads, with the PC's types.
+struct ChildFile {
+    u32 handle = 0;
+    s32 failed = 0;
+    u32 reads = 0;
+    u32 read_us_max = 0;
+    u64 began_ms = 0;
+    u32 total = 0;
+    u32 told = 0;
+    u8 node = 0;
+};
+
+// The File of plugin.cpp (OpenChildFile ... ReleaseChildRing) with the same bookkeeping - the open sets the reads, the longest read and the time
+// of the send; a read counts itself and its time - over the image instead of the file system.
+bool OpenChildFile(void* ctx, const dlp_real::ChildFeed::Source& src, u64* size) {
+    ChildFile* const f = static_cast<ChildFile*>(ctx);
+    f->reads = 0;
+    f->read_us_max = 0;
+    f->began_ms = platform::NowMs();
+    const dlp_real::ChildFeed::File image = g_image->file();
+    const bool ok = image.open_file(image.ctx, src, size);
+    f->failed = ok ? 0 : static_cast<s32>(0xC8804478u);
+    f->handle = ok ? 1u : 0u;
+    return ok;
+}
+bool ReadChildFile(void* ctx, u64 at, u8* out, u32 n) {
+    ChildFile* const f = static_cast<ChildFile*>(ctx);
+    const u64 began_us = platform::NowUs();
+    const dlp_real::ChildFeed::File image = g_image->file();
+    const bool ok = image.read_file(image.ctx, at, out, n);
+    const u64 took_us = platform::NowUs() - began_us;
+    f->failed = ok ? 0 : static_cast<s32>(0xD8E007F7u);
+    ++f->reads;
+    if (took_us > f->read_us_max) {
+        f->read_us_max = took_us < 0xFFFFFFFFull ? static_cast<u32>(took_us) : 0xFFFFFFFFu;
+    }
+    return ok;
+}
+void CloseChildFile(void* ctx) {
+    static_cast<ChildFile*>(ctx)->handle = 0;
+    const dlp_real::ChildFeed::File image = g_image->file();
+    image.close_file(image.ctx);
+}
+u8* AllocChildRing(void* ctx, u32 bytes) {
+    (void)ctx;
+    const dlp_real::ChildFeed::File image = g_image->file();
+    return image.alloc_ring(image.ctx, bytes);
+}
+void ReleaseChildRing(void* ctx, u8* ring) {
+    (void)ctx;
+    const dlp_real::ChildFeed::File image = g_image->file();
+    image.release_ring(image.ctx, ring);
+}
+
+/// A stand-in of the plugin with the members ServeChildFeed uses, under the same names; the function itself is plugin.cpp's text.
+struct Plugin {
+    void ServeChildFeed();
+    __attribute__((format(printf, 2, 3))) void Log(const char* format, ...) {
+        char line[640];
+        va_list ap;
+        va_start(ap, format);
+        std::vsnprintf(line, sizeof(line), format, ap);
+        va_end(ap);
+        log_.push_back(line);
+    }
+    void PostNotification(const std::string& text) {
+        notices_.push_back(text);
+    }
+    std::unique_ptr<dlp_real::ChildFeed> child_feed_{new dlp_real::ChildFeed()};
+    platform::Mutex members_mutex_;
+    std::vector<RoomMemberRow> room_members_;
+    ChildFile child_file_;
+    std::vector<std::string> log_;
+    std::vector<std::string> notices_;
+};
+
+#include "plugin_dlp_feed.inc"
+
+}  // namespace serve_child_feed
+
+/// The last line of the log of a send that did not reach its client ("" if none).
+static std::string LastStopLine(const std::vector<std::string>& log) {
+    std::string last;
+    for (const std::string& line : log) {
+        if (line.find("dlp: the child did not reach node ") == 0) {
+            last = line;
+        }
+    }
+    return last;
+}
+
+static void ChildFeedLogTest() {
+    std::printf("plugin/ChildFeedLog (1.1.5, the review of 2026-12-08, R2): the line of a stop says the time and the reads of the child's file only\n"
+                "  for a send whose start the plugin's thread saw; a send stopped before its file was open says none (not the send's before it, not the\n"
+                "  time since the console was switched on)\n");
+    using Feed = dlp_real::ChildFeed;
+    const u64 game = 0x00040000001D1A00ull;  // (a RealDlp row)
+    const u32 child_low = 0x001D1A00u, transfer = 40u * 1440u - 100u, total = dlp_real::FragmentsFor(transfer);
+    const u64 cia_at = 0x4000;
+    FakeChildFile image(SyntheticChild(transfer, 7), cia_at);
+    serve_child_feed::g_image = &image;
+    const Mac mac_a = {0x02, 0x00, 0x00, 0x00, 0x00, 0xA1}, mac_b = {0x02, 0x00, 0x00, 0x00, 0x00, 0xB2};
+    const auto now = [] { return static_cast<u32>(platform::NowMs()); };
+    const std::string fragments = "0 of " + std::to_string(total) + " fragments";
+    {
+        // (1) the first send of the game's run stops before the plugin's thread came to open its file (the lobby closed meanwhile): no send before it
+        serve_child_feed::Plugin p;
+        p.room_members_.push_back(RoomMemberRow{mac_a, "AzaharA", "", true});
+        p.child_feed_->Publish(ChildSource(game, cia_at, transfer, child_low));
+        CHECK(p.child_feed_->Begin(2, mac_a, now()));
+        p.child_feed_->Stop(Feed::Cause::Closed);
+        p.ServeChildFeed();
+        const std::string line = LastStopLine(p.log_);
+        std::printf("   (1) %s\n", line.c_str());
+        CHECK(line.find("dlp: the child did not reach node 2: ") == 0);
+        CHECK(line.find(fragments) != std::string::npos);
+        CHECK(line.find(dlp_real::CauseText(Feed::Cause::Closed)) != std::string::npos);
+        CHECK(line.find(" after ") == std::string::npos);            // (no time: this send had none - not the seconds since the console was switched on)
+        CHECK(line.find(" reads of its file") == std::string::npos);  // (no reads: this send had none)
+        CHECK_EQ(p.log_.size(), 1u);
+        CHECK(p.notices_.size() == 1 && p.notices_[0] == dlp_real::SendStopText("AzaharA", Feed::Cause::Closed));  // (the screen as before)
+        CHECK_EQ(image.open_calls.load(), 0);
+        CHECK_EQ(p.child_feed_->phase(), Feed::kIdle);
+        CHECK(image.Balanced());
+    }
+    serve_child_feed::Plugin p;
+    p.room_members_.push_back(RoomMemberRow{mac_a, "AzaharA", "", true});
+    p.room_members_.push_back(RoomMemberRow{mac_b, "AzaharB", "", true});
+    p.child_feed_->Publish(ChildSource(game, cia_at, transfer, child_low));
+    {
+        // (2) a send that started: the file opened (and the reads ahead), three fragments went, and 7 s after the open the Azahar left
+        CHECK(p.child_feed_->Begin(2, mac_a, now()));
+        p.ServeChildFeed();  // (the open and the reads ahead)
+        CHECK_EQ(p.child_feed_->phase(), Feed::kOpen);
+        CHECK_EQ(image.open_calls.load(), 1);
+        CHECK(p.child_file_.reads != 0);
+        p.child_file_.began_ms -= 7000;  // (the open was 7 s ago)
+        p.child_feed_->Started(now());
+        for (u32 k = 0; k < 3; ++k) {
+            u32 frag = 0;
+            u16 bytes = 0;
+            CHECK(p.child_feed_->Next(&frag, &bytes) != nullptr && frag == k);
+            p.child_feed_->Went(now());
+        }
+        p.ServeChildFeed();  // (the start's note)
+        CHECK_EQ(p.child_file_.node, 2u);
+        p.child_feed_->Stop(Feed::Cause::Gone);
+        p.ServeChildFeed();
+        const std::string line = LastStopLine(p.log_);
+        std::printf("   (2) %s\n", line.c_str());
+        CHECK(line.find("dlp: the child did not reach node 2: stopped at 3 of " + std::to_string(total) + " fragments after 7 s: " +
+                        dlp_real::CauseText(Feed::Cause::Gone)) == 0);
+        CHECK(line.find("; " + std::to_string(p.child_file_.reads) + " reads of its file, the longest " + std::to_string(p.child_file_.read_us_max) +
+                        " us; ") != std::string::npos);
+        CHECK_EQ(p.child_file_.node, 0u);
+        CHECK_EQ(p.child_feed_->phase(), Feed::kIdle);
+        CHECK(image.Balanced());
+    }
+    {
+        // (3) the next send (node 3) stops before the plugin's thread came to open its file (the Azahar left within the 5 s): the numbers of the send
+        // before it - its time, its reads - are not this one's
+        CHECK(p.child_feed_->Begin(3, mac_b, now()));
+        p.child_feed_->Stop(Feed::Cause::Gone);
+        p.ServeChildFeed();
+        const std::string line = LastStopLine(p.log_);
+        std::printf("   (3) %s\n", line.c_str());
+        CHECK(line.find("dlp: the child did not reach node 3: ") == 0);
+        CHECK(line.find(fragments) != std::string::npos);
+        CHECK(line.find(dlp_real::CauseText(Feed::Cause::Gone)) != std::string::npos);
+        CHECK(line.find(" after ") == std::string::npos);            // (not the 7 s of the send to node 2)
+        CHECK(line.find(" reads of its file") == std::string::npos);  // (not its reads)
+        CHECK_EQ(image.open_calls.load(), 1);                         // (no open for node 3)
+        CHECK(p.notices_.size() == 3 && p.notices_[0] == dlp_real::SendStartText("AzaharA") &&
+              p.notices_[1] == dlp_real::SendStopText("AzaharA", Feed::Cause::Gone) && p.notices_[2] == dlp_real::SendStopText("AzaharB", Feed::Cause::Gone));
+        CHECK_EQ(p.child_feed_->phase(), Feed::kIdle);
+        CHECK(image.Balanced());
+    }
+    serve_child_feed::g_image = nullptr;
+}
+
 }  // namespace ctr
 }  // namespace azl
 
@@ -1162,6 +1464,8 @@ int main() {
     azl::ctr::ChildWaitTest();
     azl::ctr::AwaitsChildTest();
     azl::ctr::PreparedChildTest();
+    azl::ctr::ChildFeedLogTest();
+    azl::ctr::StatusYieldTest();
     std::printf("\n%d checks, %d failures\n", azl::ctr::g_checks, azl::ctr::g_failures);
     return azl::ctr::g_failures == 0 ? 0 : 1;
 }

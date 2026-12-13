@@ -28,13 +28,51 @@
 //   H5   (1.1.4) the host's wait for the children: a client the room lists in the Download Play application at its final is awaited in 9
 //        until it is back in the room (or a new lobby voids it); not one that plays the game itself, nor with the wait off
 //   +    the game-thread calls of the adapter (Send, Receive, Members, the clock) allocate nothing; a node that leaves frees its dialogue
+//   X1   (2026-12-07, step 1 of analysis/dlp-invio-figlio-2026-12-04/PROGETTO.md) the model of Azahar's client WITH the child's content against
+//        the model of Azahar's host that sends it (Tests/azahar_dlp_host.hpp: dlp_srvr.cpp:678-707 and 804-837 transcribed): two transcriptions
+//        of the same emulator agree. The client counts ceil(transfer_size / 1440) fragments from the announcement, Azahar's host sends up to the
+//        CIA's whole length: the fragments past the total are extras the client drops (the danger of copying Azahar, STUDIO 1.3); the CIA put
+//        together is the file's first ceil(transfer_size / 1440) x 1440 bytes, byte for byte: Azahar's host reads its fragments from the whole
+//        CIA, so the last one the client counts is a whole 1440 and goes past transfer_size into the meta block (found by this test,
+//        2026-12-07: STUDIO 1.7's "last fragment of 224 bytes" is what a sender of exactly transfer_size sends, not Azahar's host); the client
+//        is 7 and then 9 with the passphrase. Four sizes, synthetic CIAs.
+//   X2   the same with a fault of the host (not Azahar's: what the model must show): a fragment skipped (the block's Finish says finished=0 and
+//        the download never ends), one sent twice (the indexes move: a wrong CIA installed), one sent to everybody (counted), a second
+//        StartDistribution after the first block (the counts start again, the set does not: never installed)
+// 1.1.5, steps 4-7 of analysis/dlp-invio-figlio-2026-12-04/PROGETTO.md: OUR host SENDS the child to an Azahar that asks for it (azl/dlp_child_feed.hpp,
+// the plugin's side played by Tests/dlp_child_feed_rig.hpp: a synthetic CIA in an image in memory, no Nintendo data):
+//   FEED the feed alone, its clock given: which games send, the sizes, the length of every fragment (the last one short: exactly transfer_size
+//        bytes), the probes, the window and the barrier, the answers (fit, lost, stale), the labels round the clock, the times (a probe again
+//        after 2 s, 30 s of silence, 90 s on the last probe, an installation that answers after 60 s, a feed that stalls, an open that never
+//        comes), the plugin's side (open, size, memory, a read that fails, a stop while it opens), the notes; every open closed, every ring back
+//   T2   Luigi's host with the feed and the title, an Azahar client that asks for the child: the lobby holds its state 6 while it downloads, the
+//        CIA installed is the child's first transfer_size bytes, byte for byte (1, 181, 182, 183, 364 and 365 fragments, 5 MB, about 32 MB, and
+//        365 fragments 100 ms away, where the window holds the sender); no fragment twice, none extra, none to everybody, no StartDistribution
+//        after the first, never more than 16 in flight, nothing read past transfer_size; then START_ACK, 8, the passphrase, 9
+//   T4   two Azahar that ask: one at a time, the second after the first's last answer
+//   T4b  (the review of 2026-12-08, F1) three Azahar: the line is oldest first. Two wait while the first downloads, the higher node in line first,
+//        and they are sent the child in the order they came (two Azahar cannot tell it from the order of the nodes: the first that asks starts at once)
+//   T5   faults: a fragment lost on the way (seen at the block's end: stopped, nothing installed, nothing of the next block sent), the answer to
+//        the block's probe lost (asked again with a new label, no fragment again), the plugin's read failing half way, the client leaving,
+//        the lobby closed half way (the feed given back), the last answer 5 s late (an installation: asked again, no stop)
+//   T6   a group of the announcement went out without the title (before SetTitleBlock): today's ejection
+//   T8   every condition that fails gives today's ejection, its count and its H3 guest: no feed, nothing published, a game that does not
+//        send, another child, another size, the plugin's open, its memory, a file shorter than the child, an open that never comes
+//   T10  (the review of 2026-12-08, R1) HOME on an Old 3DS host in the middle of a send: while the gate of the plugin's threads is closed no
+//        fragment and no probe goes (it would wait in the room client's queue the whole HOME and be thrown away as stale at the resume); then
+//        the send goes on where it was, the child installed whole, nothing sent twice
 //
 //   g++ -std=c++17 -O1 -g -Wall -Wextra -Wno-unused-parameter -IIncludes -ITests -pthread -fsanitize=address,undefined
 //       Tests/dlp_real_net_test.cpp Sources/azl/dlp_real_net.cpp Sources/azl/dlp_real_wire.cpp dlph_wire.o <the core sources of Tests/run.sh>
 #include "dlp_net_rig.hpp"
 
+#include <algorithm>
+
+#include "azahar_dlp_host.hpp"
 #include "azahar_dlp_peer.hpp"
 #include "azl/dlp_real_net.hpp"
+#include "azl/swap_gate.hpp"  // (T10: the gate of the plugin's threads, as an Old 3DS has it)
+#include "dlp_child_feed_rig.hpp"
 
 extern "C" const char* __ubsan_default_options() {
     return "halt_on_error=1:print_stacktrace=1";
@@ -1083,8 +1121,1385 @@ static void Release_Paths() {
     CHECK_RULES();
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// X1, X2: the two models of Azahar against each other (no code of ours in between).
+
+static std::vector<u8> SyntheticCia(u32 size, u32 seed) {
+    std::vector<u8> v(size);
+    u32 x = seed;
+    for (u32 i = 0; i < size; ++i) {
+        x = x * 1103515245u + 12345u;
+        v[i] = static_cast<u8>(x >> 16);
+    }
+    return v;
+}
+
+template <class F>
+static bool WaitMs(u32 ms, F done) {
+    const u64 t0 = platform::NowMs();
+    while (!done()) {
+        if (platform::NowMs() - t0 > ms) {
+            return false;
+        }
+        Sleep(2);
+    }
+    return true;
+}
+
+struct ModelRun {
+    u32 transfer;
+    u32 title;
+    int skip = -1, twice = -1, broadcast = -1, restart_after_blocks = -1;
+};
+
+/// An Azahar host with the child `cia` (its first `transfer` bytes announced) and an Azahar client that does not have it: the probe, the
+/// session, the StartDistribution; returns when the client has installed or `wait_ms` have passed.
+static void RunModels(const ModelRun& r, AzaharDlpHost& srv, AzaharDlpClient& m, const std::vector<u8>& cia, u32 wait_ms) {
+    srv.fault_skip = r.skip;
+    srv.fault_twice = r.twice;
+    srv.fault_broadcast = r.broadcast;
+    srv.fault_restart_after_blocks = r.restart_after_blocks;
+    srv.SetContent(cia, r.transfer);
+    m.want_content = true;
+    srv.StartHosting(false, 6);
+    const AzaharDlpClient::Probe pr = m.ProbeHost(srv.mac());
+    CHECK(pr.all);
+    CHECK_EQ(pr.transfer_size, r.transfer);  // (frame 0, +0x38: what the client counts from)
+    CHECK(m.StartSession(srv.mac()));
+    CHECK(WaitMs(3000, [&] { return srv.client_state(2) == AzaharDlpHost::Accepted; }));
+    srv.StartDistribution();
+    WaitMs(wait_ms, [&] { return m.installed(); });
+}
+
+static void X1_ModelsAgree() {
+    std::printf("X1: Azahar's client with the content against Azahar's host that sends it\n");
+    const ModelRun kRuns[] = {
+        {200u * 1440u + 224u, 200u * 1440u + 224u + 0x2020u},  // 201 fragments, the last of 224 bytes; Azahar's host sends 5 more
+        {364u * 1440u, 364u * 1440u + 0x40u},                    // two whole blocks: the last fragment closes a block
+        {182u * 1440u + 1u, 182u * 1440u + 1u + 5000u},          // one byte in the second block
+        {1000u, 1000u + 0x2020u},                                // one fragment
+    };
+    for (const ModelRun& r : kRuns) {
+        g_rules.Reset();
+        MockRoom room;
+        AzaharDlpHost srv(room, 1, "AzHost");
+        AzaharDlpClient m(room, 2, "Azahar");
+        Ticker ticker({&srv.e(), &m.e()});
+        const std::vector<u8> cia = SyntheticCia(r.title, r.transfer);
+        RunModels(r, srv, m, cia, 20000);
+        const u32 total = (r.transfer + 1439) / 1440, title_frags = (r.title + 1439) / 1440;
+        const u32 sent = std::min(title_frags, (total + 181) / 182 * 182);
+        CHECK(m.installed());
+        CHECK(m.install_ok());
+        CHECK_EQ(m.total(), total);
+        CHECK_EQ(m.units(), total);
+        const std::vector<u8> got = m.cia();
+        const u32 installed = std::min(total * 1440u, r.title);  // (the last fragment whole, from the CIA: see X1 above)
+        CHECK_EQ(got.size(), installed);
+        CHECK(got.size() == installed && std::equal(got.begin(), got.end(), cia.begin()));
+        CHECK(!m.install_mismatch);
+        CHECK(WaitMs(3000, [&] { return srv.client_state(2) == AzaharDlpHost::DistributeDone; }));
+        CHECK_EQ(m.state(), static_cast<u32>(AzaharDlpClient::kWaitingForServerReady));
+        CHECK_EQ(srv.fragments_sent.load(), sent);
+        CHECK_EQ(m.frags_extra.load(), sent - total);  // (Azahar's host goes on to the CIA's length inside the last block)
+        CHECK_EQ(m.frags_duplicate.load() + m.frags_broadcast.load() + m.frags_bad_size.load() + m.frags_block_mismatch.load(), 0u);
+        CHECK_EQ(m.dist_restarts.load(), 0u);
+        CHECK_EQ(srv.out_of_order.load(), 0u);
+        CHECK(!m.no_title_info);
+        const AzaharDlpClient::LastAck ack = m.last_ack();
+        CHECK(ack.taken && ack.finished && !ack.needs);
+        CHECK_EQ(ack.seq_ack, (total - 1) / 182);  // (the last fragment does not move the block on: dlp_clt_base.cpp:757-777)
+        u32 extras_said = 0;
+        for (const std::string& v : m.violations()) {
+            extras_said += v.compare(0, 18, "content: an extra ") == 0;
+        }
+        CHECK_EQ(m.violations().size(), sent - total);
+        CHECK_EQ(extras_said, sent - total);
+        const u8 pass[9] = {'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 0};
+        CHECK_EQ(srv.BeginGame(pass), 0);
+        CHECK(WaitMs(2000, [&] { return m.state() == AzaharDlpClient::kComplete; }));
+        CHECK(m.passphrase() == std::vector<u8>(pass, pass + 9));
+        m.StopSession();
+        CHECK_EQ(m.radio_overwritten.load(), 0u);  // (the model's queue never pushed a frame out: Azahar's has no limit)
+        CHECK(!m.session_broken);
+        srv.Finalize();
+        CHECK(srv.violations().empty());
+        std::printf("   transfer %u: %u fragments, %u sent by Azahar's host, %u extras dropped, %u bytes installed (%u past transfer_size), identical\n",
+                    r.transfer, total, sent, sent - total, installed, installed - r.transfer);
+    }
+}
+
+static void X2_ModelFaults() {
+    std::printf("X2: the client's model in front of a host's faults\n");
+    const u32 transfer = 3u * 182u * 1440u - 100u, title = transfer + 0x2020u;  // 546 fragments, three blocks
+    const std::vector<u8> cia = SyntheticCia(title, 77);
+    {
+        // a fragment skipped (the second block's): the client cannot tell which; the block's Finish says so, and the download never ends
+        g_rules.Reset();
+        MockRoom room;
+        AzaharDlpHost srv(room, 1, "AzHost");
+        AzaharDlpClient m(room, 2, "Azahar");
+        Ticker ticker({&srv.e(), &m.e()});
+        ModelRun r{transfer, title};
+        r.skip = 200;
+        RunModels(r, srv, m, cia, 1500);
+        CHECK(!m.installed());
+        CHECK_EQ(m.units(), 363u);
+        const AzaharDlpClient::LastAck ack = m.last_ack();
+        CHECK(ack.taken && !ack.finished && ack.needs);
+        CHECK_EQ(ack.seq_ack, 1u);  // (Azahar's host waits for 2: it asks again and again, nothing moves)
+        CHECK_EQ(srv.client_state(2), static_cast<u8>(AzaharDlpHost::NeedsContent));
+        CHECK(srv.content_finishes.load() > 3u);
+        CHECK(m.violations().empty());  // (a loss leaves no trace in what the client takes: only the counts say it)
+        m.StopSession();
+        srv.Finalize();
+    }
+    {
+        // a fragment sent twice: counted twice, the indexes after it move by one, the CIA installed is not the host's
+        g_rules.Reset();
+        MockRoom room;
+        AzaharDlpHost srv(room, 1, "AzHost");
+        AzaharDlpClient m(room, 2, "Azahar");
+        Ticker ticker({&srv.e(), &m.e()});
+        ModelRun r{transfer, title};
+        r.twice = 200;
+        RunModels(r, srv, m, cia, 10000);
+        CHECK(m.installed());
+        CHECK_EQ(m.frags_duplicate.load(), 1u);
+        CHECK(m.frags_block_mismatch.load() >= 1u);  // (the block moved on one fragment early: the next one's block field is behind)
+        CHECK(m.install_mismatch);
+        const std::vector<u8> got = m.cia();
+        CHECK(!(got.size() == transfer && std::equal(got.begin(), got.end(), cia.begin())));
+        bool said = false;
+        for (const std::string& v : m.violations()) {
+            said |= v.find("twice") != std::string::npos;
+        }
+        CHECK(said);
+        m.StopSession();
+        srv.Finalize();
+    }
+    {
+        // a fragment sent to everybody: taken like the others (the radio delivers it to the bind), and counted
+        g_rules.Reset();
+        MockRoom room;
+        AzaharDlpHost srv(room, 1, "AzHost");
+        AzaharDlpClient m(room, 2, "Azahar");
+        Ticker ticker({&srv.e(), &m.e()});
+        ModelRun r{transfer, title};
+        r.broadcast = 10;
+        RunModels(r, srv, m, cia, 20000);
+        CHECK(m.installed());
+        CHECK_EQ(m.frags_broadcast.load(), 1u);
+        const std::vector<u8> got = m.cia();
+        CHECK(got.size() == 546u * 1440u && std::equal(got.begin(), got.end(), cia.begin()));
+        bool said = false;
+        for (const std::string& v : m.violations()) {
+            said |= v.find("everybody") != std::string::npos;
+        }
+        CHECK(said);
+        m.StopSession();
+        srv.Finalize();
+    }
+    {
+        // a second StartDistribution after the first block: the counts start again, the set does not, the block's Finish says 0
+        g_rules.Reset();
+        MockRoom room;
+        AzaharDlpHost srv(room, 1, "AzHost");
+        AzaharDlpClient m(room, 2, "Azahar");
+        Ticker ticker({&srv.e(), &m.e()});
+        ModelRun r{transfer, title};
+        r.restart_after_blocks = 1;
+        RunModels(r, srv, m, cia, 1500);
+        CHECK(!m.installed());
+        CHECK_EQ(m.dist_restarts.load(), 1u);
+        CHECK(srv.out_of_order.load() >= 1u);
+        bool said = false;
+        for (const std::string& v : m.violations()) {
+            said |= v.find("StartDistribution after") != std::string::npos;
+        }
+        CHECK(said);
+        m.StopSession();
+        srv.Finalize();
+    }
+    {
+        // a client that asks for the content without the title of that host in its memory (no probe): Azahar ends the session, sending nothing
+        g_rules.Reset();
+        MockRoom room;
+        AzaharDlpHost srv(room, 1, "AzHost");
+        AzaharDlpClient m(room, 2, "Azahar");
+        Ticker ticker({&srv.e(), &m.e()});
+        srv.SetContent(cia, transfer);
+        m.want_content = true;
+        srv.StartHosting(false, 6);
+        CHECK(m.StartSession(srv.mac()));
+        CHECK(WaitMs(3000, [&] { return srv.client_state(2) == AzaharDlpHost::Accepted; }));
+        srv.StartDistribution();
+        CHECK(WaitMs(2000, [&] { return m.left.load(); }));
+        CHECK(m.no_title_info);
+        CHECK_EQ(srv.received(3), 0u);
+        CHECK_EQ(srv.fragments_sent.load(), 0u);
+        m.StopSession();
+        srv.Finalize();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 1.1.5: OUR host sends the child (azl/dlp_child_feed.hpp). FEED: the feed alone, on a clock of its own.
+
+using Feed = dlp_real::ChildFeed;
+using Cause = Feed::Cause;
+static constexpr u64 kLuigiGame = 0x00040000001D1A00ULL;    // Luigi's Mansion (Europe): its row of azl/title_rules.hpp says RealDlp
+static constexpr u64 kKirbyTdGame = 0x000400000010C000ULL;  // Kirby Triple Deluxe: a game of the dialect (Lobby), never one that sends
+static constexpr u64 kCiaAt = 0x3A40;                       // where the CIA starts in the synthetic image (a number of no meaning)
+static const Mac kGuestMac = {0x00, 0x1F, 0x32, 0x00, 0x00, 0x02};
+
+/// An Azahar client's counts as dlp_clt_base.cpp keeps them (Tests/azahar_dlp_peer.hpp has the whole client): what a fragment does to them, and
+/// what its answer to a probe says.
+struct MiniClient {
+    explicit MiniClient(u32 transfer) : total(dlp_real::FragmentsFor(transfer)) {}
+    void Take(u32 block_field, u32 index, const u8* p, u32 n) {
+        if (!downloading) {
+            ++extras;
+            return;
+        }
+        mismatches += block_field != block || index >= dlp_real::kBlockFragments ? 1u : 0u;
+        duplicates += set.emplace(index + dlp_real::kBlockFragments * block, std::vector<u8>(p, p + n)).second ? 0u : 1u;
+        if (++units == total) {
+            downloading = false;
+        } else if (units % dlp_real::kBlockFragments == 0) {
+            ++block;
+        }
+    }
+    bool finished() const {
+        return units % dlp_real::kBlockFragments == 0 || units == total;
+    }
+    std::vector<u8> Installed() const {
+        std::vector<u8> v;
+        for (const auto& f : set) {
+            v.insert(v.end(), f.second.begin(), f.second.end());
+        }
+        return v;
+    }
+    u32 total, units = 0, block = 0;
+    bool downloading = true;
+    u32 extras = 0, mismatches = 0, duplicates = 0;
+    std::map<u32, std::vector<u8>> set;
+};
+
+/// The feed between the plugin's side (Serve at every turn of kTurnMs, for `serve_turns` turns) and an Azahar client `delay` turns away each way;
+/// the network's side does what the adapter does: Begin, Started once open (OpenFailed meanwhile), then Next / Went / Ask up to kSendPerPump a
+/// turn, Check, and Answer for what comes back (Complete at Done, Stop at Lost). The client installs for `install_turns` when its last fragment is
+/// in: what reaches it meanwhile waits, then it is all answered in order (Azahar installs before it answers).
+class FeedSim {
+public:
+    static constexpr u32 kTurnMs = 10;
+    FeedSim(u32 transfer, u32 seed) : child(SyntheticChild(transfer + 0x2020u, seed)), file(child, kCiaAt), client(transfer), transfer_(transfer) {
+        feed.Publish(ChildSource(kLuigiGame, kCiaAt, transfer, kLuigiLow));
+    }
+    ~FeedSim() {
+        feed.Drop(file.file());
+    }
+    /// Turns until the feed lets the node go (End, Stop, or an open that failed) or `turns` pass; true = it let it go.
+    bool Run(u32 turns) {
+        if (!begun_) {
+            begun_ = true;
+            CHECK(feed.Begin(3, kGuestMac, now_));
+            CHECK_EQ(feed.phase(), Feed::kWantOpen);
+        }
+        for (u32 k = 0; k < turns && !ended; ++k) {
+            Turn();
+        }
+        return ended;
+    }
+    std::vector<u8> child;
+    FakeChildFile file;
+    Feed feed;
+    MiniClient client;
+    // knobs
+    u32 delay = 1;
+    int lose_frag = -1;           // this fragment never reaches the client
+    int lose_answer = -1;         // the client's answer to its probe number k (from 0) never comes back
+    u32 install_turns = 0;
+    u32 serve_turns = 0xFFFFFFFFu;
+    u32 answers_from = 0;         // no answer comes back before this turn (they wait: the eviction of the probes' places)
+    // what happened
+    bool ended = false, done = false, stopped = false, aborted = false;
+    Cause cause = Cause::None;
+    u32 turn = 0, ended_turn = 0, max_in_flight = 0;
+    bool barrier_ok = true, window_ok = true;
+    std::vector<u8> labels;
+
+private:
+    struct ToClient {
+        u32 at;
+        bool probe;
+        u32 frag;
+        u8 label;
+        std::vector<u8> bytes;
+    };
+    struct ToFeed {
+        u32 at;
+        u8 label;
+        bool finished, needs;
+        u32 seq_ack;
+    };
+    void End(Cause why, bool* flag) {
+        *flag = true;
+        ended = true;
+        cause = why;
+        ended_turn = turn;
+    }
+    void Probe() {
+        const u8 label = feed.Ask(now_);
+        labels.push_back(label);
+        to_client_.push_back({turn + delay, true, 0, label, {}});
+    }
+    void Turn() {
+        ++turn;
+        now_ += kTurnMs;
+        if (turn <= serve_turns) {
+            feed.Serve(file.file());
+        }
+        // the network's side
+        if (feed.node() != 0 && !started_) {
+            Cause why = Cause::None;
+            if (feed.phase() == Feed::kOpen) {
+                feed.Started(now_);
+                started_ = true;
+            } else if (feed.OpenFailed(now_, &why)) {
+                feed.Abort(why);
+                End(why, &aborted);
+                return;
+            }
+        }
+        if (feed.node() != 0 && started_) {
+            for (u32 k = 0; k < dlp_real::kSendPerPump; ++k) {
+                u32 f = 0;
+                u16 n = 0;
+                const u8* src = feed.Next(&f, &n);
+                if (src == nullptr) {
+                    break;
+                }
+                barrier_ok = barrier_ok && (f % dlp_real::kBlockFragments != 0 || feed.confirmed() == f);
+                window_ok = window_ok && f - feed.confirmed() < dlp_real::kSendWindow && f == feed.sent();
+                to_client_.push_back({turn + delay, false, f, 0, std::vector<u8>(src, src + n)});
+                if (feed.Went(now_)) {
+                    Probe();
+                }
+                max_in_flight = std::max(max_in_flight, feed.sent() - feed.confirmed());
+            }
+            Cause why = Cause::None;
+            const Feed::Due due = feed.Check(now_, &why);
+            if (due == Feed::Due::Ask) {
+                Probe();
+            } else if (due == Feed::Due::Stop) {
+                feed.Stop(why);
+                End(why, &stopped);
+                return;
+            }
+        }
+        // the client takes what reached it, in order, unless it is installing
+        while (!to_client_.empty() && to_client_.front().at <= turn && turn >= busy_until_) {
+            const ToClient pk = to_client_.front();
+            to_client_.pop_front();
+            if (!pk.probe) {
+                if (static_cast<int>(pk.frag) == lose_frag) {
+                    continue;
+                }
+                const bool last = client.downloading && client.units + 1 == client.total;
+                client.Take(pk.frag / dlp_real::kBlockFragments, pk.frag % dlp_real::kBlockFragments, pk.bytes.data(), static_cast<u32>(pk.bytes.size()));
+                if (last) {
+                    busy_until_ = turn + install_turns;
+                }
+            } else if (answered_++ != lose_answer) {
+                to_feed_.push_back({turn + delay, pk.label, client.finished(), client.downloading, client.block});
+            }
+        }
+        // the answers that came back
+        while (!to_feed_.empty() && to_feed_.front().at <= turn && turn >= answers_from) {
+            const ToFeed a = to_feed_.front();
+            to_feed_.pop_front();
+            if (feed.node() == 0) {
+                continue;  // (the adapter takes them as late copies)
+            }
+            const Feed::Answered r = feed.Answer(a.label, a.finished, a.needs, a.seq_ack, now_);
+            if (r == Feed::Answered::Done) {
+                feed.Complete();
+                End(Cause::None, &done);
+                return;
+            }
+            if (r == Feed::Answered::Lost) {
+                feed.Stop(Cause::Lost);
+                End(Cause::Lost, &stopped);
+                return;
+            }
+        }
+    }
+    u32 transfer_;
+    u32 now_ = 100000;
+    bool begun_ = false, started_ = false;
+    u32 busy_until_ = 0;
+    int answered_ = 0;
+    std::deque<ToClient> to_client_;
+    std::deque<ToFeed> to_feed_;
+};
+
+/// The notes of a feed, in order, as "Start End" (the plugin's thread takes them: here the test).
+static std::string Notes(Feed& feed, std::vector<Feed::Note>* out = nullptr) {
+    static const char* const kEvent[] = {"None", "Start", "End", "Stop", "Refuse"};
+    std::string s;
+    Feed::Note n;
+    while (feed.TakeNote(&n)) {
+        s += (s.empty() ? "" : " ") + std::string(kEvent[static_cast<u8>(n.event) < 5 ? static_cast<u8>(n.event) : 0]);
+        if (out != nullptr) {
+            out->push_back(n);
+        }
+    }
+    return s;
+}
+
+static void FEED_Alone() {
+    std::printf("FEED: the child's feed alone, on a clock of its own\n");
+    // which games send, what each fragment and each probe is
+    for (u32 low : {0x000DD400u, 0x000F8100u, 0x000F8200u, 0x00119300u, 0x00119B00u, 0x00183600u, 0x0017C600u, 0x00030700u, 0x00030800u, 0x00030600u,
+                    0x00030A00u, 0x0008B400u, 0x001D1A00u, 0x001D1900u, 0x001D1800u, 0x001D4F00u}) {
+        CHECK(dlp_real::SendsChildIf(true, 0x0004000000000000ULL | low));
+        CHECK(!dlp_real::SendsChildIf(false, 0x0004000000000000ULL | low));  // (kSendChild off: nobody)
+        CHECK(!dlp_real::SendsChild(0x0004000100000000ULL | low));          // (a child's id is no game's)
+    }
+    // 12/12: the other way round. Every id of every RealDlp row of the table is one of kSendingToday and sends: a new RealDlp row sends by being one (D2/D3: no list of
+    // its own), and a row put in without its ids in dlp_child_feed.hpp is seen here, at once, and not by a guest.
+    {
+        std::size_t real_ids = 0;
+        for (std::size_t r = 0; r < title_rules::kRowCount; ++r) {
+            if (title_rules::kRows[r].dlp.mode != DlpGameMode::RealDlp) {
+                continue;
+            }
+            for (std::size_t i = 0; i < title_rules::kMaxRegions && title_rules::kRows[r].low[i] != 0; ++i) {
+                const u64 tid = 0x0004000000000000ULL | title_rules::kRows[r].low[i];
+                bool listed = false;
+                for (const u64 game : dlp_real::kSendingToday) {
+                    listed = listed || game == tid;
+                }
+                CHECK(listed);
+                CHECK(dlp_real::SendsChild(tid));
+                ++real_ids;
+            }
+        }
+        CHECK_EQ(real_ids, sizeof(dlp_real::kSendingToday) / sizeof(dlp_real::kSendingToday[0]));
+    }
+    CHECK(dlp_real::kSendChild);
+    CHECK(dlp_real::SendsChild(kLuigiGame));
+    CHECK(!dlp_real::SendsChild(kKirbyTdGame));                // the dialect (Lobby)
+    CHECK(!dlp_real::SendsChild(0x00040000001C2100ULL));       // Kirby Battle Royale (ProbeOnly)
+    CHECK(!dlp_real::SendsChild(0x000400000004C100ULL));       // an id with no row
+    CHECK_EQ(dlp_real::kFeedRingBytes, 2u * 8u * 1440u);
+    CHECK_EQ(dlp_real::FragmentLength(0, 1000), 1000u);
+    CHECK_EQ(dlp_real::FragmentLength(0, 1440), 1440u);
+    CHECK_EQ(dlp_real::FragmentLength(1, 1440), 0u);
+    CHECK_EQ(dlp_real::FragmentLength(1, 1441), 1u);
+    CHECK_EQ(dlp_real::FragmentLength(180, 180u * 1440u + 224u), 224u);
+    CHECK_EQ(dlp_real::FragmentLength(181, 180u * 1440u + 224u), 0u);
+    CHECK(dlp_real::ProbeAfter(8, 400) && !dlp_real::ProbeAfter(7, 400) && dlp_real::ProbeAfter(182, 400) && dlp_real::ProbeAfter(190, 400));
+    CHECK(!dlp_real::ProbeAfter(189, 400) && dlp_real::ProbeAfter(400, 400) && !dlp_real::ProbeAfter(399, 400) && dlp_real::ProbeAfter(1, 1));
+    CHECK(dlp_real::MaySend(15, 0, 400) && !dlp_real::MaySend(16, 0, 400) && dlp_real::MaySend(16, 1, 400));       // the window
+    CHECK(!dlp_real::MaySend(182, 181, 400) && dlp_real::MaySend(182, 182, 400) && dlp_real::MaySend(0, 0, 1));    // the barrier
+    CHECK(!dlp_real::MaySend(400, 400, 400) && !dlp_real::MaySend(1, 1, 1));                                     // never past the total
+    CHECK(dlp_real::AnswerFits(8, 400, false, true, 0) && dlp_real::AnswerFits(182, 400, true, true, 1) && dlp_real::AnswerFits(190, 400, false, true, 1));
+    CHECK(!dlp_real::AnswerFits(182, 400, false, true, 0) && !dlp_real::AnswerFits(8, 400, false, false, 0) && !dlp_real::AnswerFits(8, 400, true, true, 0));
+    CHECK(dlp_real::AnswerFits(400, 400, true, false, 2) && !dlp_real::AnswerFits(400, 400, true, true, 2) && dlp_real::AnswerFits(364, 364, true, false, 1));
+    CHECK(!dlp_real::AnswerFits(16, 400, false, true, 1));
+    const u32 transfer = 400u * 1440u - 100u;  // 400 fragments, three blocks
+    {
+        // the whole transfer, answers one turn away each way
+        FeedSim s(transfer, 1);
+        CHECK(s.Run(5000));
+        CHECK(s.done);
+        CHECK(!s.client.downloading);
+        const std::vector<u8> got = s.client.Installed();
+        CHECK(got.size() == transfer && std::equal(got.begin(), got.end(), s.child.begin()));
+        CHECK_EQ(s.client.duplicates + s.client.extras + s.client.mismatches, 0u);
+        const Feed::Counters& c = s.feed.counters();
+        CHECK_EQ(c.fragments, 400u);
+        CHECK_EQ(c.probes, 51u);  // 22 in a block, one at its end, three times, and the last: 23 + 23 + 4 + 1
+        CHECK_EQ(c.asked_again, 0u);
+        CHECK_EQ(c.stale, 0u);
+        CHECK(c.in_flight_max <= dlp_real::kSendWindow && s.window_ok && s.barrier_ok);
+        CHECK_EQ(c.begun, 1u);
+        CHECK_EQ(c.started, 1u);
+        CHECK_EQ(c.ended, 1u);
+        CHECK_EQ(s.file.furthest.load(), kCiaAt + transfer);  // nothing read past transfer_size
+        CHECK_EQ(s.file.ring_bytes.load(), dlp_real::kFeedRingBytes);
+        CHECK_EQ(s.file.source_cia_at.load(), kCiaAt);
+        CHECK_EQ(s.feed.phase(), Feed::kDone);
+        s.feed.Serve(s.file.file());  // (the plugin's next Tick gives the file and the ring back)
+        CHECK_EQ(s.feed.phase(), Feed::kIdle);
+        CHECK(s.file.Balanced());
+        CHECK_EQ(s.labels.front(), dlp_real::kFirstLabel);
+        CHECK_EQ(s.feed.taken(), 400u);  // (1.1.5, step 8: what the plugin's thread reads for its line of progress)
+        std::vector<Feed::Note> notes;
+        CHECK_EQ(Notes(s.feed, &notes), std::string("Start End"));
+        CHECK(notes.size() == 2 && notes[0].mac == kGuestMac && notes[1].fragments == 400u && notes[1].total == 400u);
+        CHECK(notes.size() == 2 && notes[0].node == 3 && notes[1].node == 3);  // (the node the send began with: the log's, never a MAC)
+        std::printf("   400 fragments: %u probes, at most %u in flight, done in %u turns\n", c.probes, c.in_flight_max, s.ended_turn);
+    }
+    {
+        // answers ten turns away: the window holds the sender at 16, the block's first fragment waits for the answer to the block's end
+        FeedSim s(transfer, 2);
+        s.delay = 10;
+        CHECK(s.Run(20000));
+        CHECK(s.done);
+        CHECK_EQ(s.feed.counters().in_flight_max, dlp_real::kSendWindow);
+        CHECK(s.window_ok && s.barrier_ok);
+        const std::vector<u8> got = s.client.Installed();
+        CHECK(got.size() == transfer && std::equal(got.begin(), got.end(), s.child.begin()));
+    }
+    {
+        // a fragment lost on the way: seen at the end of its block, never later; nothing of the next block sent
+        FeedSim s(transfer, 3);
+        s.lose_frag = 10;
+        CHECK(s.Run(5000));
+        CHECK(s.stopped && s.cause == Cause::Lost);
+        CHECK_EQ(s.feed.sent(), dlp_real::kBlockFragments);
+        CHECK_EQ(s.client.units, 181u);
+        CHECK(s.client.downloading);
+        CHECK_EQ(Notes(s.feed), std::string("Start Stop"));
+    }
+    {
+        // the last fragment lost: the last probe's answer still needs content
+        FeedSim s(transfer, 4);
+        s.lose_frag = 399;
+        CHECK(s.Run(5000));
+        CHECK(s.stopped && s.cause == Cause::Lost);
+        CHECK_EQ(s.feed.sent(), 400u);
+        CHECK(s.client.downloading);
+    }
+    {
+        // the answer to the block's probe lost: asked again after kProbeResendMs with a new label, no fragment sent again
+        FeedSim s(transfer, 5);
+        s.lose_answer = 22;  // (probes 0..21 inside the first block, 22 at its end)
+        CHECK(s.Run(5000));
+        CHECK(s.done);
+        CHECK(s.feed.counters().asked_again >= 1u);
+        CHECK_EQ(s.client.duplicates, 0u);
+        CHECK_EQ(s.feed.counters().fragments, 400u);
+        CHECK(s.ended_turn >= dlp_real::kProbeResendMs / FeedSim::kTurnMs);
+        std::set<u8> distinct(s.labels.begin(), s.labels.end());
+        CHECK_EQ(distinct.size(), s.labels.size());
+    }
+    {
+        // Azahar installs for 60 s before it answers the last probe: asked again every 2 s, no stop (90 s on the last probe)
+        FeedSim s(transfer, 6);
+        s.install_turns = 6000;
+        CHECK(s.Run(20000));
+        CHECK(s.done);
+        CHECK(s.feed.counters().asked_again >= 25u);
+        CHECK(s.feed.counters().stale >= 1u);  // (the places of the first probes went to the later ones: their answers are late copies)
+        std::printf("   an installation of 60 s: done after %u turns, %u probes asked again, %u answers stale\n", s.ended_turn,
+                    s.feed.counters().asked_again, s.feed.counters().stale);
+    }
+    {
+        // ... 90 s and more: stopped for silence
+        FeedSim s(transfer, 7);
+        s.install_turns = 9001;
+        CHECK(s.Run(20000));
+        CHECK(s.stopped && s.cause == Cause::Silence);
+    }
+    {
+        // every packet 30 s away: 30 s of silence with fragments in flight, stopped (not the last probe: 30 s, not 90)
+        FeedSim s(transfer, 8);
+        s.delay = 3001;
+        CHECK(s.Run(20000));
+        CHECK(s.stopped && s.cause == Cause::Silence);
+        CHECK(s.ended_turn >= dlp_real::kSendSilenceMs / FeedSim::kTurnMs && s.ended_turn <= dlp_real::kSendSilenceMs / FeedSim::kTurnMs + 3);
+        CHECK(s.feed.counters().asked_again >= 10u);
+    }
+    {
+        // the plugin's thread stops serving after the first turn: nothing in flight and nothing to send for 30 s, stopped
+        FeedSim s(transfer, 9);
+        s.serve_turns = 1;
+        CHECK(s.Run(20000));
+        CHECK(s.stopped && s.cause == Cause::Stall);
+        CHECK_EQ(s.feed.sent(), dlp_real::kFeedRingFragments);
+        CHECK_EQ(s.feed.confirmed(), dlp_real::kFeedRingFragments);
+    }
+    {
+        // the probes' places: answers that wait 7 s while the probe is asked again three times - the first two are late copies (stale)
+        FeedSim s(16u * 1440u - 5u, 10);
+        s.answers_from = 700;
+        CHECK(s.Run(2000));
+        CHECK(s.done);
+        CHECK_EQ(s.feed.counters().probes, 5u);
+        CHECK_EQ(s.feed.counters().asked_again, 3u);
+        CHECK_EQ(s.feed.counters().stale, 2u);
+    }
+    {
+        // the labels go round: 260 probes, 0x10..0xFF and 0x10 again
+        FeedSim s(2052u * 1440u, 11);
+        CHECK(s.Run(20000));
+        CHECK(s.done);
+        CHECK_EQ(s.labels.size(), 260u);
+        CHECK(s.labels.size() == 260 && s.labels[0] == 0x10 && s.labels[239] == 0xFF && s.labels[240] == 0x10);
+    }
+    {
+        // the open never comes: given up at kFeedOpenMs, not a millisecond before
+        Feed f;
+        f.Publish(ChildSource(kLuigiGame, kCiaAt, transfer, kLuigiLow));
+        CHECK(f.Begin(2, kGuestMac, 1000));
+        CHECK(!f.Begin(3, kGuestMac, 1000));  // (one at a time)
+        Cause why = Cause::None;
+        CHECK(!f.OpenFailed(1000 + dlp_real::kFeedOpenMs - 1, &why));
+        CHECK(f.OpenFailed(1000 + dlp_real::kFeedOpenMs, &why));
+        CHECK(why == Cause::Open);
+        f.Abort(why);
+        CHECK_EQ(f.node(), 0u);
+        std::vector<Feed::Note> notes;
+        CHECK_EQ(Notes(f, &notes), std::string("Refuse"));
+        CHECK(notes.size() == 1 && notes[0].node == 2 && notes[0].cause == Cause::Open);
+        CHECK_EQ(f.taken(), 0u);
+    }
+    // the plugin's side: the open, the size, the memory, a read that fails
+    for (int fault = 0; fault < 4; ++fault) {
+        FeedSim s(transfer, 20 + fault);
+        if (fault == 0) {
+            s.file.fail_open = true;
+        } else if (fault == 1) {
+            s.file.size_cut = 0x2021;  // (the image one byte shorter than cia_at + transfer_size)
+        } else if (fault == 2) {
+            s.file.fail_alloc = true;
+        } else {
+            s.file.fail_read_at = 3;
+        }
+        CHECK(s.Run(5000));
+        static const Cause kWant[4] = {Cause::Open, Cause::Short, Cause::Memory, Cause::Read};
+        CHECK(s.cause == kWant[fault]);
+        CHECK(fault == 3 ? s.stopped : s.aborted);
+        CHECK_EQ(Notes(s.feed), std::string(fault == 3 ? "Start Stop" : "Refuse"));
+        if (fault == 3) {
+            CHECK(s.feed.counters().fragments <= 3u * dlp_real::kFeedHalfFragments);  // (at most what the three good reads gave)
+        }
+        s.feed.Serve(s.file.file());
+        CHECK_EQ(s.feed.phase(), Feed::kIdle);
+        CHECK(s.file.Balanced());
+        CHECK_EQ(s.file.open_calls.load(), 1);
+    }
+    {
+        // the network's side stops while the plugin's thread is in the open: what it opened is given back, nothing is left held
+        const std::vector<u8> child = SyntheticChild(transfer, 30);
+        FakeChildFile file(child, kCiaAt);
+        file.open_delay_ms = 300;
+        Feed f;
+        f.Publish(ChildSource(kLuigiGame, kCiaAt, transfer, kLuigiLow));
+        {
+            FeedServer server(f, file.file());
+            CHECK(f.Begin(2, kGuestMac, 5));
+            CHECK(WaitMs(2000, [&] { return file.open_calls.load() == 1; }));
+            f.Stop(Cause::Closed);
+            CHECK(WaitMs(2000, [&] { return f.phase() == Feed::kIdle; }));
+            CHECK(file.Balanced());
+            CHECK_EQ(file.opens.load(), 1);
+        }
+        CHECK_EQ(Notes(f), std::string("Stop"));
+    }
+    {
+        // the notes: a full ring drops the newest, counted
+        Feed f;
+        for (u32 i = 0; i < dlp_real::kFeedNotes + 1; ++i) {
+            f.Refuse(static_cast<u8>(2 + i % 7), kGuestMac, Cause::Game);
+        }
+        CHECK_EQ(f.counters().notes_lost, 1u);
+        std::vector<Feed::Note> notes;
+        Notes(f, &notes);
+        CHECK_EQ(notes.size(), static_cast<std::size_t>(dlp_real::kFeedNotes));
+        CHECK(!notes.empty() && notes[0].cause == Cause::Game && notes[0].event == Feed::Event::Refuse);
+        for (std::size_t i = 0; i < notes.size(); ++i) {
+            CHECK_EQ(notes[i].node, static_cast<u8>(2 + i % 7));  // (each refusal with its client's node)
+        }
+        // what a feed with nothing published offers
+        CHECK(f.Offers(kLuigiLow, 1000) == Cause::NoSource);
+        f.Publish(ChildSource(kLuigiGame, kCiaAt, 1000, kLuigiLow));
+        CHECK(f.Offers(kLuigiLow, 1000) == Cause::None);
+        CHECK(f.Offers(kLuigiLow + 1, 1000) == Cause::Child);
+        CHECK(f.Offers(kLuigiLow, 1001) == Cause::Size);
+        CHECK(f.Offers(kLuigiLow, 0) == Cause::Size);
+        Feed g;
+        g.Publish(ChildSource(kKirbyTdGame, kCiaAt, 1000, kLuigiLow));
+        CHECK(g.Offers(kLuigiLow, 1000) == Cause::Game);
+        Feed z;
+        z.Publish(ChildSource(kLuigiGame, kCiaAt, 0, kLuigiLow));
+        CHECK(z.Offers(kLuigiLow, 0) == Cause::Size);  // (no transfer: nothing to send, even to a client that counts none)
+        Feed none;
+        CHECK(!none.Begin(2, kGuestMac, 0));  // (nothing published: nothing begins)
+        CHECK_EQ(none.phase(), Feed::kIdle);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// T2..T8: Luigi's host with the feed, in front of Azahar's client that asks for the child.
+
+/// What the plugin gives a host that sends its child: the child (synthetic) in an image of the RomFS, the source published, the title for the
+/// announcement. The plugin's thread is a FeedServer of the test.
+struct Sender {
+    Sender(u32 transfer_size, u32 seed, bool publish = true)
+        : child(SyntheticChild(transfer_size + 0x2020u, seed)), file(child, kCiaAt), title(ChildTitle(kLuigiLow, transfer_size)), transfer(transfer_size) {
+        if (publish) {
+            feed.Publish(ChildSource(kLuigiGame, kCiaAt, transfer, kLuigiLow));
+        }
+    }
+    std::vector<u8> child;
+    FakeChildFile file;
+    Feed feed;
+    std::unique_ptr<dlp_real::TitleBlock> title;
+    u32 transfer;
+};
+
+/// An Azahar reads the host's announcement (its probe keeps the title), joins; the game accepts it (Luigi's Mansion: by hand).
+static void JoinOne(RHost& h, AzaharDlpClient& m, u8 node, u32 transfer) {
+    u32 max_total = 0;
+    const AzaharDlpClient::Probe pr = ProbeOf(h, m, &max_total);
+    CHECK(pr.all);
+    CHECK_EQ(pr.transfer_size, transfer);  // (what the client counts its fragments from)
+    bool joined = false;
+    Pumping(h, [&] { joined = m.StartSession(h.mac()); });
+    CHECK(joined);
+    CHECK(PumpUntil(h, 4000, [&] { return h.net.PeerState(node) == RealDlpNet::kAuthed; }));
+    CHECK_EQ(h.lobby.ServerAcceptClient(node), 0u);
+}
+
+/// The lobby from 8 to 9 with the first passphrase; every client in `ms` has it.
+static void PassTo9(RHost& h, std::initializer_list<AzaharDlpClient*> ms) {
+    CHECK(PumpUntil(h, 3000, [&] { return h.lobby.server_state() == kSrvPassphrase; }));
+    u8 pass[9];
+    Pass(1, pass);
+    CHECK_EQ(h.lobby.ServerSendPassphrase(pass), 0u);
+    CHECK(PumpUntil(h, 4000, [&] { return h.lobby.server_state() == kSrvComplete; }));
+    for (AzaharDlpClient* m : ms) {
+        CHECK(PumpUntil(h, 2000, [&] { return m->state() == AzaharDlpClient::kComplete; }));
+        CHECK(m->passphrase() == std::vector<u8>(pass, pass + 9));
+    }
+}
+
+/// The fragments the host put on the wire, in the order sent: (destination, fragment number) and whether each is what it must be - the
+/// child's bytes at its place, the length of its place (the last one short), its index inside its block.
+struct WireFragments {
+    std::vector<std::pair<u16, u32>> sent;
+    bool shaped = true;
+    u32 a3_after_data = 0, probes = 0, labels_low = 0;
+};
+static WireFragments FragmentsOn(Wire& wire, const std::vector<u8>& child, u32 transfer) {
+    WireFragments out;
+    bool data = false;
+    for (const Wire::Sent& s : wire.All()) {
+        if (s.channel != RealDlpNet::kChannelDialogue || s.p.size() < dlp_real::kHeaderBytes) {
+            continue;
+        }
+        if (s.p[0] == 3) {
+            out.a3_after_data += data ? 1u : 0u;
+        } else if (s.p[0] == 5) {
+            ++out.probes;
+            out.labels_low += data && s.p[0x0D] < dlp_real::kFirstLabel ? 1u : 0u;
+        }
+        if (s.p[0] != 4) {
+            continue;
+        }
+        data = true;
+        if (s.p.size() < dlp_real::kDataHeaderBytes) {
+            out.shaped = false;
+            continue;
+        }
+        const u32 block = LoadBE32(&s.p[0x14]);
+        const u32 idx = LoadBE16(&s.p[0x18]), n = LoadBE16(&s.p[0x1A]);
+        const u32 f = block * dlp_real::kBlockFragments + idx;
+        out.sent.push_back({s.dest, f});
+        const bool shaped = idx < dlp_real::kBlockFragments && n == dlp_real::FragmentLength(f, transfer) && n != 0 &&
+                            s.p.size() == dlp_real::kDataHeaderBytes + n && static_cast<u64>(f) * 1440u + n <= child.size() &&
+                            std::memcmp(s.p.data() + dlp_real::kDataHeaderBytes, child.data() + static_cast<std::size_t>(f) * 1440u, n) == 0;
+        out.shaped = out.shaped && shaped;
+    }
+    return out;
+}
+
+/// T2: one Azahar asks for a child of `transfer` bytes; its answers `rtt` ms away.
+static void T2_SendOne(u32 transfer, u32 rtt) {
+    const u32 total = dlp_real::FragmentsFor(transfer);
+    std::printf("T2: Luigi's host sends its child to an Azahar that asks for it: %u bytes, %u fragments, answers %u ms away\n", transfer, total, rtt);
+    Sender s(transfer, transfer ^ (rtt << 8));
+    g_rules.Reset();
+    MockRoom room;
+    RHost h(room, 1, "Host");
+    h.net.SetTitleBlock(s.title.get());
+    h.net.SetChildFeed(&s.feed);
+    AzaharDlpClient m(room, 2, "Azahar");
+    m.want_content = true;
+    m.rtt_ms = rtt;
+    Wire wire(h.con);
+    FeedServer server(s.feed, s.file.file());
+    Ticker ticker({&h.e(), &m.e()});
+    OpenLuigi(h);
+    JoinOne(h, m, 2, transfer);
+    CHECK_EQ(h.lobby.ServerStartDistribution(), 0u);
+    const u64 t_sd = platform::NowMs();
+    // while it downloads: the lobby in 6, the client listed as starting (6), the adapter says it sends to it
+    bool held = true, seen_sending = false;
+    const bool installed = PumpUntil(h, 20000 + total * 6, [&] {
+        if (!m.installed()) {
+            held = held && h.lobby.server_state() == kSrvDistributing && h.ClientExt(2) == kPeerStarting;
+            seen_sending = seen_sending || (h.net.Downloading() == 0x01 && h.net.PeerState(2) == RealDlpNet::kSending);
+        }
+        return m.installed();
+    });
+    const u32 took = static_cast<u32>(platform::NowMs() - t_sd);
+    CHECK(installed);
+    CHECK(held);
+    CHECK(seen_sending);
+    // then START_ACK (the client 7), 8, the passphrase, 9
+    CHECK(PumpUntil(h, 3000, [&] { return h.lobby.server_state() == kSrvPassphrase; }));
+    CHECK_EQ(h.ClientExt(2), static_cast<u32>(kPeerDistributed));
+    CHECK_EQ(h.net.Downloading(), 0u);
+    PassTo9(h, {&m});
+    // the CIA the client installed is the child's first transfer_size bytes, byte for byte
+    const std::vector<u8> got = m.cia();
+    CHECK_EQ(got.size(), static_cast<std::size_t>(transfer));
+    CHECK(got.size() == transfer && std::equal(got.begin(), got.end(), s.child.begin()));
+    CHECK(m.install_ok());
+    CHECK(!m.install_mismatch);
+    CHECK(!m.no_title_info);
+    CHECK_EQ(m.frags_duplicate.load() + m.frags_extra.load() + m.frags_broadcast.load() + m.frags_bad_size.load() + m.frags_block_mismatch.load(), 0u);
+    CHECK_EQ(m.dist_restarts.load(), 0u);
+    const AzaharDlpClient::LastAck ack = m.last_ack();
+    CHECK(ack.taken && ack.finished && !ack.needs && ack.label >= dlp_real::kFirstLabel);
+    // the wire: every fragment once, in order, to the client only, each the child's bytes at its place
+    const WireFragments w = FragmentsOn(wire, s.child, transfer);
+    bool in_order = w.sent.size() == total;
+    for (u32 i = 0; i < w.sent.size(); ++i) {
+        in_order = in_order && w.sent[i].first == 2 && w.sent[i].second == i;
+    }
+    CHECK_EQ(static_cast<u32>(w.sent.size()), total);
+    CHECK(in_order);
+    CHECK(w.shaped);
+    CHECK_EQ(w.a3_after_data, 0u);  // (no StartDistribution after the first fragment: the client's counts would start again)
+    CHECK_EQ(w.labels_low, 0u);
+    // the feed and the plugin's side
+    const Feed::Counters c = s.feed.counters();
+    CHECK_EQ(c.fragments, total);
+    CHECK(c.in_flight_max <= dlp_real::kSendWindow);
+    if (rtt >= 100 && total > 4 * dlp_real::kSendWindow) {
+        CHECK_EQ(c.in_flight_max, dlp_real::kSendWindow);  // (the window holds the sender: it never runs ahead of the answers)
+    }
+    CHECK_EQ(s.file.furthest.load(), kCiaAt + transfer);  // nothing read past transfer_size
+    CHECK_EQ(s.file.source_transfer.load(), transfer);
+    CHECK_EQ(s.file.opens.load(), 1);
+    CHECK(WaitMs(1000, [&] { return s.feed.phase() == Feed::kIdle; }));
+    CHECK(s.file.Balanced());
+    std::vector<Feed::Note> notes;
+    CHECK_EQ(Notes(s.feed, &notes), std::string("Start End"));
+    CHECK(notes.size() == 2 && notes[0].mac == m.mac() && notes[0].total == total && notes[1].fragments == total);
+    CHECK(notes.size() == 2 && notes[0].node == 2 && notes[1].node == 2);  // (the client's node: JoinOne's)
+    CHECK_EQ(s.feed.taken(), total);
+    // the adapter: nobody ejected for the content, no H3 guest
+    CHECK_EQ(h.net.counters().content, 0u);
+    CHECK_EQ(h.net.counters().bad, 0u);
+    Mac guest = {};
+    CHECK(!h.net.TakeContentGuest(&guest));
+    std::printf("   installed after %u ms: %u fragments, %u probes on the wire (%u asked again), at most %u in flight\n", took, total, w.probes,
+                c.asked_again, c.in_flight_max);
+    m.StopSession();
+    CHECK_EQ(m.radio_overwritten.load(), 0u);
+    CheckModel(m);
+    CHECK_RULES();
+}
+
+static void T2_Sends() {
+    for (u32 transfer : {1000u, 180u * 1440u + 224u, 182u * 1440u, 182u * 1440u + 1u, 364u * 1440u, 364u * 1440u + 700u, 5u * 1024u * 1024u, 32401664u}) {
+        T2_SendOne(transfer, 0);
+    }
+    T2_SendOne(364u * 1440u + 700u, 100);  // 365 fragments, the answers 100 ms away: the window holds the sender
+}
+
+/// T4: two Azahar ask: one at a time, the second after the first's last answer.
+static void T4_Queue() {
+    std::printf("T4: two Azahar ask for the child: one at a time\n");
+    const u32 transfer = 500u * 1440u - 77u, total = dlp_real::FragmentsFor(transfer);
+    Sender s(transfer, 44);
+    g_rules.Reset();
+    MockRoom room;
+    RHost h(room, 1, "Host");
+    h.net.SetTitleBlock(s.title.get());
+    h.net.SetChildFeed(&s.feed);
+    AzaharDlpClient a(room, 2, "AzaharA"), b(room, 3, "AzaharB");
+    a.want_content = true;
+    b.want_content = true;
+    Wire wire(h.con);
+    FeedServer server(s.feed, s.file.file());
+    Ticker ticker({&h.e(), &a.e(), &b.e()});
+    OpenLuigi(h, 2);
+    JoinOne(h, a, 2, transfer);
+    JoinOne(h, b, 3, transfer);
+    CHECK_EQ(h.lobby.ServerStartDistribution(), 0u);
+    bool one_at_a_time = true, both_lined = false, held = true;
+    CHECK(PumpUntil(h, 30000, [&] {
+        one_at_a_time = one_at_a_time && !(h.net.PeerState(2) == RealDlpNet::kSending && h.net.PeerState(3) == RealDlpNet::kSending);
+        both_lined = both_lined || h.net.Downloading() == 0x03;
+        if (!(a.installed() && b.installed())) {
+            held = held && h.lobby.server_state() == kSrvDistributing;
+        }
+        return a.installed() && b.installed();
+    }));
+    CHECK(one_at_a_time);
+    CHECK(both_lined);
+    CHECK(held);
+    PassTo9(h, {&a, &b});
+    for (AzaharDlpClient* m : {&a, &b}) {
+        const std::vector<u8> got = m->cia();
+        CHECK(got.size() == transfer && std::equal(got.begin(), got.end(), s.child.begin()));
+        CHECK_EQ(m->frags_duplicate.load() + m->frags_extra.load() + m->frags_broadcast.load() + m->frags_block_mismatch.load(), 0u);
+    }
+    std::vector<Feed::Note> notes;
+    CHECK_EQ(Notes(s.feed, &notes), std::string("Start End Start End"));
+    CHECK(notes.size() == 4 && notes[0].mac == notes[1].mac && notes[2].mac == notes[3].mac && notes[0].mac != notes[2].mac);
+    CHECK(notes.size() == 4 && (notes[0].mac == a.mac() || notes[0].mac == b.mac()) && (notes[2].mac == a.mac() || notes[2].mac == b.mac()));
+    // the wire: all of the first's fragments, then all of the second's
+    const WireFragments w = FragmentsOn(wire, s.child, transfer);
+    CHECK_EQ(static_cast<u32>(w.sent.size()), 2 * total);
+    u32 switches = 0;
+    for (std::size_t i = 1; i < w.sent.size(); ++i) {
+        switches += w.sent[i].first != w.sent[i - 1].first ? 1u : 0u;
+    }
+    CHECK_EQ(switches, 1u);
+    CHECK(w.shaped);
+    CHECK_EQ(s.feed.counters().fragments, 2 * total);
+    CHECK_EQ(s.feed.counters().begun, 2u);
+    CHECK_EQ(s.file.opens.load(), 2);
+    CHECK(WaitMs(1000, [&] { return s.feed.phase() == Feed::kIdle; }));
+    CHECK(s.file.Balanced());
+    CHECK_EQ(h.net.counters().content, 0u);
+    a.StopSession();
+    b.StopSession();
+    CheckModel(a);
+    CheckModel(b);
+    CHECK_RULES();
+}
+
+/// T4b (the review of 2026-12-08, F1): three Azahar ask. While the first (a, node 2) downloads, c (node 4) gets in line and then b (node 3): the
+/// line is oldest first - the stamp of the A4 that put a client in it, never its node - so c is sent the child before b. (With two Azahar the
+/// order of the line cannot be told from that of the nodes: the first one that asks starts at once.) b and c keep their A4 until the loop lets
+/// them go, c first and then b; the adapter resends the A3 every 400 ms meanwhile.
+static void T4b_LineOfThree() {
+    std::printf("T4b: three Azahar, two in line while the first downloads, node 4 before node 3: the oldest in line first\n");
+    const u32 transfer = 1200u * 1440u - 77u;
+    Sender s(transfer, 45);
+    g_rules.Reset();
+    MockRoom room;
+    RHost h(room, 1, "Host");
+    h.net.SetTitleBlock(s.title.get());
+    h.net.SetChildFeed(&s.feed);
+    AzaharDlpClient a(room, 2, "AzaharA"), b(room, 3, "AzaharB"), c(room, 4, "AzaharC");
+    a.want_content = true;
+    b.want_content = true;
+    c.want_content = true;
+    Wire wire(h.con);
+    FeedServer server(s.feed, s.file.file());
+    Ticker ticker({&h.e(), &a.e(), &b.e(), &c.e()});
+    OpenLuigi(h, 3);
+    JoinOne(h, a, 2, transfer);
+    JoinOne(h, b, 3, transfer);
+    JoinOne(h, c, 4, transfer);
+    b.answer_dist = false;
+    c.answer_dist = false;
+    CHECK_EQ(h.lobby.ServerStartDistribution(), 0u);
+    const u64 t0 = platform::NowMs();
+    u64 t_c = 0, t_b = 0;
+    bool c_let = false, b_let = false, both_waiting = false;
+    CHECK(PumpUntil(h, 60000, [&] {
+        const u8 sa = h.net.PeerState(2), sb = h.net.PeerState(3), sc = h.net.PeerState(4);
+        if (!c_let && sa == RealDlpNet::kSending) {
+            c.answer_dist = true;
+            c_let = true;
+        }
+        if (c_let && !b_let && sc == RealDlpNet::kSendWait) {
+            t_c = platform::NowMs() - t0;
+            b.answer_dist = true;
+            b_let = true;
+        }
+        if (b_let && t_b == 0 && sb == RealDlpNet::kSendWait) {
+            t_b = platform::NowMs() - t0;
+        }
+        both_waiting = both_waiting || (sa == RealDlpNet::kSending && sb == RealDlpNet::kSendWait && sc == RealDlpNet::kSendWait);
+        return a.installed() && b.installed() && c.installed();
+    }));
+    std::printf("   c in line at %llu ms, b at %llu ms; both waiting while a downloads: %s\n", static_cast<unsigned long long>(t_c),
+                static_cast<unsigned long long>(t_b), both_waiting ? "yes" : "no");
+    CHECK(both_waiting);  // (b and c in line together while a downloads: the line had to choose)
+    PassTo9(h, {&a, &b, &c});
+    for (AzaharDlpClient* m : {&a, &b, &c}) {
+        const std::vector<u8> got = m->cia();
+        CHECK(got.size() == transfer && std::equal(got.begin(), got.end(), s.child.begin()));
+        CHECK_EQ(m->frags_duplicate.load() + m->frags_extra.load() + m->frags_broadcast.load() + m->frags_block_mismatch.load(), 0u);
+    }
+    std::vector<Feed::Note> notes;
+    CHECK_EQ(Notes(s.feed, &notes), std::string("Start End Start End Start End"));
+    std::string order;
+    for (std::size_t i = 0; i < notes.size(); i += 2) {
+        order += notes[i].mac == a.mac() ? "a" : notes[i].mac == b.mac() ? "b" : notes[i].mac == c.mac() ? "c" : "?";
+    }
+    std::printf("   the order of the sends: %s (the oldest in line first: acb)\n", order.c_str());
+    CHECK_EQ(order, std::string("acb"));
+    // the wire: all of a's fragments, then all of c's, then all of b's
+    const WireFragments w = FragmentsOn(wire, s.child, transfer);
+    std::string dests;
+    for (std::size_t i = 0; i < w.sent.size(); ++i) {
+        if (i == 0 || w.sent[i].first != w.sent[i - 1].first) {
+            dests += static_cast<char>('0' + w.sent[i].first);
+        }
+    }
+    CHECK_EQ(dests, std::string("243"));
+    CHECK(w.shaped);
+    CHECK(WaitMs(1000, [&] { return s.feed.phase() == Feed::kIdle; }));
+    CHECK(s.file.Balanced());
+    a.StopSession();
+    b.StopSession();
+    c.StopSession();
+    CheckModel(a);
+    CheckModel(b);
+    CheckModel(c);
+    CHECK_RULES();
+}
+
+/// T5: what goes wrong while it sends.
+struct T5Case {
+    const char* what;
+    int lose_frag;          // a fragment lost on its way to the client
+    bool lose_block_answer; // the client's answer to the probe that closes the first block, once
+    u32 hold_final_ms;      // the client's answers to the last probe lost for this long (an installation)
+    int fail_read_at;       // the plugin's read (from 0) that fails, and every one after it
+    int mid;                // 1: the client leaves at 100 fragments; 2: the game ends the lobby there; 3: the game disconnects it there
+    Cause stop;             // None: the child installed
+};
+
+static void T5_One(const T5Case& k) {
+    std::printf("T5: %s\n", k.what);
+    const u32 transfer = 400u * 1440u - 300u, total = dlp_real::FragmentsFor(transfer);
+    Sender s(transfer, 55);
+    s.file.fail_read_at = k.fail_read_at;
+    g_rules.Reset();
+    MockRoom room;
+    RHost h(room, 1, "Host");
+    h.net.SetTitleBlock(s.title.get());
+    h.net.SetChildFeed(&s.feed);
+    AzaharDlpClient m(room, 2, "Azahar");
+    m.want_content = true;
+    std::atomic<bool> lost_frag{false}, lost_answer{false};
+    std::atomic<u64> first_final{0};
+    std::atomic<u32> finals_dropped{0};
+    m.con.drop = [&](const WifiPacket& p) {
+        Wire::Sent x;
+        if (k.lose_frag < 0 || lost_frag || !Wire::Decode(p, &x) || x.channel != 2 || x.p.size() < dlp_real::kDataHeaderBytes || x.p[0] != 4) {
+            return false;
+        }
+        const u32 f = LoadBE32(&x.p[0x14]) * dlp_real::kBlockFragments + LoadBE16(&x.p[0x18]);
+        if (f != static_cast<u32>(k.lose_frag)) {
+            return false;
+        }
+        lost_frag = true;
+        return true;
+    };
+    h.con.drop = [&](const WifiPacket& p) {
+        Wire::Sent x;
+        if (!Wire::Decode(p, &x) || x.channel != 2 || x.p.size() != dlp_real::kFinishAckBytes || x.p[0] != 5) {
+            return false;
+        }
+        const bool finished = x.p[0x14] != 0, needs = x.p[0x15] != 0;
+        if (k.lose_block_answer && !lost_answer && finished && needs && LoadBE32(&x.p[0x16]) == 1) {
+            lost_answer = true;
+            return true;
+        }
+        if (k.hold_final_ms != 0 && !needs) {
+            const u64 now = platform::NowMs();
+            u64 first = first_final.load();
+            if (first == 0) {
+                first_final = now;
+                first = now;
+            }
+            if (now - first < k.hold_final_ms) {
+                ++finals_dropped;
+                return true;
+            }
+        }
+        return false;
+    };
+    Wire wire(h.con);
+    FeedServer server(s.feed, s.file.file());
+    Ticker ticker({&h.e(), &m.e()});
+    OpenLuigi(h);
+    JoinOne(h, m, 2, transfer);
+    CHECK_EQ(h.lobby.ServerStartDistribution(), 0u);
+    bool acted = false;
+    const bool ended = PumpUntil(h, 30000, [&] {
+        if (k.mid != 0 && !acted && m.units() >= 100) {
+            acted = true;
+            if (k.mid == 1) {
+                m.StopSession();  // (its session ends: Unbind, Disconnect - the node goes)
+            } else if (k.mid == 3) {
+                CHECK_EQ(h.lobby.ServerDisconnectClient(2), 0u);  // (the game ejects it: the lobby's Kick)
+            } else {
+                CHECK_EQ(h.lobby.ServerFinalize(), 0u);
+            }
+        }
+        return k.stop == Cause::None ? m.installed() && h.lobby.server_state() == kSrvPassphrase : s.feed.counters().stopped != 0;
+    });
+    CHECK(ended);
+    const WireFragments w = FragmentsOn(wire, s.child, transfer);
+    CHECK(w.shaped);
+    std::vector<Feed::Note> notes;
+    if (k.stop == Cause::None) {
+        const std::vector<u8> got = m.cia();
+        CHECK(got.size() == transfer && std::equal(got.begin(), got.end(), s.child.begin()));
+        CHECK_EQ(static_cast<u32>(w.sent.size()), total);  // (no fragment sent again)
+        CHECK_EQ(m.frags_duplicate.load(), 0u);
+        CHECK(s.feed.counters().asked_again >= (k.hold_final_ms != 0 ? 2u : 1u));
+        CHECK(k.lose_block_answer ? lost_answer.load() : finals_dropped.load() >= 2u);
+        PassTo9(h, {&m});
+        CHECK_EQ(Notes(s.feed, &notes), std::string("Start End"));
+        std::printf("   installed; %u probes asked again\n", s.feed.counters().asked_again);
+    } else {
+        CHECK(!m.installed());
+        CHECK_EQ(Notes(s.feed, &notes), std::string("Start Stop"));
+        CHECK(notes.size() == 2 && notes[1].cause == k.stop && notes[1].mac == m.mac());
+        u32 past_block = 0;
+        for (const auto& f : w.sent) {
+            past_block += f.second >= dlp_real::kBlockFragments ? 1u : 0u;
+        }
+        if (k.stop == Cause::Lost) {
+            CHECK_EQ(past_block, 0u);  // (seen at the block's end: nothing of the next block went)
+            CHECK_EQ(m.units(), dlp_real::kBlockFragments - 1);
+        }
+        if (k.stop == Cause::Read) {
+            CHECK(w.sent.size() <= static_cast<std::size_t>(k.fail_read_at) * dlp_real::kFeedHalfFragments);
+        }
+        if (k.stop == Cause::Lost || k.stop == Cause::Read || k.stop == Cause::Kicked) {
+            CHECK(PumpUntil(h, 2000, [&] { return m.e().status() != NetworkStatus::ConnectedAsClient; }));  // (ejected)
+        }
+        CHECK_EQ(h.net.counters().content, 0u);  // (stopped, not refused: not the content's ejection)
+        Mac guest = {};
+        CHECK(!h.net.TakeContentGuest(&guest));
+        if (k.mid != 2) {
+            PassTo9(h, {});  // (the lobby goes on without it)
+        }
+        std::printf("   stopped (%u fragments sent, the client has %u)\n", static_cast<u32>(w.sent.size()), m.units());
+    }
+    CHECK_EQ(h.net.Downloading(), 0u);
+    CHECK(WaitMs(1000, [&] { return s.feed.phase() == Feed::kIdle; }));
+    CHECK(s.file.Balanced());
+    m.StopSession();
+    CheckModel(m);
+    CHECK_RULES();
+}
+
+static void T5_Faults() {
+    static const T5Case kCases[] = {
+        {"a fragment lost on the way (100): seen at the block's end, stopped", 100, false, 0, -1, 0, Cause::Lost},
+        {"the answer to the block's probe lost: asked again, nothing sent twice", -1, true, 0, -1, 0, Cause::None},
+        {"the plugin's read fails half way: stopped", -1, false, 0, 10, 0, Cause::Read},
+        {"the client leaves half way", -1, false, 0, -1, 1, Cause::Gone},
+        {"the game disconnects it half way (the lobby's Kick)", -1, false, 0, -1, 3, Cause::Kicked},
+        {"the lobby closed half way: the feed given back", -1, false, 0, -1, 2, Cause::Closed},
+        {"the last answer 5 s late (an installation): asked again, no stop", -1, false, 5000, -1, 0, Cause::None},
+    };
+    for (const T5Case& k : kCases) {
+        T5_One(k);
+    }
+}
+
+/// T6 and T8: the conditions of the send fail - today's ejection (its count, its H3 guest), and a note of why if there is a feed.
+static void Refused(const char* what, int kind, Cause want) {
+    std::printf("T8: %s: today's ejection\n", what);
+    const u32 transfer = 50u * 1440u - 3u;
+    Sender s(transfer, 80 + kind, kind == 0 || kind == 9);  // (kind 1: nothing published; 2..8 publish their own below)
+    if (kind == 2) {
+        s.feed.Publish(ChildSource(kKirbyTdGame, kCiaAt, transfer, kLuigiLow));
+    } else if (kind == 3) {
+        s.feed.Publish(ChildSource(kLuigiGame, kCiaAt, transfer, kLuigiLow ^ 0x100u));
+    } else if (kind == 4) {
+        s.feed.Publish(ChildSource(kLuigiGame, kCiaAt, transfer + 1u, kLuigiLow));
+    } else if (kind >= 5 && kind <= 8) {
+        s.feed.Publish(ChildSource(kLuigiGame, kCiaAt, transfer, kLuigiLow));
+    }
+    s.file.fail_open = kind == 5;
+    s.file.fail_alloc = kind == 6;
+    s.file.size_cut = kind == 7 ? 0x2021u : 0u;  // (the image one byte shorter than cia_at + transfer_size)
+    g_rules.Reset();
+    MockRoom room;
+    RHost h(room, 1, "Host");
+    if (kind != 9) {
+        h.net.SetTitleBlock(s.title.get());  // (T6, kind 9: after the probe)
+    }
+    if (kind != 0) {
+        h.net.SetChildFeed(&s.feed);
+    }
+    AzaharDlpClient m(room, 2, "Azahar");
+    m.want_content = true;
+    FeedServer server(s.feed, s.file.file());
+    server.Hold(kind == 8);  // (the plugin's thread never serves: the open never comes)
+    Ticker ticker({&h.e(), &m.e()});
+    OpenLuigi(h);
+    if (kind == 9) {
+        u32 max_total = 0;
+        const AzaharDlpClient::Probe pr = ProbeOf(h, m, &max_total);
+        CHECK(pr.all);
+        CHECK_EQ(pr.transfer_size, 0u);  // (a group without the title: zeros)
+        h.net.SetTitleBlock(s.title.get());  // (the plugin's thread read it after that group went)
+        bool joined = false;
+        Pumping(h, [&] { joined = m.StartSession(h.mac()); });
+        CHECK(joined);
+        CHECK(PumpUntil(h, 4000, [&] { return h.net.PeerState(2) == RealDlpNet::kAuthed; }));
+        CHECK_EQ(h.lobby.ServerAcceptClient(2), 0u);
+    } else {
+        JoinOne(h, m, 2, transfer);
+    }
+    CHECK_EQ(h.lobby.ServerStartDistribution(), 0u);
+    const u64 t_sd = platform::NowMs();
+    CHECK(PumpUntil(h, 9000, [&] { return h.lobby.server_state() == kSrvPassphrase; }));
+    const u32 to8 = static_cast<u32>(platform::NowMs() - t_sd);
+    CHECK_EQ(h.net.counters().content, 1u);
+    Mac guest = {};
+    CHECK(h.net.TakeContentGuest(&guest));
+    CHECK(guest == m.mac());
+    CHECK(!h.net.TakeContentGuest(&guest));
+    CHECK(PumpUntil(h, 2000, [&] { return m.e().status() != NetworkStatus::ConnectedAsClient; }));  // (ejected)
+    CHECK_EQ(m.received(4, 1), 0u);  // not one fragment
+    CHECK(!m.installed());
+    CHECK_EQ(h.Total(), 0u);
+    std::vector<Feed::Note> notes;
+    const std::string said = Notes(s.feed, &notes);
+    if (kind == 0) {
+        CHECK_EQ(said, std::string(""));
+        CHECK_EQ(s.file.open_calls.load(), 0);
+    } else {
+        CHECK_EQ(said, std::string("Refuse"));
+        CHECK(notes.size() == 1 && notes[0].cause == want && notes[0].mac == m.mac());
+        CHECK(notes.size() == 1 && notes[0].node == 2);  // (the refused client's node, for the log: JoinOne's)
+        CHECK_EQ(s.file.open_calls.load(), kind >= 5 && kind <= 7 ? 1 : 0);
+        if (kind == 8) {
+            CHECK(to8 >= dlp_real::kFeedOpenMs);
+        }
+    }
+    server.Hold(false);
+    CHECK(WaitMs(1000, [&] { return s.feed.phase() == Feed::kIdle; }));
+    CHECK(s.file.Balanced());
+    CHECK_EQ(h.net.Downloading(), 0u);
+    PassTo9(h, {});
+    std::printf("   state 8 %u ms after StartDistribution\n", to8);
+    m.StopSession();
+    CheckModel(m);
+    CHECK_RULES();
+}
+
+static void T6_Untitled() {
+    std::printf("T6: a group of the announcement went out without the title\n");
+    Refused("the title given after the client's probe", 9, Cause::Untitled);
+}
+
+static void T8_Fallbacks() {
+    Refused("no feed", 0, Cause::None);
+    Refused("nothing published", 1, Cause::NoSource);
+    Refused("a game that does not send (the dialect's)", 2, Cause::Game);
+    Refused("another child", 3, Cause::Child);
+    Refused("another size", 4, Cause::Size);
+    Refused("the plugin cannot open the file", 5, Cause::Open);
+    Refused("no memory for the ring", 6, Cause::Memory);
+    Refused("a file shorter than the child", 7, Cause::Short);
+    Refused("an open that never comes", 8, Cause::Open);
+}
+
+/// T10 (the review of 2026-12-08, R1): HOME on an Old 3DS host in the middle of a send. At SWAP_ENTER the gate of the plugin's threads closes
+/// (azl/swap_gate.hpp) and the network thread stops in front of its next socket call: a frame the Pump puts in the room client's queue after that
+/// waits there the whole HOME, and the queue throws it away as stale at the resume (it keeps an expendable frame 1 s: azl/tx_queue.hpp). The
+/// client would miss it, and the send would end Lost at the block's end. So once the gate is closed the adapter puts no new fragment and no new
+/// probe on the way. Here the gate closes in the middle of a Pump, as another thread closes it: right as the 104th fragment goes on the wire,
+/// one after which a probe is due - neither that probe nor the next fragment goes; then the Pump goes on running for 2.5 s (the PC's room passes
+/// no gate) and nothing new goes either. Once the gate opens the send goes on where it was: the child installed whole, nothing sent twice. (On a
+/// New 3DS the gate is never on: T2.)
+static void T10_HomeOnOld() {
+    std::printf("T10: HOME on an Old 3DS host in the middle of a send: nothing new once the gate is closed, then the send goes on\n");
+    const u32 transfer = 400u * 1440u - 300u, total = dlp_real::FragmentsFor(transfer);
+    constexpr u32 kAt = 13 * dlp_real::kProbeEvery;  // (the gate closes as the 104th fragment goes: a probe is due after it)
+    static_assert(kAt < dlp_real::kBlockFragments && kAt % dlp_real::kProbeEvery == 0, "a fragment of the first block after which a probe is due");
+    Feed::Counters at_close = {};  // (what the feed and the adapter had counted as the gate closed: before the hook's owner, which outlives it)
+    u32 finishes_at_close = 0;
+    std::atomic<bool> closed_now{false};
+    Sender s(transfer, 66);
+    g_rules.Reset();
+    MockRoom room;
+    RHost h(room, 1, "Host");
+    h.net.SetTitleBlock(s.title.get());
+    h.net.SetChildFeed(&s.feed);
+    AzaharDlpClient m(room, 2, "Azahar");
+    m.want_content = true;
+    Wire wire(h.con);
+    // SWAP_ENTER right as fragment kAt - 1 goes on the wire: on the network thread, inside the Pump (SendDialogue), before the feed counts it and
+    // before the probe after it - the moment another thread may close the gate at
+    const std::function<void(const WifiPacket&)> to_wire = h.con.sniff;
+    h.con.sniff = [&s, &h, &at_close, &finishes_at_close, &closed_now, to_wire](const WifiPacket& w) {
+        to_wire(w);
+        Wire::Sent f;
+        if (!closed_now.load() && Wire::Decode(w, &f) && f.channel == RealDlpNet::kChannelDialogue && f.p.size() >= dlp_real::kDataHeaderBytes &&
+            f.p[0] == 4 && LoadBE32(&f.p[0x14]) * dlp_real::kBlockFragments + LoadBE16(&f.p[0x18]) + 1 == kAt) {
+            at_close = s.feed.counters();
+            finishes_at_close = h.net.counters().finish;
+            __atomic_store_n(&g_swap_gate.closed, 1u, __ATOMIC_SEQ_CST);  // SWAP_ENTER
+            closed_now = true;
+        }
+    };
+    FeedServer server(s.feed, s.file.file());
+    Ticker ticker({&h.e(), &m.e()});
+    OpenLuigi(h);
+    JoinOne(h, m, 2, transfer);
+    // an Old 3DS: the gate is on (ctr/swap_gate.cpp, InitSwapGate). No thread of this test makes a socket call through it: the park is a guard.
+    g_swap_gate.park = [] { Sleep(1); };
+    g_swap_gate.on = 1;
+    CHECK_EQ(h.lobby.ServerStartDistribution(), 0u);
+    CHECK(PumpUntil(h, 20000, [&] { return closed_now.load(); }));
+    PumpUntil(h, 2500, [] { return false; });  // the HOME menu, longer than a probe waits for its answer (2 s); the Pump runs all along
+    const Feed::Counters home = s.feed.counters();
+    std::printf("   the gate closed as fragment %u went (%u counted, %u probes); after it, while closed: %u fragments, %u probes\n", kAt, at_close.fragments,
+                at_close.probes, home.fragments - at_close.fragments, home.probes - at_close.probes);
+    CHECK_EQ(at_close.fragments, kAt - 1);   // (the fragment on the wire as the gate closed, not counted yet)
+    CHECK_EQ(home.fragments, kAt);           // (it, and nothing after it ...)
+    CHECK_EQ(home.probes, at_close.probes);  // (... not the probe due after it, none asked again)
+    CHECK_EQ(static_cast<u32>(h.net.counters().finish), finishes_at_close);
+    CHECK_EQ(home.stopped, 0u);
+    CHECK(h.net.PeerState(2) == RealDlpNet::kSending);
+    __atomic_store_n(&g_swap_gate.closed, 0u, __ATOMIC_SEQ_CST);  // SWAP_EXIT
+    const bool installed = PumpUntil(h, 20000, [&] { return m.installed() && h.lobby.server_state() == kSrvPassphrase; });
+    g_swap_gate.on = 0;  // (a New 3DS again for what follows)
+    g_swap_gate.park = nullptr;
+    CHECK(installed);
+    PassTo9(h, {&m});
+    const std::vector<u8> got = m.cia();
+    CHECK(got.size() == transfer && std::equal(got.begin(), got.end(), s.child.begin()));
+    const WireFragments w = FragmentsOn(wire, s.child, transfer);
+    bool in_order = w.sent.size() == total;
+    for (u32 i = 0; i < w.sent.size(); ++i) {
+        in_order = in_order && w.sent[i].first == 2 && w.sent[i].second == i;
+    }
+    CHECK_EQ(static_cast<u32>(w.sent.size()), total);  // (nothing sent again after the resume)
+    CHECK(in_order);
+    CHECK(w.shaped);
+    CHECK_EQ(m.frags_duplicate.load(), 0u);
+    std::vector<Feed::Note> notes;
+    CHECK_EQ(Notes(s.feed, &notes), std::string("Start End"));
+    CHECK(WaitMs(1000, [&] { return s.feed.phase() == Feed::kIdle; }));
+    CHECK(s.file.Balanced());
+    std::printf("   installed after the resume; %u probes asked again\n", s.feed.counters().asked_again);
+    m.StopSession();
+    CheckModel(m);
+    CHECK_RULES();
+}
+
 int main() {
     std::printf("dlp_real_net_test: the host of the real Download Play in front of Azahar's client\n");
+    X1_ModelsAgree();
+    X2_ModelFaults();
     R1_Sequence(0, true);
     R1b_Announcement();
     for (u32 rtt : {100u, 300u, 500u}) {
@@ -1101,6 +2516,14 @@ int main() {
     R14b_FinalsBounded();
     Release_Paths();
     H5_Wait();
+    FEED_Alone();
+    T2_Sends();
+    T4_Queue();
+    T4b_LineOfThree();
+    T5_Faults();
+    T6_Untitled();
+    T8_Fallbacks();
+    T10_HomeOnOld();
     // (rig helpers this binary has no use for)
     (void)&Join;
     (void)&FindGroup;

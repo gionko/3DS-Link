@@ -706,6 +706,11 @@ public:
     azl::u8 awaited = 0;
     mutable int awaited_asks = 0;
     azl::u8 ChildrenAwaited() const override { ++awaited_asks; return awaited; }
+    /// 1.1.5 (C8): the clients a test says the adapter is sending their child to (bit s = node s + 2); 0 by default, as every network but the
+    /// adapter of the real Download Play while it sends. `downloading_asks` counts the lobby's questions (it asks in its state 6 only).
+    azl::u8 downloading = 0;
+    mutable int downloading_asks = 0;
+    azl::u8 Downloading() const override { ++downloading_asks; return downloading; }
 
     // knobs and counters of this console
     void FailSend(int n) { st().fail_send = n; }

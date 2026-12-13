@@ -4482,7 +4482,96 @@ static void TestChildrenAwaited() {
     }
 }
 
+/// 1.1.5 (C8; analysis/dlp-invio-figlio-2026-12-04/PROGETTO.md, step 7 and T3): a client the adapter is sending its child to (LobbyNet::Downloading,
+/// bit s = node s + 2) holds the lobby in its state 6 past kStartGraceMs - not thrown out, START resent, no state 8 and so no passphrase - and when
+/// the mask is 0 the grace starts again from there. The lobby asks it in its state 6 only.
+static void TestDownloading() {
+    std::printf("a client downloading its child holds the state 6 (1.1.5)\n");
+    {  // a client that never answers in the dialect (the adapter's Azahar while it downloads): held, then the grace counted from the end
+        Rig r(2);
+        Con& h = r[0];
+        OpenHost(h, 3);
+        CHECK(Enter(r, 1, 0));             // node 2: a console that has the game, it confirms START at once
+        r.air.Phantom(0, 3, 0x333, "Az");  // node 3: the Azahar its child is sent to
+        r.Run(60);
+        CHECK_EQ(NClients(h), 2u);
+        h.net.downloading = 0x02;  // node 3
+        r.Run(200);
+        CHECK_EQ(SSt(h), 2);
+        CHECK_EQ(h.net.downloading_asks, 0);  // (never asked before the state 6)
+        CHECK_EQ(h.lobby.ServerStartDistribution(), 0);
+        CHECK_EQ(h.lobby.ServerState(), 6);
+        r.Run(5000);  // far past the START grace
+        CHECK_EQ(SSt(h), 6);
+        CHECK_EQ(h.net.Kicked(3), 0);
+        CHECK_EQ(h.net.Kicked(2), 0);
+        CHECK(h.net.Sent(T_START, 3) >= 20);  // (resent every 200 ms: the adapter takes no notice while it sends)
+        u32 w = 0;
+        CHECK_EQ(h.lobby.ServerClientState(2, &w), 0);
+        CHECK_EQ(w >> 24, 7u);  // the console confirmed
+        CHECK_EQ(h.lobby.ServerClientState(3, &w), 0);
+        CHECK_EQ(w >> 24, 6u);  // the Azahar: still starting, still listed
+        CHECK_EQ(NClients(h), 2u);
+        CHECK_EQ(h.lobby.ServerSendPassphrase(kPass1), R_INVALID_STATE);  // no passphrase while a child travels
+        CHECK(h.net.downloading_asks > 0);
+        // the download ends (the mask 0): the grace counts from the last poll that saw it
+        h.lobby.Poll(true);
+        h.net.downloading = 0;
+        for (int ms = 1; ms < 1500; ++ms) {
+            r.air.Advance(1);
+            h.lobby.Poll(true);
+        }
+        CHECK_EQ(h.lobby.ServerState(), 6);
+        CHECK_EQ(h.net.Kicked(3), 0);
+        r.air.Advance(1);
+        h.lobby.Poll(true);
+        CHECK_EQ(h.lobby.ServerState(), 8);  // (this one never confirmed: thrown out at the grace, as any client)
+        CHECK_EQ(h.net.Kicked(3), 1);
+        const int asks = h.net.downloading_asks;
+        h.net.downloading = 0x02;
+        CHECK_EQ(h.lobby.ServerSendPassphrase(kPass1), 0);
+        CHECK(r.RunUntil([&] { return SSt(h) == 9; }, 3000));
+        CHECK_EQ(h.net.downloading_asks, asks);  // (not asked in 8 or 9)
+        CHECK_STR(PassOf(r[1]), kPass1Hex);
+    }
+    {  // a mixed lobby: two consoles that have the game and an Azahar that downloads, whose confirmation comes at the end of its download
+        Rig r(4);
+        Con& h = r[0];
+        OpenHost(h, 3);
+        CHECK(Enter(r, 1, 0));
+        CHECK(Enter(r, 2, 0));
+        CHECK(Enter(r, 3, 0));
+        r.Run(60);
+        CHECK_EQ(NClients(h), 3u);
+        CHECK_EQ(r[2].net.MyNode(), 3);
+        h.net.downloading = 0x02;  // node 3
+        r.air.Drop(T_START_ACK, 3, FakeAir::kAny, FakeAir::kForever);  // (the adapter owes its START_ACK until the child is installed)
+        CHECK_EQ(h.lobby.ServerStartDistribution(), 0);
+        r.Run(3000);
+        CHECK_EQ(SSt(h), 6);
+        CHECK_EQ(NClients(h), 3u);
+        CHECK_EQ(h.net.Kicked(3), 0);
+        u32 w = 0;
+        CHECK_EQ(h.lobby.ServerClientState(4, &w), 0);
+        CHECK_EQ(w >> 24, 7u);
+        CHECK_EQ(h.lobby.ServerClientState(3, &w), 0);
+        CHECK_EQ(w >> 24, 6u);
+        // installed: the START_ACK comes, everybody confirmed - 8 at once, the passphrase to all three
+        r.air.ClearRules();
+        h.net.downloading = 0;
+        CHECK(r.RunUntil([&] { return SSt(h) == 8; }, 600));
+        CHECK_EQ(NClients(h), 3u);
+        CHECK_EQ(h.net.Kicked(3), 0);
+        CHECK_EQ(h.lobby.ServerSendPassphrase(kPass1), 0);
+        CHECK(r.RunUntil([&] { return SSt(h) == 9; }, 3000));
+        CHECK_STR(PassOf(r[1]), kPass1Hex);
+        CHECK_STR(PassOf(r[2]), kPass1Hex);
+        CHECK_STR(PassOf(r[3]), kPass1Hex);
+    }
+}
+
 int main() {
+    TestDownloading();
     TestChildrenAwaited();
     TestCodec();
     TestSizes();

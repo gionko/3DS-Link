@@ -199,6 +199,7 @@ static void TestRoomBasics(const std::string& host, u16 port, const std::string&
     Player carol(host, port, "CarolTest", "3ds-carol");
     CHECK(carol.Join());
     std::atomic<int> got_by_alice{0}, got_by_carol{0};
+    std::atomic<bool> alice_armed{false}, carol_armed{false};
     alice.room.SetWifiCallback([&](const WifiPacket& p) {
         if (p.type == WifiPacket::Type::NodeMap && p.data.size() == 3) {
             ++got_by_alice;
@@ -209,6 +210,12 @@ static void TestRoomBasics(const std::string& host, u16 port, const std::string&
             ++got_by_carol;
         }
     });
+    // (a running network thread takes a new callback at the top of its next round: a frame that arrives inside the service call it is
+    //  already in goes to the old one - the engine's - and the count missed it, about one run in four. The tick callback is copied in
+    //  the same round as the frame callback, so a tick seen here means the next frames go to the counters.)
+    alice.room.SetTickCallback([&](u64 now_ms) { alice.engine->Tick(now_ms); alice_armed = true; });
+    carol.room.SetTickCallback([&](u64 now_ms) { carol.engine->Tick(now_ms); carol_armed = true; });
+    CHECK(WaitFor([&] { return alice_armed.load() && carol_armed.load(); }));
     WifiPacket p;
     p.type = WifiPacket::Type::NodeMap;
     p.channel = 11;
@@ -224,6 +231,9 @@ static void TestRoomBasics(const std::string& host, u16 port, const std::string&
     alice.room.SendWifiPacket(p);
     CHECK(WaitFor([&] { return got_by_carol == 2; }));
     CHECK_EQ(got_by_alice.load(), 0);
+    // (the counters and the flags above go before the players do: their threads, which call the callbacks, stop first)
+    carol.room.Stop();
+    alice.room.Stop();
 }
 
 static void TestUdsOverRealRoom(const std::string& host, u16 port) {
@@ -1156,6 +1166,21 @@ double SecondsSince(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
 }
 
+// The count of a kernel event once it has stopped moving (300 ms without a change, 3 s at most). The engine gives its signals after it unlocked: the one of a
+// state change can still be on its way when another thread already reads the new state, most of all on a busy machine, and a count read at that moment is one too
+// low (the test of the link loss once saw 2 signals where it expected 1).
+u32 SettledSignals(FakeKernel& kernel, u32 handle) {
+    u32 last = kernel.Signals(handle);
+    int quiet_ms = 0;
+    for (int waited_ms = 0; quiet_ms < 300 && waited_ms < 3000; waited_ms += 50) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const u32 now = kernel.Signals(handle);
+        quiet_ms = now == last ? quiet_ms + 50 : 0;
+        last = now;
+    }
+    return last;
+}
+
 const Mac kHostMac = {0x00, 0x1F, 0x32, 0x44, 0x00, 0x01};
 const Mac kClientMac = {0x00, 0x1F, 0x32, 0x44, 0x00, 0x02};
 
@@ -1179,7 +1204,7 @@ static void TestLinkLoss(const std::string& host, u16 port) {
     CHECK(JoinHostsNetwork(c));
     CHECK(c.engine->status() == NetworkStatus::ConnectedAsClient);
     c.engine->GetConnectionStatus();
-    const u32 events = c.kernel.Signals(c.status_event), binds = c.kernel.Signals(bind);
+    const u32 events = SettledSignals(c.kernel, c.status_event), binds = SettledSignals(c.kernel, bind);
     const u32 joins = c.joins, down = g_stats.transport_down[0];
 
     gate.Cut(true);
@@ -1422,6 +1447,23 @@ static void TestPauseIsRemembered() {
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
     CHECK_EQ(client.room.RecentStallMs(platform::NowMs(), 200), 0u);
     CHECK_EQ(client.room.RecentStallMs(platform::NowMs(), 5000), stall);
+    // a shorter pause after a longer one does not hide it: a loss is put down to the longest pause within the look-back (a
+    // long pause, then a short one before ENet gives up, must give LossGuard the long one: the "ghost client" of 2026-12-03)
+    CHECK(client.Hold());
+    std::this_thread::sleep_for(std::chrono::milliseconds(4000));
+    client.Release();
+    CHECK(WaitFor([&] { return client.room.RecentStallMs(platform::NowMs(), 35000) >= 4000; }));
+    const u32 longest = client.room.RecentStallMs(platform::NowMs(), 35000);
+    CHECK(longest >= 4000 && longest < 5500);
+    const u32 stalls_before = g_stats.net_stalls;
+    CHECK(client.Hold());
+    std::this_thread::sleep_for(std::chrono::milliseconds(2300));
+    client.Release();
+    CHECK(WaitFor([&] { return g_stats.net_stalls != stalls_before; }));
+    CHECK_EQ(client.room.RecentStallMs(platform::NowMs(), 35000), longest);
+    // ... and a look-back that ends after the long pause sees the short one
+    const u32 newest = client.room.RecentStallMs(platform::NowMs(), 1500);
+    CHECK(newest >= 2300 && newest < 3500);
 }
 
 // The quick stop of an exiting game or a sleeping console (spec R7) sends what the game queued just before it, a

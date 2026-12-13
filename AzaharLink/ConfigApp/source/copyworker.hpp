@@ -42,6 +42,11 @@ public:
     bool TakeGuestDone(u64 prepared, bool* ok);
     // How many copies the quiet looks made since the last call.
     int TakeRefreshedCount();
+    // How many quiet looks failed (a copy that could not be made: a full or failing card) since the last call (2026-12-03).
+    int TakeRefreshFailedCount();
+    // False once a quiet look failed or CancelRefreshes dropped one, for the rest of the run: 3DSLink.cfg must not remember the plugin then, so that
+    // the next start makes the pass again (main.cpp). Never reset by the Take calls above.
+    bool RefreshesWhole() const;
     // Drops the quiet looks that are still waiting in the queue (the one that runs is finished: a copy is never cut in the middle). The user leaves in the
     // middle of a pass over many games: nothing more is made, and 3DSLink.cfg does not remember the plugin, so the next start makes the pass again.
     // Returns how many were dropped. Copies the user asked for (enable, disable) are left.

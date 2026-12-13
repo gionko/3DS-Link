@@ -1,6 +1,6 @@
 #!/bin/bash
 # ship_check.sh -- the proof that the model that SHIPS works. Run_checks.sh calls it (step 7); alone, after build_all.sh:
-#   MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/src" -w /src devkitpro/devkitarm bash DlpLink/tests/ship_check.sh
+#   MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W 2>/dev/null || pwd):/src" -w /src devkitpro/devkitarm bash DlpLink/tests/ship_check.sh
 # dlpc_check.sh (step 6) proves the composer with the models that make_model.py cuts out of the REFERENCE children (made with the real app inside), so that the composed child is that
 # reference byte for byte. The model that the app carries is another one: make_child_model.sh makes it without the app (a seed child with stand-in files), so that the build has no cycle.
 # This is the proof that it does what it must, with the composer of the app (the same dlpc.c) run on the PC by dlpc_compose.c:

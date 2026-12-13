@@ -1,7 +1,7 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 """make_guide.py -- the pictures of the "How to get boot9.bin" guide (AzaharLink/ConfigApp/guide/).
 
-Usage: python make_guide.py [--check]      (Windows python with Pillow, like AzaharLink/ConfigApp/tools/make_icon.py; run by hand, its OUTPUT is committed)
+Usage: python make_guide.py [--check]      (Python with Pillow - python on Windows, python3 on Linux -, like AzaharLink/ConfigApp/tools/make_icon.py; run by hand, its OUTPUT is committed)
 
 Input : AzaharLink/ConfigApp/guide/src/snap_*.png -- GodMode9 v2.1.1 screenshots the user made with R+L: 400x480 each, the top screen (400x240) above the
         bottom screen (320x240, at x 40..360, y 240..480). The menus are on the bottom screen.
@@ -224,7 +224,9 @@ def run_tex3ds(args, cwd):
         top = os.path.normpath(os.path.join(GUIDE, "..", "..", ".."))
         rel = os.path.relpath(OUT, top).replace("\\", "/")
         env = dict(os.environ, MSYS_NO_PATHCONV="1")
-        cmd = ["docker", "run", "--rm", "-v", top + ":/src", "-w", "/src/" + rel, "devkitpro/devkitarm", "tex3ds"] + args
+        # (native Docker on Linux: run as the caller, so that the scratch t3x files are not root's; Docker Desktop on Windows needs nothing)
+        user = ["--user", "%d:%d" % (os.getuid(), os.getgid())] if os.name != "nt" and hasattr(os, "getuid") else []
+        cmd = ["docker", "run", "--rm"] + user + ["-v", top + ":/src", "-w", "/src/" + rel, "devkitpro/devkitarm", "tex3ds"] + args
         return subprocess.run(cmd, check=True, capture_output=True, text=True, env=env)
 
 

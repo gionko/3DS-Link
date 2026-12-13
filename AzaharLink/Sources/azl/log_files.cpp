@@ -142,6 +142,21 @@ void LogFiles::OpenLogLocked() {
     }
     log_file_ = files_->OpenAppend(dir_ + kLogName);
     log_size_ = log_file_ ? files_->Size(log_file_) : 0;
+    if (log_file_) {
+        log_retry_at_ms_ = 0;
+        log_lost_since_ms_ = 0;
+    } else {
+        // (tried again by WriteMainLocked, not before kLogReopenEveryMs: until 2026-12-04 nothing tried again, and a failed open at
+        // the start or after a rotation left the session without its main log while the capture reopened its own file)
+        const u64 now = platform::NowMs();
+        log_retry_at_ms_ = now + log_reopen_every_ms_;
+        if (log_retry_at_ms_ == 0) {
+            log_retry_at_ms_ = 1;
+        }
+        if (log_lost_since_ms_ == 0) {
+            log_lost_since_ms_ = now == 0 ? 1 : now;
+        }
+    }
 }
 
 void LogFiles::OpenDebugLocked() {
@@ -311,20 +326,44 @@ void LogFiles::Flush() {
         return;
     }
     platform::LockGuard lock(file_mutex_);
-    WriteMainLocked(text);
+    WriteMainLocked(text, true);
 }
 
-void LogFiles::WriteMainLocked(const std::string& text) {
+void LogFiles::WriteMainLocked(const std::string& text, bool may_reopen) {
     if (!log_file_) {
-        // The file system was not ready yet (or the SD card is read-only): keep the text. With the log off there is
-        // nobody to keep it for.
-        if (g_debug_level > 0) {
-            platform::LockGuard pending_lock(log_mutex_);
-            if (pending_.size() + text.size() <= limits_.max_pending) {
-                pending_.insert(0, text);
+        // An open that failed (at the start, or after a rotation) is tried again once its time has come: OpenLogLocked, behind its level
+        // check. Not from FlushWithin and not once the launch is ending: the game has a moment to leave, not a call to a failing card.
+        if (may_reopen && log_retry_at_ms_ != 0 && __atomic_load_n(&shutdown_deadline_ms_, __ATOMIC_RELAXED) == 0) {
+            const u64 now = platform::NowMs();
+            if (now >= log_retry_at_ms_) {
+                const u64 lost_since = log_lost_since_ms_;
+                CardCall card(this, kCardOther, 0);
+                OpenLogLocked();
+                if (log_file_) {
+                    // (the hole is not silent: how long the file was missing; the lines that did not fit in the queue meanwhile are
+                    // counted by the "log: ... dropped" lines in the text below)
+                    const u64 lost_ms = lost_since != 0 && now > lost_since ? now - lost_since : 0;
+                    char marker[128];
+                    const int n = std::snprintf(marker, sizeof(marker), "---- log reopened: AzaharLink.log could not be opened for %lu s ----\n",
+                                                static_cast<unsigned long>(lost_ms / 1000));
+                    if (n > 0 && n < static_cast<int>(sizeof(marker))) {
+                        files_->Write(log_file_, marker, static_cast<std::size_t>(n));
+                        log_size_ += static_cast<u64>(n);
+                    }
+                }
             }
         }
-        return;
+        if (!log_file_) {
+            // The file system was not ready yet (or the SD card is read-only): keep the text. With the log off there is
+            // nobody to keep it for.
+            if (g_debug_level > 0) {
+                platform::LockGuard pending_lock(log_mutex_);
+                if (pending_.size() + text.size() <= limits_.max_pending) {
+                    pending_.insert(0, text);
+                }
+            }
+            return;
+        }
     }
     {
         CardCall card(this, kCardMainWrite, text.size());
@@ -433,7 +472,7 @@ bool LogFiles::FlushWithin(u32 within_ms) {
         }
         platform::SleepMs(5);
     }
-    WriteMainLocked(text);
+    WriteMainLocked(text, false); // (no new try at a main log without a file: the end of a launch has no time for it)
     file_mutex_.unlock();
     return true;
 }
@@ -707,6 +746,8 @@ void LogFiles::Close() {
         files_->Close(log_file_);
         log_file_ = nullptr;
     }
+    log_retry_at_ms_ = 0; // (switched off: a failed open is not tried again, and the next Open() starts its count afresh)
+    log_lost_since_ms_ = 0;
     platform::LockGuard pending_lock(log_mutex_);
     pending_.clear();
 }

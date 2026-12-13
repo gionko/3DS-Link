@@ -168,8 +168,8 @@ static void TestSlot() {
     CHECK(l.mask[kFormSystem] == (SrcBit(kSrcSd) | SrcBit(kSrcTicket)));
     CHECK(l.mask[kFormDlpChild] == (SrcBit(kSrcTicket) | SrcBit(kSrcProcess))); // (M3c1's process id is the key)
     CHECK(l.mask[kFormApplication] == SrcBit(kSrcProcess));
-    // (DPAPP-2j: the forms in the order of kForms - M3c1, the one made, first)
-    CHECK(SlotText(l).find("dlp ticket+process") == 0 && SlotText(l).find("sys sd+ticket") != std::string::npos && SlotText(l).find("app process") != std::string::npos);
+    // (DPAPP-visible: the forms in the order of kForms - the application form, the one made, first)
+    CHECK(SlotText(l).find("app process") == 0 && SlotText(l).find("sys sd+ticket") != std::string::npos && SlotText(l).find("dlp ticket+process") != std::string::npos);
     IdCensus never;
     CHECK(SlotIn(never, kSlot).read == 0);
     // another slot, with nothing of these: Free of everything

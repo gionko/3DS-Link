@@ -43,6 +43,26 @@ LoadResult ReadTextFile(const std::string& path, std::size_t max_bytes, std::str
     return LoadResult::Loaded;
 }
 
+LoadResult ReadForeignTextFile(const std::string& path, std::size_t max_bytes, std::string& content) {
+    content.clear();
+    FILE* f = std::fopen(path.c_str(), "rb"); // (read only: no rename, no .bak)
+    if (!f) {
+        return errno == ENOENT ? LoadResult::Missing : LoadResult::Unreadable;
+    }
+    char chunk[512];
+    std::size_t n;
+    while (content.size() < max_bytes && (n = std::fread(chunk, 1, sizeof(chunk), f)) > 0) {
+        content.append(chunk, n);
+    }
+    const bool read_wrong = std::ferror(f) != 0; // (a read that went wrong half way is not a file with half its text)
+    std::fclose(f);
+    if (read_wrong) {
+        content.clear();
+        return LoadResult::Unreadable;
+    }
+    return LoadResult::Loaded;
+}
+
 bool WriteTextFile(const std::string& path, const std::string& content) {
     const std::string temporary = path + ".tmp";
     const std::string previous = path + ".bak";

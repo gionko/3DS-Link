@@ -77,6 +77,7 @@ struct ts_store {
     int lastTitle;
     uint32_t beyondCount;      // blocchi del titolo attivo parcheggiati oltre la finestra (tetto ST_BEYOND_MAX: oltre si scarta)
     int starved;               // 1 = installatore a secco: oltre la finestra il titolo attivo parcheggia (vedi store_set_starved)
+    int slowSd;                // R2: 1 = Old 3DS riconosciuta: con AM al lavoro i blocchi degli altri titoli si scartano (vedi store_set_slow_sd)
     volatile int parkingTitle; // titolo di cui il thread di parcheggio sta scrivendo un tratto sul file (-1 = nessuno): store_finish lo aspetta prima di cancellare il file
     // politica di scrittura del parcheggio (vedi store_park_step)
     uint32_t arrCnt, rateT, arrRate; // blocchi accodati dall'ultima stima, istante dell'ultima stima, ritmo d'arrivo in blocchi/s (media mobile)
@@ -329,6 +330,15 @@ int store_offer(ts_store* s, uint32_t g, const uint8_t* payload, size_t len) {
 
     if(!T->accept) {
         s->st.dropNoAccept++;
+        ST_UNLOCK(&s->lock);
+        return ST_OFFER_DROP;
+    }
+
+    // R2: sulla Old la SD e' una sola e lenta; mentre AM lavora per il titolo attivo (installatore non a secco) un blocco di un altro titolo non va in coda: la coda
+    // piena obbligherebbe il parcheggio a scrivere sopra AM (nella prova W6 del 6/12 AM e' sceso a 0,0 MiB/s e una scrittura di 128 blocchi e' durata fino a 10 s).
+    // Il blocco resta "mancante" nel riepilogo e il mittente lo rimanda quando l'installatore e' a secco o il titolo e' finito.
+    if(s->slowSd && s->active >= 0 && ti != s->active && !s->starved) {
+        s->st.dropBusy++;
         ST_UNLOCK(&s->lock);
         return ST_OFFER_DROP;
     }
@@ -1198,6 +1208,12 @@ void store_mark_allocated(ts_store* s, int title) {
 void store_set_starved(ts_store* s, int starved) {
     ST_LOCK(&s->lock);
     s->starved = starved;
+    ST_UNLOCK(&s->lock);
+}
+
+void store_set_slow_sd(ts_store* s, int on) {
+    ST_LOCK(&s->lock);
+    s->slowSd = on ? 1 : 0;
     ST_UNLOCK(&s->lock);
 }
 

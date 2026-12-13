@@ -648,6 +648,20 @@ static std::vector<Rect> Expected(const chat::View& v, u32 shown, int corner, u3
     const bool top = corner == chat::kTopLeft || corner == chat::kTopRight;
     const bool right = corner == chat::kTopRight || corner == chat::kBottomRight;
     int y = top ? 8 : corner == chat::kBottomRight && notices > 0 ? ((227 - 15 * static_cast<int>(notices)) / 4) * 4 : 236;
+    if (top && limit >= 0) {
+        // a top stack before the other one keeps the newest blocks that fit above the limit: the oldest go, as in a bottom corner
+        int rows = 8;
+        u32 fit = 0;
+        for (; fit < shown; ++fit) {
+            const u32 lines = chat::WrapLine(v.lines[v.count - 1 - fit]).lines;
+            const int h = lines == 1 ? 12 : lines == 2 ? 24 : 32;
+            if (rows + h > limit) {
+                break;
+            }
+            rows += h + 4;
+        }
+        shown = fit;
+    }
     for (u32 k = 0; k < shown; ++k) {
         const chat::Line& l = v.lines[top ? v.count - shown + k : v.count - 1 - k];
         const chat::Wrap w = chat::WrapLine(l);
@@ -803,11 +817,15 @@ static void TestChatLines() {
             notes.lines[i] = MakeLine("", "Gionko joined the room (Old 3DS, 3DS Link 1.1.2)", 1000 + i);
         }
         notes.count = 5;
-        chat::View tall; // (5 messages of three lines: 176 rows with their gaps, more than the 148 the notifications leave)
+        // (4 messages of three lines and a newest one of two: 168 rows with their gaps, more than the 148 the notifications leave; the
+        //  four newest are 132. A nick of its own for each, so that a block drawn in the place of another is seen)
+        chat::View tall;
+        const char* const nicks[5] = {"LinkFan0", "LinkFan1", "LinkFan2", "LinkFan3", "LinkFan4"};
         for (u32 i = 0; i < 5; ++i) {
-            tall.lines[i] = MakeLine("LinkFan", kMax, 2000 + i);
+            tall.lines[i] = MakeLine(nicks[i], i < 4 ? kMax : kLong, 2000 + i);
         }
         tall.count = 5;
+        CHECK(chat::WrapLine(tall.lines[0]).lines == 3 && chat::WrapLine(tall.lines[4]).lines == 2);
         for (int corner = 0; corner < 4; ++corner) {
             const int across = chat::Opposite(corner);
             Fb fb(gfx::kBGR8, false);
@@ -819,7 +837,7 @@ static void TestChatLines() {
             const std::vector<Rect> want_notes = Expected(notes, 5, across, 0);
             const std::vector<Rect> want_chat = Expected(tall, 5, corner, 0, edge);
             const u32 drawn = chat::DrawChatLines(fb.Surface(), tall, 5, corner, 0, edge);
-            CHECK(drawn == want_chat.size() && drawn == 4); // (the oldest one goes)
+            CHECK(drawn == want_chat.size() && drawn == 4); // (the oldest one goes, in every corner: never the newest)
             std::vector<Rect> all = want_notes;
             all.insert(all.end(), want_chat.begin(), want_chat.end());
             CHECK(OnlyInside(fb, all));
@@ -830,8 +848,10 @@ static void TestChatLines() {
                     CHECK(apart); // (never over the chat: a gap of 4 rows at least)
                 }
             }
+            // the four newest in their order (a top stack from the oldest drawn down, a bottom one from the newest up): lines[0] is gone
             for (u32 k = 0; k < want_chat.size(); ++k) {
-                CHECK(BlockIsRight(fb, 0, want_chat[k], tall.lines[0]));
+                const bool chat_top = corner == chat::kTopLeft || corner == chat::kTopRight;
+                CHECK(BlockIsRight(fb, 0, want_chat[k], tall.lines[chat_top ? 1 + k : 4 - k]));
             }
             if (corner == chat::kBottomLeft) {
                 WriteBmp(fb, 0, "chat-bottom-left-notices-top-right-bgr8");

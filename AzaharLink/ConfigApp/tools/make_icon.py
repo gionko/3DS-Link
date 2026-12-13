@@ -1,7 +1,7 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 """Draws the 48x48 app icon of "3DS Link" (deterministic, Pillow only).
 
-Usage: python make_icon.py [output.png]     (default: icon.png beside this script)
+Usage: python make_icon.py [output.png]     (default: icon.png beside this script; python3 on Linux, see FONT_DIRS for the fonts)
 
 Method: everything is drawn at S x the final size, then reduced with a BOX filter
 (exact area coverage, no ringing).
@@ -42,6 +42,26 @@ GAP = 1.0                            # dark gap where a link passes over the oth
 FONTS = ["ariblk.ttf", "arialbd.ttf", "segoeuib.ttf", "verdanab.ttf"]
 FONT_DIR = r"C:\Windows\Fonts"
 CAP_TOP, CAP_H = 30, 12
+# Windows: the fonts of C:\Windows\Fonts. Linux (or any other system): the SAME font files, never look-alikes (the picture is committed): Arial, Arial Black and
+# Verdana come with ttf-mscorefonts-installer (/usr/share/fonts/truetype/msttcorefonts); the Segoe UI files can only be copied from a Windows PC, into a folder
+# named by AZL_FONT_DIR (which is looked at first, on every system).
+FONT_DIRS = [d for d in [os.environ.get("AZL_FONT_DIR", "")] if d] + ([FONT_DIR] if os.name == "nt" else [
+    "/usr/share/fonts/truetype/msttcorefonts", os.path.expanduser("~/.local/share/fonts"), os.path.expanduser("~/.fonts")])
+
+
+def font_path(name):
+    """The file of a font by its Windows file name, in FONT_DIRS (case-insensitive, as Windows is), or None."""
+    for d in FONT_DIRS:
+        p = os.path.join(d, name)
+        if os.path.exists(p):
+            return p
+        try:
+            for f in sorted(os.listdir(d)):
+                if f.lower() == name.lower():
+                    return os.path.join(d, f)
+        except OSError:
+            pass
+    return None
 
 
 def blank(v=0):
@@ -67,10 +87,12 @@ def ring(box, t, grow=0.0):
 
 def find_font(size):
     for name in FONTS:
-        path = os.path.join(FONT_DIR, name)
-        if os.path.exists(path):
+        path = font_path(name)
+        if path:
+            if name != FONTS[0]:
+                sys.stderr.write("note: %s not found, %s used: the icon is not the committed one\n" % (FONTS[0], path))
             return ImageFont.truetype(path, size)
-    raise SystemExit("no bold sans font found (tried %s)" % ", ".join(FONTS))
+    raise SystemExit("no bold sans font found (tried %s in %s; Linux: apt install ttf-mscorefonts-installer, or AZL_FONT_DIR)" % (", ".join(FONTS), ", ".join(FONT_DIRS)))
 
 
 def text_mask():

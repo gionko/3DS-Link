@@ -103,6 +103,9 @@ WAITS_ALLOWED = [
     (r'^azl::ctr::\(anonymous namespace\)::WaitForClntJoin\(', ('svcSleepThread',),
      '1.1.4 (G1), the join of dlp:CLNT StartSession (the Download Play application): WaitForJoin\'s 10 ms slices, GateClosing() at every slice ends it'),
     (r'^azl::ctr::UdsHle::ThrottleFailing\(', ('svcSleepThread',), '0.5 ms (kFailPauseNs), and not taken at all while the gate closes'),
+    (r'^azl::ctr::UdsHle::YieldBeforeStatus\(', ('svcSleepThread',),
+     '1.1.5 (issue 14): GetConnectionStatus of a title whose row has the wait (Culdcept): 0.1 ms, 1 ms at the most (title_rules::kStatusYieldNsMax), '
+     'not taken at all while the gate closes'),
     (r'^azl::ctr::NoteGameFailure\(', ('svcSleepThread',), 'a fatal error only (err:f), 50 ms for the trail, not taken while the gate closes'),
     (r'^azl::ctr::Plugin::WaitForCloseTrail\(', ('svcSleepThread',),
      'the close command (12) only, with the log on and on a New 3DS only: 2 ms slices up to 200 ms (kCloseTrailWaitMs) for the trail, GateClosing() at each'),

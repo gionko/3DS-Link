@@ -25,6 +25,8 @@ struct CopyWorker::Impl {
     std::deque<CopyDone> done;
     std::vector<std::pair<u64, bool>> guest_done; // (Guest jobs) the prepared title and whether its folder is as asked
     int refreshed = 0;    // the copies the quiet looks made (not yet asked for)
+    int refresh_failed = 0;       // the quiet looks that failed (not yet asked for)
+    bool refreshes_whole = true;  // no quiet look failed or was dropped in this run (sticky)
     bool running = false; // a job is being made (it is not in the queue any more)
     Job current;
     bool stop = false;
@@ -88,7 +90,11 @@ void WorkerMain(void* arg) {
         if (job.kind == CopyKind::Guest) {
             impl->guest_done.emplace_back(job.tid, result.disable_ok);
         } else if (job.refresh) {
-            impl->refreshed += refreshed ? 1 : 0; // (a quiet look reports only that it made a copy)
+            impl->refreshed += refreshed ? 1 : 0; // (a quiet look reports only that it made a copy ...
+            if (result.enable_result != EnableResult::Ok) { // ... or that it could not: the game keeps the old plugin)
+                ++impl->refresh_failed;
+                impl->refreshes_whole = false;
+            }
         } else {
             impl->done.push_back(result);
         }
@@ -123,6 +129,9 @@ int CopyWorker::CancelRefreshes() {
             ++it;
         }
     }
+    if (dropped > 0) {
+        impl_->refreshes_whole = false; // (the games not reached keep the old plugin: the next start makes the pass again, as the question says)
+    }
     LightLock_Unlock(&impl_->lock);
     return dropped;
 }
@@ -133,6 +142,21 @@ int CopyWorker::TakeRefreshedCount() {
     impl_->refreshed = 0;
     LightLock_Unlock(&impl_->lock);
     return n;
+}
+
+int CopyWorker::TakeRefreshFailedCount() {
+    LightLock_Lock(&impl_->lock);
+    const int n = impl_->refresh_failed;
+    impl_->refresh_failed = 0;
+    LightLock_Unlock(&impl_->lock);
+    return n;
+}
+
+bool CopyWorker::RefreshesWhole() const {
+    LightLock_Lock(&impl_->lock);
+    const bool whole = impl_->refreshes_whole;
+    LightLock_Unlock(&impl_->lock);
+    return whole;
 }
 
 void CopyWorker::Submit(u64 tid, CopyKind kind, const std::string& source) {
@@ -194,6 +218,10 @@ void CopyWorker::Submit(u64 tid, CopyKind kind, const std::string& source, bool 
                     impl_->guest_done.emplace_back(j.tid, result.disable_ok);
                 } else if (j.refresh) {
                     impl_->refreshed += refreshed ? 1 : 0;
+                    if (result.enable_result != EnableResult::Ok) {
+                        ++impl_->refresh_failed;
+                        impl_->refreshes_whole = false;
+                    }
                 } else {
                     impl_->done.push_back(result);
                 }

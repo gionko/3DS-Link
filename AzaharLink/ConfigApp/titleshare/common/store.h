@@ -103,6 +103,10 @@ void store_mark_allocated(ts_store* s, int title);
 // L'installatore e' a secco da un po' (aspetta un blocco che manca, non sta scrivendo in AM): la SD e' libera e il titolo attivo puo' parcheggiare anche
 // cio' che arriva oltre la finestra, invece di scartarlo (un ricevente che ha perso un pezzo non deve farselo rimandare tutto dopo). 0 = no.
 void store_set_starved(ts_store* s, int starved);
+// R2 (SOLO con una Old 3DS riconosciuta, mai per !isNew): la SD e' lenta e una sola. Finche' un titolo e' attivo e l'installatore NON e' a secco (AM lavora: apre, scrive,
+// chiude) i blocchi di UN ALTRO titolo non si accodano per il parcheggio: si scartano (ST_OFFER_DROP, contati in dropBusy) e il mittente li rimanda quando servono.
+// Con 0 (le New, e la Old finche' non e' riconosciuta) il comportamento e' identico a prima. Si chiama una volta, dopo store_create.
+void store_set_slow_sd(ts_store* s, int on);
 // Il mittente non ha piu' niente da inviare (STATE senza titolo: "fine mandata"). Da un secondo in poi nessun blocco vicino arrivera' piu' ad
 // affiancarsi a quelli in coda: il parcheggio li scrive subito senza aspettare l'eta'. 0 = il mittente sta inviando. Si puo' richiamare a ogni STATE.
 void store_set_idle(ts_store* s, int idle);
@@ -118,6 +122,7 @@ int store_accepts(ts_store* s, int title);
 // Contatori (solo diagnostica).
 typedef struct {
     uint64_t offered, win, parked, dup, ignored, dropFull, dropNoAccept, dropWin, fileBlocks, fileReads, parkErrors;
+    uint64_t dropBusy; // R2: blocchi di un altro titolo scartati perche' AM lavora sulla SD di una Old (store_set_slow_sd)
     uint32_t parkPeak;
     // perche' il parcheggio ha scritto (una scrittura = un passo): voce piu' vecchia con l'eta' richiesta, coda al 75%, fine mandata; eta' massima (ms) della
     // voce piu' vecchia al momento in cui e' stata scritta; blocchi che l'installatore ha preso direttamente dalla coda (senza passare dal file)

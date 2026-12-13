@@ -9,6 +9,7 @@
 
 #include "azl/platform.hpp"
 #include "azl/room_proto.hpp"
+#include "azl/stall_memory.hpp"
 #include "azl/tx_queue.hpp"
 #include "azl/uds_frames.hpp"
 
@@ -239,8 +240,7 @@ private:
     Mac mac_{};
     room::RoomInfo room_info_;
     LinkStats link_;
-    u32 stall_ms_ = 0;     ///< the longest pause of the loop of 2 s or more seen lately ...
-    u64 stall_end_ms_ = 0; ///< ... and when it ended
+    StallMemory stalls_; ///< the longest and the newest pause of the loop of 2 s or more seen lately, and when they ended
     TxQueue tx_;
     std::function<void(const WifiPacket&)> wifi_cb_;
     std::function<bool(const u8*, std::size_t)> wifi_prefilter_;

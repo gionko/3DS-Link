@@ -1113,10 +1113,25 @@ void UdsHle::Scan(u32* cmd, u32 id, unsigned desc, bool on_connection) {
         Reply(cmd, id, r);
         return;
     }
+    if (dlp_child_ != nullptr && !on_connection) {
+        // (DPAPP-visible-4) the prepared child's scan for its host: how many networks of its game it heard (the reply's total_entries, word 2 of its header)
+        child_home_.OnScan(LoadLE32(buffer + 8), azl::childhome::Clock(platform::NowMs()));
+    }
     cmd[0] = Hdr(id, 1, 2);
     cmd[1] = res::kSuccess;
     cmd[2] = buffer_desc;
     cmd[3] = reinterpret_cast<u32>(buffer);
+}
+
+// 1.1.5 (issue 14): the wait of GetConnectionStatus of a title whose row has one (azl/title_rules.hpp, status_yield_ns: Culdcept and its prepared
+// child, 0.1 ms; 1 ms at the most). Our answer takes no time, the real service's keeps its caller for an IPC round: Culdcept's status thread
+// (priority 46) runs ahead of its main thread (48), which signals the status event, then flags the end and joins it; answered at once, the status
+// thread read the flag before it was set, waited again and the join never ended (the debugger and a probe, 2026-12-07; with this wait, 4 exits in 4
+// on an Old 3DS and a New 3DS). Out of line, with a frame of its own: Dispatch's stays as it was.
+__attribute__((noinline)) void UdsHle::YieldBeforeStatus() {
+    if (!GateClosing()) { // (an Old 3DS's swap of the block waits for this thread to leave: no wait then)
+        svcSleepThread(static_cast<s64>(status_yield_ns_));
+    }
 }
 
 void UdsHle::Dispatch(u32* cmd) {
@@ -1218,6 +1233,9 @@ void UdsHle::Dispatch(u32* cmd) {
     }
     case 0x09: { // ConnectToNetwork (deprecated)
         const u8 type = static_cast<u8>(cmd[16]);
+        if (dlp_child_ != nullptr) {
+            child_home_.OnConnect(azl::childhome::Clock(platform::NowMs())); // (DPAPP-visible-4: the child chose a host)
+        }
         const u32 r = engine_->ConnectToNetwork(reinterpret_cast<const u8*>(&cmd[1]),
                                                 kDeprecatedNetworkInfoSize, type);
         Log("uds: ConnectToNetwork(old) -> 0x%08lx", static_cast<unsigned long>(r));
@@ -1228,6 +1246,9 @@ void UdsHle::Dispatch(u32* cmd) {
         const u8 type = static_cast<u8>(cmd[1]);
         const u8* network = reinterpret_cast<const u8*>(cmd[4]);
         const std::size_t size = std::min<std::size_t>(cmd[3] >> 14, kNetworkInfoSize);
+        if (dlp_child_ != nullptr) {
+            child_home_.OnConnect(azl::childhome::Clock(platform::NowMs())); // (DPAPP-visible-4: the child chose a host)
+        }
         const u32 r = network ? engine_->ConnectToNetwork(network, size, type) : res::kTooLarge;
         Log("uds: ConnectToNetwork -> 0x%08lx", static_cast<unsigned long>(r));
         Reply(cmd, id, r);
@@ -1240,6 +1261,9 @@ void UdsHle::Dispatch(u32* cmd) {
         break;
     }
     case 0x0B: { // GetConnectionStatus
+        if (status_yield_ns_ != 0) { // (1.1.5, issue 14: the row's wait, Culdcept; 0 for every other title)
+            YieldBeforeStatus();
+        }
         const ConnectionStatus status = engine_->GetConnectionStatus();
         cmd[0] = Hdr(id, 13, 0);
         cmd[1] = res::kSuccess;

@@ -18,6 +18,7 @@
 #define DL_RECV_SELF 2   // 3DS Link itself (with or without its low byte)
 #define DL_RECV_GUEST 3  // a Download Play guest 3DS Link prepared on this console (the app's own registry says so)
 #define DL_RECV_GUEST_OTHER 4 // (DPAPP-2j) the id of the prepared guest of a sold game in a guest's form (M3c1, the system form), whatever the record
+#define DL_RECV_NOT_TITLE 5   // the offer's entry itself: no block (a size of 0) or the id of an earlier entry - the module could never finish it
 
 // (DPAPP-2j) The two ranges of the unique ids of the games that were sold (ConfigApp/source/games.hpp kSoldIdFirst...: games.cpp holds them equal
 // with static_asserts), and the band of the prepared guests (azl/title_rules.hpp kPreparedBand, kPreparedLowMask, kAppTid: dlp_guest_store.hpp
@@ -80,6 +81,22 @@ static inline int dl_recv_refusal(uint64_t tid) {
     }
     if(high == 0x00040000u && (tid & ~(uint64_t) 0xFFu) == 0x000400000F83D100ull) {
         return DL_RECV_SELF;
+    }
+    return DL_RECV_OK;
+}
+
+// Why entry i of an offer is never a title the module can finish, DL_RECV_OK when it may be: `tids` are the offer's ids in its order (at least i + 1),
+// `blocks` the entry's own. The module takes the sender's manifest as it comes: an entry of 0 blocks stays pending for its writer forever (the
+// receiver never says done and the sender waits for it), and a second entry with the id of an earlier one deletes what the first installed and
+// shares its parking file. A sender of 3DS Link makes neither: only a broken or hostile one.
+static inline int dl_recv_entry_refusal(const uint64_t* tids, uint32_t blocks, int i) {
+    if(blocks == 0) {
+        return DL_RECV_NOT_TITLE;
+    }
+    for(int j = 0; j < i; j++) {
+        if(tids[j] == tids[i]) {
+            return DL_RECV_NOT_TITLE;
+        }
     }
     return DL_RECV_OK;
 }

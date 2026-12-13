@@ -26,6 +26,7 @@
 #define FINAL_MS        6000              // final packet delivered but the client has not left
 #define QUARANTINE_MS   45000             // a used seat heals in 44-49 s
 #define FOREIGN_RETRY_MS 10000            // persistent room: a node that did not answer is asked again after this long (a console on a dirty seat answers once the seat is clean)
+#define NETLOST_MS      1000              // the status says this console is not the host for this long: the system took the room down (the passing states last ~100 ms)
 
 static const char PASSPHRASE[] = "0km@tsa$uhmy1a0sa";                          // sent with its final NUL (18 bytes), like the real one; the same passphrase as Azahar's src/core/hle/service/dlp/dlp_base.h
 
@@ -54,7 +55,7 @@ static struct {
     u64 lastBcast;
     bool blocked;                      // persistent room: new connections closed because the lowest free seat is dirty
     u16 foreign_mask;                  // nodes that did not answer as Download Play consoles (3DS Link receivers): left alone, asked again now and then
-    u64 foreign_at[10];
+    u64 foreign_at[10];                // per seat: when a foreign node is asked again (a time to come, never subtracted from now)
     u64 dirty_until[10];               // per seat
 
     // the Download Play console (one at a time)
@@ -88,7 +89,9 @@ static struct {
     char child_name[64];
     bool remaking, had_version, want_up;
     u64 retry_at;
+    u32 create_rc;                     // the result of the last udsCreateNetwork that failed, not yet told to cfg.radio_ready (0 = none)
     u32 refused;
+    u64 netlost_at;                    // the status stopped saying "host" (or could not be read): the room is taken as gone at this time; 0 = it says "host"
 } G;
 
 // shared with the other threads (the snapshot for the screen, the history, the kick request)
@@ -293,7 +296,13 @@ static bool net_start(void)
     udsGenerateDefaultNetworkStruct(&ns, WLANCOMM_ID, NET_ID8, G.max_nodes);
     ns.unk_x15 = 0x01;                                   // seen in the real beacon
     Result rc = udsCreateNetwork(&ns, PASSPHRASE, sizeof(PASSPHRASE), &G.bind, CLIENT_CHANNEL, RECV_BUF);
-    if (R_FAILED(rc)) { L("udsCreateNetwork -> 0x%08lX", (unsigned long)rc); return false; }
+    if (R_FAILED(rc)) {
+        L("udsCreateNetwork -> 0x%08lX", (unsigned long)rc);
+        if (G.bind.BindNodeID) udsUnbind(&G.bind);       // libctru can leave the bind slot taken: after fifteen of these no room could be made any more
+        G.create_rc = (u32)rc;
+        return false;
+    }
+    G.create_rc = 0;
     PS_GenerateRandomBytes(G.pass9, sizeof(G.pass9));
     G.up = true;
     G.st = CS_NONE; G.node = 0;
@@ -304,6 +313,7 @@ static bool net_start(void)
     G.refused = 0; G.had_version = false;
     memset(G.dirty_until, 0, sizeof(G.dirty_until));     // a new network has every seat clean
     G.selSent = G.selFail = G.selOff = 0;
+    G.netlost_at = 0;
     return true;
 }
 
@@ -561,13 +571,30 @@ static void poll_inner(void)
     if (!G.up) {
         if (!G.want_up || now_ms() < G.retry_at + 2000) return;                   // the room was lost (a failed re-make, the system took the network down): try again now and then
         G.retry_at = now_ms();
+        if (G.cfg.radio_ready) {                                                  // a wireless the system stopped has to be closed and opened again first
+            bool ready = G.cfg.radio_ready(G.cfg.user, G.create_rc);
+            G.create_rc = 0;
+            if (!ready) { G.retry_at -= 1500; return; }                           // the caller is at it: ask again in half a second
+        }
         if (net_start()) { L("the room is back"); G.remade++; ev(DLPH_EV_ROOM_REMADE, 0); ev(DLPH_EV_ROOM_OPEN, 0); }
         else L("the room could not be made again: trying again in 2 s");
         return;
     }
     udsConnectionStatus cs;
-    if (R_FAILED(udsGetConnectionStatus(&cs))) return;
+    Result csrc = udsGetConnectionStatus(&cs);
     u64 t = now_ms();
+    if (R_FAILED(csrc) || cs.status != 6 || !(cs.node_bitmask & 1)) {             // 6 = ConnectedAsHost, bit 0 = this console: the system can take the room down by itself (wireless switch, sleep: 11, then 3)
+        if (!G.netlost_at) G.netlost_at = t + NETLOST_MS;
+        else if (t >= G.netlost_at) {                                             // for 1 s: the room is gone, nothing brings it back but a new one
+            L("the room is gone (network status %ld): making it again", R_FAILED(csrc) ? -1L : (long)cs.status);
+            lost_event(DLPH_V_LOST);
+            G.st = CS_NONE; G.node = 0; G.joined_at = 0; G.cname[0] = 0; G.percent = 0; G.had_version = false;
+            net_stop();                                                           // (unbind and destroy on a network that is gone: their errors do not matter)
+            G.retry_at = now_ms();                                                // the path at the top makes it again every 2 s; the screen says the room is down meanwhile
+            return;
+        }
+        if (R_FAILED(csrc)) return;
+    } else G.netlost_at = 0;
     u16 mask = cs.node_bitmask;                                                   // bit k-1 = node k (bit 0 is this console)
     G.foreign_mask &= mask;                                                       // a foreign node that left is forgotten
 
@@ -589,7 +616,7 @@ static void poll_inner(void)
         for (int k = 2; k <= G.max_nodes; k++) if (((mask >> (k - 1)) & 1) && !((G.foreign_mask >> (k - 1)) & 1)) { cand = k; break; }
         if (!cand)                                                                // nobody new: a foreign node that has been quiet for long gets another try
             for (int k = 2; k <= G.max_nodes; k++)
-                if (((G.foreign_mask >> (k - 1)) & 1) && t - G.foreign_at[k] >= FOREIGN_RETRY_MS) { cand = k; G.foreign_mask &= (u16)~(1u << (k - 1)); break; }
+                if (((G.foreign_mask >> (k - 1)) & 1) && t >= G.foreign_at[k]) { cand = k; G.foreign_mask &= (u16)~(1u << (k - 1)); break; }
         if (!cand) {
             if (!G.blocked && t - G.lastBcast >= 150) { send_broadcast(); G.lastBcast = t; }
             return;
@@ -627,7 +654,7 @@ static void poll_inner(void)
     case CS_AUTH:
         if (G.persistent) {
             if (t - G.since >= NOTOURS_MS) {                                      // somebody else's node (a 3DS Link receiver): leave it alone
-                G.foreign_mask |= (u16)(1u << (G.node - 1)); G.foreign_at[G.node] = t;
+                G.foreign_mask |= (u16)(1u << (G.node - 1)); G.foreign_at[G.node] = t + FOREIGN_RETRY_MS;
                 L("node %d does not answer as a Download Play console: not ours (asked again in %d s)", G.node, FOREIGN_RETRY_MS / 1000);
                 G.st = CS_NONE; G.node = 0;
                 return;

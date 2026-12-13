@@ -776,47 +776,68 @@ inline int QuickPick(const std::vector<Entry>& entries, const std::vector<Probe>
 }
 
 // The order the members are listed in: the biggest group of one game first (the user's game first on a tie), the others after it, the ones who
-// play nothing last. Returns their indexes.
+// play nothing last. Returns their indexes. A member's group is the family of its title when titles.txt knows it, else "#" and the name of
+// its game. Everything is worked out once per member (the page asks for it at every frame, and a room may list 254 members with names of 255
+// bytes): the sort compares numbers only.
 inline std::vector<std::size_t> MemberOrder(const Probe& p, const std::vector<Owned>& owned, const Titles& titles) {
-    auto game_of = [&](const Member& m) {
+    const std::size_t n = p.members.size();
+    std::vector<std::string> keys(n); // ("" = plays nothing)
+    for (std::size_t i = 0; i < n; ++i) {
+        const Member& m = p.members[i];
         const Title* t = titles.Find(m.game_id);
-        return t ? std::string(t->family, 3) : (m.game_id ? "#" + m.game : std::string());
-    };
-    std::vector<std::string> games;
-    std::vector<int> counts;
-    for (const Member& m : p.members) {
-        const std::string g = game_of(m);
-        if (g.empty()) {
-            continue;
-        }
-        auto it = std::find(games.begin(), games.end(), g);
-        if (it == games.end()) {
-            games.push_back(g);
-            counts.push_back(1);
-        } else {
-            ++counts[static_cast<std::size_t>(it - games.begin())];
+        if (t) {
+            keys[i].assign(t->family, 3);
+        } else if (m.game_id) {
+            keys[i].reserve(m.game.size() + 1);
+            keys[i] += '#';
+            keys[i] += m.game;
         }
     }
-    std::vector<std::size_t> order(p.members.size());
-    for (std::size_t i = 0; i < order.size(); ++i) {
+    std::vector<std::size_t> order(n);
+    for (std::size_t i = 0; i < n; ++i) {
         order[i] = i;
     }
-    auto rank = [&](std::size_t i) {
-        const Member& m = p.members[i];
-        const std::string g = game_of(m);
-        if (g.empty()) {
-            return std::make_pair(1, 0);
+    // the groups: the members by their key, then each one's place among the different keys (their order) and the size of its group
+    std::vector<std::size_t> by_key = order;
+    std::sort(by_key.begin(), by_key.end(), [&](std::size_t a, std::size_t b) { return keys[a] < keys[b]; });
+    std::vector<std::size_t> place(n, 0);
+    std::vector<int> count(n, 0);
+    for (std::size_t first = 0, k = 0; first < n; ++k) {
+        std::size_t last = first + 1;
+        while (last < n && keys[by_key[last]] == keys[by_key[first]]) {
+            ++last;
         }
-        const int count = counts[static_cast<std::size_t>(std::find(games.begin(), games.end(), g) - games.begin())];
-        const int mine = MatchOf(m, owned, titles) != Match::None ? 1 : 0;
-        return std::make_pair(0, -(count * 2 + mine));
+        for (std::size_t j = first; j < last; ++j) {
+            place[by_key[j]] = k;
+            count[by_key[j]] = static_cast<int>(last - first);
+        }
+        first = last;
+    }
+    // each member's rank: who plays nothing after everybody, then the bigger group (the user's game first on a tie), then the group's key
+    struct Rank {
+        int nothing;
+        int weight;
+        std::size_t place;
     };
-    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-        const auto ra = rank(a), rb = rank(b);
-        if (ra != rb) {
-            return ra < rb;
+    std::vector<Rank> rank(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (keys[i].empty()) {
+            rank[i] = {1, 0, 0};
+        } else {
+            const int mine = MatchOf(p.members[i], owned, titles) != Match::None ? 1 : 0;
+            rank[i] = {0, -(count[i] * 2 + mine), place[i]};
         }
-        return game_of(p.members[a]) < game_of(p.members[b]);
+    }
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        const Rank& ra = rank[a];
+        const Rank& rb = rank[b];
+        if (ra.nothing != rb.nothing) {
+            return ra.nothing < rb.nothing;
+        }
+        if (ra.weight != rb.weight) {
+            return ra.weight < rb.weight;
+        }
+        return ra.place < rb.place;
     });
     return order;
 }

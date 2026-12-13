@@ -12,6 +12,8 @@ namespace dlp_real {
 static_assert(kBufferBytes == DLPH_MAX_FRAME, "a buffer of this codec is what the library's builders write into");
 static_assert(kFrame0Bytes == DLPH_BC0_LEN && kIconFrameBytes == DLPH_BCI_LEN && kFrame4Bytes == DLPH_BC4_LEN, "the frames of the announcement");
 static_assert(kAuthBytes == 0x14 && kStartDistBytes == 0x14 && kFinishBytes == 0x18 && kFinalBytes == 0x20, "what dlph_pk_* return");
+static_assert(kFragmentBytes == DLPH_FRAG_SIZE && kBlockFragments == DLPH_BLOCK_FRAGS && kDataHeaderBytes + kFragmentBytes == DLPH_MAX_FRAME,
+              "a fragment of the child is the library's (dlph_pk_data)");
 
 namespace {
 
@@ -124,6 +126,22 @@ std::size_t Finish(u8* buf, const u8 seed[4], u8 seq, const u8 rid[2]) {
     return dlph_pk_finish_req(buf, seed, seq, rid, 0);
 }
 
+std::size_t Finish(u8* buf, const u8 seed[4], u8 label, const u8 rid[2], u32 next_ack) {
+    return dlph_pk_finish_req(buf, seed, label, rid, next_ack);
+}
+
+std::size_t Data(u8* buf, const u8 seed[4], u32 block, u16 frag, const u8* src, u16 n) {
+    if (n == 0 || n > kFragmentBytes || src == nullptr) {
+        return 0;
+    }
+    // (compared as addresses: the library's memset of the whole packet comes before its memcpy, so the source must lie outside it)
+    const std::uintptr_t out = reinterpret_cast<std::uintptr_t>(buf), in = reinterpret_cast<std::uintptr_t>(src);
+    if (in < out + kDataHeaderBytes + n && out < in + n) {
+        return 0;
+    }
+    return dlph_pk_data(buf, seed, block, frag, src, n);
+}
+
 std::size_t Final(u8* buf, const u8 seed[4], u8 seq, const u8 rid[2], const u8 pass[kPassphraseBytes]) {
     return dlph_pk_begin_final(buf, seed, seq, rid, pass);
 }
@@ -206,7 +224,11 @@ Packet ParseFromClient(const u8* p, std::size_t len) {
         return r;
     case kTypeFinish:
         r = Take(r, Kind::FinishAck, len, kFinishAckBytes, -1);
-        if (r.kind == Kind::FinishAck) r.needs_content = p[0x15] != 0;
+        if (r.kind == Kind::FinishAck) {
+            r.finished = p[0x14] != 0;      // finished_cur_block
+            r.needs_content = p[0x15] != 0;
+            r.seq_ack = LoadBE32(p + 0x16);  // the blocks the client has completed (its current_content_block)
+        }
         return r;
     case kTypeBegin:
         r = Take(r, Kind::NoticeAck, len, kNoticeAckBytes, -1);

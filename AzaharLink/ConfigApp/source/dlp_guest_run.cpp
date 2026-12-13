@@ -52,12 +52,16 @@ bool SinkCounted(void* ctx, u64 off, const u8* buf, u32 len) {
 }
 
 // (DPAPP-2j, R-D) a write or a Finish AM did not take: its own Result, where AM was, and what it says (FaultLine) - one line of the log
+thread_local bool g_old_removed = false; // (DPAPP-visible-3) an install over our child deleted it first, then failed: no child is left (JobNote::old_removed)
+thread_local u32 g_last_am_result = 0; // (1.1.5) the last Result of AM or FS a failed install gave: the page shows it (JobNote::am_result)
+
 InstallFault NoteFault(WorkConsole& c, const char* step, u64 am, RunResult result, u64 at, u64 total) {
     if (result >= kErrFirst && result <= kErrLast) {
         // (DPAPP-2j-rev) a code of 3DS Link's own (InstallOverHigher's: its second write said its Result already) is never said as AM's Result
         c.Note((std::string("guest: ") + step + " " + HexDigits(am, 16) + ": 3DS Link's own code " + std::to_string(result) + ", no Result of AM or FS").c_str());
         return InstallFault::None;
     }
+    g_last_am_result = static_cast<u32>(result);
     const InstallFault fault = ClassifyAm(static_cast<u32>(result));
     c.Note(FaultLine(step, am, static_cast<u32>(result), at, total, fault).c_str());
     return fault;
@@ -500,16 +504,24 @@ bool OnStepToTheEnd(void* ctx, int stage, u64 done, u64 total) {
 // deleted and the same work file installed once more (6-APP-boot9-CRITICO.md 1.6: deleted first only when the Finish refuses). A failure after the
 // delete leaves no child: the record goes back to the Installed one of before, whose title is gone, and the next look prepares it again like a title
 // taken away by hand. Any other refusal of the Finish keeps the old child (a remake that fails never leaves the console without one). The build 2h:
-// the delete behind its guard, the ticket kept (ours, written again by the install), and the second write to its end - B never cuts it.
-RunResult InstallOverHigher(WorkConsole& c, const RunIn& in, const Guest& g, u8 form, const Composed& made, FILE* file, u64 total) {
+// the delete behind its guard and the second write to its end - B never cuts it. `drop_ticket` (DPAPP-visible-3, the console's 2026-11-24): the Update of a child that is
+// there, which AM refuses at the first byte, deletes the old one EXACTLY as Remove does - title, user, ticket (the same TicketMayGo rule) - and goes on as the install
+// of a fresh slot (nothing expected at the id); the older-version path (the Finish refused) keeps the ticket, as before.
+RunResult InstallOverHigher(WorkConsole& c, const RunIn& in, const Guest& g, u8 form, const Composed& made, FILE* file, u64 total, bool drop_ticket,
+                            const char* what) {
     const u64 am = AmTitleFor(g.prepared, form);
     c.CancelInstall(g.prepared, form);
     Wrote(c, in);
-    const RunResult deleted = DeleteGuarded(c, in, g, form, true, false, "install over a higher version: old child deleted");
+    const bool ticket_goes = drop_ticket && TicketMayGo(g, form, true);
+    const RunResult deleted = DeleteGuarded(c, in, g, form, true, ticket_goes, what);
     if (deleted != 0) {
         return deleted;
     }
-    const RunResult begun_again = c.BeginInstall(g.prepared, form, true, false); // (our old child is gone: no title expected at the id)
+    g_old_removed = true; // (from here a failure leaves the console with no child of this game: the page says it; the page tells it only for a job that failed)
+    if (ticket_goes && !DropLeftTicket(c, in, g, form, "install over a title that is there: the ticket left dropped")) {
+        return kErrIdTicket; // (the old child is gone but its ticket is not: the second install would be refused again - said, nothing begun)
+    }
+    const RunResult begun_again = c.BeginInstall(g.prepared, form, !ticket_goes, false); // (our old child is gone: no title expected at the id, and no ticket when it went too)
     Wrote(c, in);
     c.Step("install begin again", am, begun_again);
     if (begun_again != 0) {
@@ -540,24 +552,6 @@ enum class Took : u8 {
     Failed,  ///< not the title's: the composition, the work file, a stop, the begin, the guard (`*rc` says which): nothing of AM is left begun
 };
 
-// The same child as the record's (its TMD as read: id, version, the hash of its content), for the fallback that keeps the old form.
-bool SameChild(const Guest& g, const Composed& made) {
-    return g.child == made.tmd.tid && g.child_version == made.tmd.version && std::memcmp(g.child_hash8, made.tmd.hash, sizeof(g.child_hash8)) == 0;
-}
-
-// (the review of the build 2f) AM took the hidden form of this title before: the record is of that form (an Installed hidden child, whose title may
-// have gone since). A failure over it is a fault of the moment, never a refusal of the form: the memo of the session never skips it, the fallback
-// never turns it back into the old form. One condition for both. DPAPP-2j: the hidden form is the one made, M3c1 (kPreparedForm; a record of the
-// system form of the build 2h, or of the old form, is migrated)
-bool HiddenTakenBefore(bool had, const Guest& before) {
-    return had && before.form == kPreparedForm;
-}
-
-// (DPAPP-2j-rev) a guest of the old form - Installed, HOME shows it (the 2i's fallback) - that AM lists: a refused Update leaves it as it was
-bool OldFormStays(const Guest* before, const Forms& fs) {
-    return before != nullptr && before->state == GuestState::Installed && before->form == kFormApplication && fs.at[kFormApplication] == Presence::Present;
-}
-
 // The child of the open content `f` composed into the work file with the ids of `form` (the build 2h: the exheader's are ProcessIdFor(prepared, form),
 // the ticket's, the TMD's and the NCCH's 0x108/0x118 AmTitleFor(prepared, form) - in the system form ONE id), then installed behind the guard of the
 // ids (the console read again right before AM is asked: `own` says what is ours). The content is closed on every way out. `over_ours`: our child of
@@ -583,7 +577,10 @@ Took ComposeAndInstall(const Planned& job, const RunIn& in, WorkConsole& c, cons
     ci.keys = in.keys;
     ci.prepared = ProcessIdFor(prepared, form); // (the build 2h: the exheader's ids - the process's; in the system form 00040010|low)
     ci.am_title = am; // (the ticket, the TMD, 0x108 and 0x118; in the system form the same id: ONE id for pm, NS and AM)
-    ci.variant = kHide; // the user's decision: never visible in HOME (Compose refuses anything else on the console)
+    ci.variant = kMark; // (DPAPP-visible) the decision of the user: the child is listed in HOME as the child of its game, with the icon of the game and the band CHILD (Compose refuses anything else on the console)
+    ci.version_add = VersionAdd(kComposerVersion); // (HOME draws a title by its id AND version: a child that takes the place of a black one of the builds before is a new entry)
+    ci.banner = in.banner; // (DPAPP-visible-2) 3DS Link's banner in the ExeFS: HOME shows it on the top screen when the child is picked
+    ci.banner_size = static_cast<u32>(in.banner_size);
     ci.temp = &PartWrite;
     ci.tctx = file;
     ci.step = &OnStep;
@@ -598,6 +595,11 @@ Took ComposeAndInstall(const Planned& job, const RunIn& in, WorkConsole& c, cons
     Composed& made = *in.composed;
     int rc = Compose(ci, &made);
     c.Step("compose", made.tmd.tid, rc);
+    if (rc == 0 && made.banner != BannerState::None) {
+        // (DPAPP-visible-2) what became of 3DS Link's banner: the result is the bytes the content grew by
+        c.Step(made.banner == BannerState::Added ? "banner put in the ExeFS" : made.banner == BannerState::Kept ? "banner: the child has its own, kept" : "banner: the ExeFS does not take it, none",
+               made.tmd.tid, static_cast<RunResult>(made.banner_delta));
+    }
     if (rc == kErrChildCrypto || made.slot25 != Slot25Step::None) {
         // (the build 2e slot25) why the child's layer was not opened - its 0x188-0x18F, the case, the step of the search in boot.firm - or where
         // the KeyX of slot 0x25 was found: an offset, never the key. Also when the key was found and the child failed after it (the review: 309 of
@@ -666,14 +668,30 @@ Took ComposeAndInstall(const Planned& job, const RunIn& in, WorkConsole& c, cons
     sent.c = &c;
     rc = Emit(made, &PartRead, file, &SinkCounted, &sent, &OnStep, &c, in.buf, in.buf_size);
     c.Step("install write", am, rc);
+    // (1.1.5, the console's 2026-11-23 and 2026-11-24: Luigi's Mansion at the same version, Island Tour at version 2 over version 1 - "to update" refused with 0xC8E083FC at
+    // the very first byte) AM does not install a title over one that is there: neither the same version nor a higher one (no log shows an install over a title that took).
+    // So an Update of our own child that is installed is refused at its first write. Only then - AM said no, to the first byte, over OUR child (R6: `over_ours`) - the old
+    // child is deleted behind its guard EXACTLY as Remove does it (title, user, ticket) and the install made again from a clean slot, as the preparation from scratch that
+    // is known to work: InstallOverHigher. A failure after the delete leaves no child: the record goes back to the Installed one whose title is gone, and the next look
+    // prepares it again. Never a title that is not ours; never before AM refused - and only for AM's OWN refusal (IsAlreadyThereRefusal): an error of the SD card, a full
+    // card, AM busy or any other Result at the first byte leaves the old child where it is and goes the normal way (kErrSdIo, kErrNoSpace, kErrInstall).
+    bool replaced = false;
+    RunResult finished = 0;
+    if (rc == kErrInstall && sent.end == 0 && IsAlreadyThereRefusal(static_cast<u32>(sent.last)) && over_ours) {
+        NoteFault(c, "install write", am, sent.last, sent.end, made.lay.total); // (AM's own Result, in the log and on the page)
+        c.Step("install refused at the first byte over a title that is there: the old child goes first", am, static_cast<RunResult>(at_version));
+        finished = InstallOverHigher(c, in, g, form, made, file, made.lay.total, true, "install over a title that is there: old child deleted");
+        replaced = true;
+        rc = 0;
+    }
     if (rc != 0) {
         // (DPAPP-2j, R-D) the Result AM or FS gave the write, said with where AM was; only AM's refusal (InstallFault::FormRefused) is a refusal of
         // the form - an error of the SD card is kErrSdIo, a full card kErrNoSpace, anything else kErrInstall with its Result: never the memo
-        const InstallFault fault = rc == kErrInstall ? NoteFault(c, "install write", am, sent.last, sent.end, f.pkg.required_size) : InstallFault::None;
+        const InstallFault fault = rc == kErrInstall ? NoteFault(c, "install write", am, sent.last, sent.end, made.lay.total) : InstallFault::None;
         // (DPAPP-2h-sec, second pass) the free space read NOW, while AM's pending title and the work file still hold theirs - after the cancel and the
         // remove it is back to what the check before the run found: below what was still to write, plus the slack, the card is full (F12)
         u64 free_now = 0;
-        const u64 left_to_write = f.pkg.required_size > sent.end ? f.pkg.required_size - sent.end : 0;
+        const u64 left_to_write = made.lay.total > sent.end ? made.lay.total - sent.end : 0;
         const bool card_full = rc == kErrInstall && (fault == InstallFault::NoSpace || (c.FreeBytes(&free_now) && free_now < left_to_write + kSpaceSlack));
         c.CancelInstall(prepared, form);
         Wrote(c, in);
@@ -695,11 +713,13 @@ Took ComposeAndInstall(const Planned& job, const RunIn& in, WorkConsole& c, cons
         // (a stop or the work file are not AM's; only AM's refusal is the form's - DPAPP-2j)
         return fault == InstallFault::FormRefused ? Took::Refused : Took::Failed;
     }
-    RunResult finished = c.FinishInstall();
-    Wrote(c, in);
-    c.Step("install finish", am, finished);
-    if (finished != 0 && over_ours && at_version > made.tmd.version) {
-        finished = InstallOverHigher(c, in, g, form, made, file, f.pkg.required_size); // (AM refused the older child over ours)
+    if (!replaced) {
+        finished = c.FinishInstall();
+        Wrote(c, in);
+        c.Step("install finish", am, finished);
+        if (finished != 0 && over_ours && at_version > made.am_version) {
+            finished = InstallOverHigher(c, in, g, form, made, file, made.lay.total, false, "install over a higher version: old child deleted"); // (AM refused the older child over ours)
+        }
     }
     // (DPAPP-2h-sec, second pass) a Finish refused with the card full: the free space read before the cancel and the remove of the work file (F12)
     u64 free_at_finish = 0;
@@ -708,7 +728,7 @@ Took ComposeAndInstall(const Planned& job, const RunIn& in, WorkConsole& c, cons
     std::remove(part.c_str());
     if (finished != 0) {
         // (DPAPP-2j, R-D) the Finish's own Result and what it says: only AM's refusal is the form's
-        const InstallFault fault = NoteFault(c, "install finish", am, finished, f.pkg.required_size, f.pkg.required_size);
+        const InstallFault fault = NoteFault(c, "install finish", am, finished, made.lay.total, made.lay.total);
         c.CancelInstall(prepared, form);
         Wrote(c, in);
         *ticket_left = ticket_there || !DropLeftTicket(c, in, g, form, "install not finished: the ticket it left dropped"); // (the review of the build 2h, R1)
@@ -780,17 +800,9 @@ int Prepare(const Planned& job, const RunIn& in, WorkConsole& c, JobNote* note) 
     }
     Guest before;
     const bool had = FindRecord(prepared, &before);
-    // (the build 2f) the form: the hidden one (kPreparedForm: M3c1 since DPAPP-2j), unless the system refused it earlier in this session and the
-    // fallback is on - then the old one at once, never for a child already in the hidden form (AM took that one: its remake stays in it).
-    // DPAPP-2j: the fallback is off, and so is the memo (a child is never put in HOME by a refusal of another game)
-    const bool refused_before = kFallbackToApplicationForm && in.hidden_refused != nullptr && in.hidden_refused->load();
-    u8 form = kPreparedForm;
-    bool fell_back = false; // the child ends in the old form because the system refused the hidden one: the job says so (kErrShownInHome)
-    if (refused_before && form != kFormApplication && !HiddenTakenBefore(had, before)) {
-        form = kFormApplication;
-        fell_back = true; // (the review of the build 2f: it ended with 0, "Ready", and HOME showed the black icon unsaid)
-        c.Step("hidden form skipped: refused earlier in this session", prepared, 0);
-    }
+    // (DPAPP-visible) the form: the application one, always (kPreparedForm) - no fallback to another form, no memo of the session: a refusal of AM is a
+    // refusal, said with AM's own Result in the log
+    const u8 form = kPreparedForm;
     c.Step("form", AmTitleFor(prepared, form), static_cast<RunResult>(form));
     // (the build 2h) what AM lists at the three ids of the slot, then the console's ids read again and judged (R1-R5, R8), BEFORE anything is written
     Forms fs;
@@ -897,7 +909,7 @@ int Prepare(const Planned& job, const RunIn& in, WorkConsole& c, JobNote* note) 
             return kErrInstallCheck;
         }
     }
-    if (took == Took::Done && form != kFormApplication) {
+    if (took == Took::Done) {
         // (the build 2f) where AM put it: the SD card, as asked. Not there: refused
         u16 sd_version = 0;
         const Presence sd = c.Installed(prepared, form, &sd_version);
@@ -913,78 +925,22 @@ int Prepare(const Planned& job, const RunIn& in, WorkConsole& c, JobNote* note) 
             rc = kErrInstallCheck;
         }
     }
-    if (took == Took::Refused && form != kFormApplication && !HiddenTakenBefore(had, before)) {
-        // The system did not take the hidden form (a hidden child of this title that it took before is not this case: a Finish that fails over it
-        // is a fault of the moment, kErrInstall as ever). D2: the old form - it works, HOME shows it as a black icon, and the job says so.
-        c.Step("hidden form not taken", AmTitleFor(prepared, form), rc);
+    if (took == Took::Refused) {
+        // AM did not take the child (a write of the sink, the Finish): the form is the only one made - no other form to fall to (DPAPP-visible)
+        c.Step("install refused", AmTitleFor(prepared, form), rc);
         u64 free_now = 0;
         const bool no_space = c.FreeBytes(&free_now) && free_now < 2 * cia_size + kSpaceSlack; // (DPAPP-2h-sec: a full card is no refusal of the form)
-        if (kFallbackToApplicationForm && in.hidden_refused != nullptr && !no_space) {
-            in.hidden_refused->store(true); // (DPAPP-2j: only with the fallback on - off, every game tries the hidden form itself)
-        }
         if (fs.at[form] == Presence::Absent) {
-            // (the review of the build 2f) no hidden title of this id was there: what AM may have kept of the refused one - its ticket, which
-            // CancelInstall leaves - goes (the title, the pending title, the ticket: it was not there before, R7). Behind the guard (the build 2h)
-            const RunResult dropped = DeleteGuarded(c, in, g, form, true, true, "hidden form not taken: its ticket dropped");
+            // (the review of the build 2f) no title of this id was there: what AM may have kept of the refused one - its ticket, which CancelInstall
+            // leaves - goes (the title, the pending title, the ticket: it was not there before, R7). Behind the guard (the build 2h)
+            const RunResult dropped = DeleteGuarded(c, in, g, form, true, true, "install refused: its ticket dropped");
             (void)dropped;
         }
         if (no_space) {
-            c.Step("hidden form not taken: the SD card is full, no fallback", prepared, static_cast<RunResult>(free_now >> 20));
-            UndoLeft(undo, g, form, ticket_left); // (the system form's ticket, if it could not be dropped: said, never forgotten)
+            c.Step("install refused: the SD card is full", prepared, static_cast<RunResult>(free_now >> 20));
+            UndoLeft(undo, g, form, ticket_left); // (the ticket, if it could not be dropped: said, never forgotten)
             return kErrNoSpace;
         }
-        if (!kFallbackToApplicationForm && OldFormStays(undo, fs)) {
-            // (DPAPP-2j-rev) the Update of a guest HOME shows: AM refused the hidden one, the old guest stays as it was (its record put back) - said
-            // as it is (kErrShownInHome: it works, HOME shows it), never "not installed"
-            UndoLeft(undo, g, form, ticket_left);
-            return kErrShownInHome;
-        }
-        if (!kFallbackToApplicationForm) {
-            // (DPAPP-2j) no child in HOME: the record as it was, and a ticket the refused install may have left said, never forgotten (F4)
-            UndoLeft(undo, g, form, ticket_left);
-            return kErrCannotHide;
-        }
-        if (migrating && before.form == kFormApplication && before.state == GuestState::Installed && fs.at[kFormApplication] == Presence::Present &&
-            fs.version[kFormApplication] == before.child_version && SameChild(before, *in.composed)) {
-            // our child of the old form is there, and it is this very child: kept as it is, nothing made again; composer kComposerVersion, so that
-            // it is not made again at every look (D4). Only the form the fallback goes to (the build 2h: a child of M3c1 is never kept)
-            Guest kept = before;
-            kept.composer = kComposerVersion;
-            kept.form = kFormApplication;
-            const bool saved = SaveGuest(kept);
-            SetForm(prepared, kFormApplication);
-            c.Step("fallback: the old form kept", prepared, saved ? 0 : -1);
-            return saved ? kErrShownInHome : kErrTemp;
-        }
-        form = kFormApplication;
-        g.form = form;
-        g.prev_installed = had && before.state == GuestState::Installed && before.form == form && fs.at[form] == Presence::Present;
-        g.prev_version = g.prev_installed ? fs.version[form] : 0;
-        // (the old child of another form - M3c1 - stays the migration's old child; the old form's own is prev_installed now)
-        g.prev_other = had && before.form != form && before.state == GuestState::Installed && fs.at[before.form] == Presence::Present;
-        g.prev_other_version = g.prev_other ? fs.version[before.form] : 0;
-        g.prev_other_form = g.prev_other ? before.form : static_cast<u8>(kFormApplication);
-        // (DPAPP-2h-sec) the word on the ticket was the system form's: the old form's id is judged by its own guard (ComposeAndInstall), and until then
-        // the record says nothing of its ticket - a cut before it never drops a ticket at 00040000|low that was never looked at
-        g.ticket_known = false;
-        g.ticket_ours = false;
-        g.console = 0;
-        if (!SaveGuest(g)) {
-            Undo(undo, prepared);
-            return kErrTemp;
-        }
-        c.Step("fallback: made again in the old form", AmTitleFor(prepared, form), 0);
-        Found again;
-        rc = OpenChild(c, job, &again);
-        if (rc != 0) {
-            Undo(undo, prepared);
-            return rc;
-        }
-        f = again;
-        own = InstallOwnership(fs, form, had, before);
-        took = ComposeAndInstall(job, in, c, f, g, form, own, g.prev_installed && OursToDelete(fs, form, before), fs.version[form], smdh, product, &rc,
-                                 &ticket_left);
-        fell_back = true;
     }
     if (took != Took::Done) {
         UndoLeft(undo, g, form, ticket_left);
@@ -995,6 +951,7 @@ int Prepare(const Planned& job, const RunIn& in, WorkConsole& c, JobNote* note) 
     u16 version = 0;
     const Presence now = c.Installed(prepared, form, &version);
     c.Step("title version", AmTitleFor(prepared, form), now == Presence::Present ? static_cast<RunResult>(version) : -1);
+    c.Step("title version made", AmTitleFor(prepared, form), static_cast<RunResult>(made.am_version)); // (the child's own plus the composer's raise)
     if (now == Presence::Present) {
         // (the build 2e, a diagnostic only; only when AM lists the title) right after AM's commit, before the record, the folder and the block: what
         // {tid, SD}, the way HOME is believed to use (FBI's), reads of the new title when HOME learns of it - nothing of ours written in between
@@ -1005,7 +962,8 @@ int Prepare(const Planned& job, const RunIn& in, WorkConsole& c, JobNote* note) 
     // Finish never takes the new child away at the start (RevertOther, TakeAway) - what is left of the old form is a Repair of the next look
     // (DropOtherForm), its folder too
     g.child = made.tmd.tid;
-    g.child_version = made.tmd.version;
+    g.child_version = made.tmd.version; // (the child's own: what a host announces and the index's row says)
+    SetAmVersion(g, made.am_version);   // (DPAPP-visible: what AM lists the title at - the raise of the composer)
     std::memcpy(g.child_hash8, made.tmd.hash, sizeof(g.child_hash8));
     g.transfer = f.pkg.transfer_size;
     g.required = f.pkg.required_size;
@@ -1014,7 +972,7 @@ int Prepare(const Planned& job, const RunIn& in, WorkConsole& c, JobNote* note) 
     g.update_version = job.update_version;
     g.composer = kComposerVersion;
     g.language = in.language;
-    g.variant = kHide;
+    g.variant = kMark;
     g.form = form;
     g.prev_installed = false;
     g.prev_version = 0;
@@ -1041,7 +999,7 @@ int Prepare(const Planned& job, const RunIn& in, WorkConsole& c, JobNote* note) 
                 c.Step("old form unverified: kept", AmTitleFor(prepared, before.form), 0);
             } else {
                 DeleteGuarded(c, in, before, before.form, true, TicketMayGo(before, before.form, true),
-                              before.form == kFormSystem ? "old form removed (the system form of the build 2h)" : "old form removed (HOME showed it)");
+                              before.form == kFormSystem ? "old form removed (the system form of the build 2h)" : "old form removed (M3c1, the two ids of the builds before)");
             }
         }
     }
@@ -1071,7 +1029,7 @@ int Prepare(const Planned& job, const RunIn& in, WorkConsole& c, JobNote* note) 
     Remember(seen);
     const bool index = RewriteIndex(in.waiting);
     c.Step("record and index", prepared, saved && index ? 0 : -1);
-    if (now != Presence::Present || version != g.child_version) {
+    if (now != Presence::Present || version != made.am_version) {
         return kErrInstallCheck;
     }
     if (!folder) {
@@ -1080,7 +1038,7 @@ int Prepare(const Planned& job, const RunIn& in, WorkConsole& c, JobNote* note) 
     if (!saved || !block) {
         return kErrTemp;
     }
-    return fell_back ? kErrShownInHome : 0; // (the fallback: the child works, HOME shows it - the sheet of the game says so)
+    return 0;
 }
 
 // The plugin's copies, the block and the .part go; the record last, and only when the folders went (otherwise it stays, as Removing: the next look
@@ -1176,7 +1134,7 @@ int Adopt(const Planned& job, const RunIn& in, WorkConsole& c) {
     }
     const std::vector<ChildSeen> cache = LoadChildrenCache();
     const ChildSeen* s = FindChildSeen(cache, job.game, job.game_version, job.update_version);
-    // (the build 2h) the form AM lists, in the order of kForms (DPAPP-2j: M3c1 first, then the old one, then the system one)
+    // (the build 2h) the form AM lists, in the order of kForms (DPAPP-visible: the application form first, then M3c1, then the system one)
     u8 form = kPreparedForm;
     u16 version = 0;
     Presence at = Presence::Absent;
@@ -1189,7 +1147,8 @@ int Adopt(const Planned& job, const RunIn& in, WorkConsole& c) {
     }
     char product[kProductBytes] = {};
     if (s == nullptr || !s->has_child || at != Presence::Present || !c.Product(prepared, form, product) || s->product[0] == '\0' ||
-        std::strncmp(product, s->product, kProductCompared) != 0 || version != s->child_version) {
+        std::strncmp(product, s->product, kProductCompared) != 0 ||
+        !IsOwnOrRaised(s->child_version, version)) {
         return kErrIdTaken; // (not the child any more: never taken)
     }
     {
@@ -1219,14 +1178,21 @@ int Adopt(const Planned& job, const RunIn& in, WorkConsole& c) {
     g.where = job.card ? 'C' : 'S';
     g.game_version = job.game_version;
     g.update_version = job.update_version;
-    g.child_version = version;
+    g.child_version = s->child_version; // (the child's own; AM lists the title at `version`: its own, or the composer's raise - DPAPP-visible)
+    SetAmVersion(g, version);
     std::memcpy(g.child_hash8, s->child_hash8, sizeof(g.child_hash8));
     g.transfer = s->transfer;
     g.required = s->required;
     std::memcpy(g.product, s->product, sizeof(g.product));
-    g.composer = 0; // (nobody here saw how it was made: the next look prepares it again, in the system form)
+    // (nobody here saw how it was made: the next look prepares it again, in the application form) - except a title at the child's own version raised by the count of a
+    // composer that makes children visible (VersionAdd): only that composer raises it, so it was made by it - it is not "to update" (1.1.5, the console's 2026-11-23)
+    g.composer = 0;
+    const u32 raise = version > s->child_version ? static_cast<u32>(version - s->child_version) : 0;
+    if (form == kFormApplication && raise >= 1 && raise <= 0xFFu - (kVisibleSince - 1)) {
+        g.composer = static_cast<u8>(kVisibleSince - 1 + raise); // (VersionAdd of that composer is exactly `raise`)
+    }
     g.language = in.language;
-    g.variant = kHide;
+    g.variant = kMark;
     g.form = form;
     g.ticket_known = false; // (whose its ticket is: the legacy rule, TicketMayGo)
     g.state = GuestState::Installed;
@@ -1302,6 +1268,15 @@ bool RewriteIndex(const std::vector<Waiting>& waiting) {
 int RunJob(const Planned& job, const RunIn& in, WorkConsole& console, JobNote* note) {
     JobNote ignored;
     JobNote* n = note != nullptr ? note : &ignored;
+    g_last_am_result = 0;
+    g_old_removed = false;
+    struct Say {
+        JobNote* n;
+        ~Say() {
+            n->am_result = g_last_am_result;
+            n->old_removed = g_old_removed;
+        }
+    } say{n};
     switch (job.act) {
     case Act::Probe: return Probe(job, in, console);
     case Act::Check: return Check(job, in, console, n);

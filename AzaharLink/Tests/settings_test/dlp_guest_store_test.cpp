@@ -29,6 +29,10 @@
 #include "dlp_guest_decide.hpp"
 #include "dlp_guest_exclude.hpp"
 #include "../titleshare_host/recv_filter.h"
+#include "../titleshare_host/cia_tid.h"
+extern "C" {
+#include "../titleshare/common/cia_front.c" // (the sender's own CIA, for TestCiaTid: the module's code, as it is)
+}
 #include "dlp_guest_paths.hpp"
 #include "dlp_guest_store.hpp"
 #include "games.hpp"
@@ -921,6 +925,7 @@ static void TestStart() {
     Guest c = MakeGuest(kGameC, GuestState::Preparing);                 // a run over an Installed child that AM kept: back to it (made again later)
     c.prev_installed = true;
     c.prev_version = 1008;
+    c.composer = 4; // (the old child's composer: made before the raise of the version - its own version is the one AM lists)
     Guest d = MakeGuest(kGameD, GuestState::Preparing);                 // ... whose old child is gone: taken away
     d.prev_installed = true;
     d.prev_version = 1008;
@@ -1056,6 +1061,72 @@ static void TestStart() {
     CHECK(LoadGuests().size() == 2);
 }
 
+// (DPAPP-visible, 2026-11-23) the version AM lists the child at: the child's own plus the composer's raise; the record says it (am_version=), the
+// record of the builds before has none and AM lists the title at child_version
+static void TestAmVersion() {
+    CHECK(VersionAdd(0) == 0);
+    CHECK(VersionAdd(4) == 0);
+    CHECK(VersionAdd(kVisibleSince) == 1);
+    CHECK(VersionAdd(5) == 1 && VersionAdd(kComposerVersion) == 2 && VersionAdd(6) == 2 && VersionAdd(7) == 3);  // (the count of the composer since the first visible one)
+    CHECK(OriginalVersion(1025, 5) == 1024);
+    CHECK(OriginalVersion(1024, 4) == 1024);
+    CHECK(OriginalVersion(0, 5) == 0);
+    // the record: written only when known, read again; an older record has none
+    Guest g = MakeGuest(kIslandEur);
+    CHECK(!g.am_version_known && AmVersionOf(g) == g.child_version);
+    CHECK(GuestText(g).find("am_version") == std::string::npos);
+    SetAmVersion(g, 1025);
+    CHECK(AmVersionOf(g) == 1025 && g.child_version == 1024);
+    const std::string text = GuestText(g);
+    CHECK(text.find("am_version=1025\n") != std::string::npos && text.find("child_version=1024\n") != std::string::npos);
+    Guest back;
+    CHECK(ParseGuest(text, &back) && back.am_version_known && back.am_version == 1025 && back.child_version == 1024 && AmVersionOf(back) == 1025);
+    CHECK(ParseGuest(Replace(text, "am_version=1025\n", ""), &back) && !back.am_version_known && AmVersionOf(back) == 1024);
+    CHECK(!ParseGuest(Replace(text, "am_version=1025", "am_version=70000"), &back) && !ParseGuest(Replace(text, "am_version=1025", "am_version=x"), &back));
+    CHECK(ParseGuest(Replace(text, "am_version=1025", "am_version=0"), &back) && back.am_version_known && AmVersionOf(back) == 0); // (a child at version 0 raised... never: known, 0)
+    // Decide: AM's version is held against the record's AM version, never against the child's own
+    Guest rec = MakeGuest(kIslandEur);
+    SetAmVersion(rec, 1025);
+    Seen s = GoodSeen(&rec);
+    s.prepared_version = 1025;
+    CHECK(Decide(s) == Act::Nothing);
+    s.prepared_version = 1024;
+    CHECK(Decide(s) == Act::Prepare); // (not the title the record says: made again)
+    // a record of the builds before (no key): the title is at the child's own version
+    Guest old = MakeGuest(kIslandEur);
+    old.composer = 4;
+    Seen so = GoodSeen(&old);
+    so.prepared_version = 1024;
+    CHECK(Decide(so) == Act::Prepare); // (composer 4: "to update", and the title is there at its own version: no "title gone")
+    CHECK(Decide(GoodSeen(&old)) == Act::Prepare);
+    // (DPAPP-visible-2) a child of composer 5 - listed at the raise of 1, made by the build 9fd0c381 - is "to update" now that the composer is 6; one of the composer of
+    // now, at the raise of 2, is not
+    Guest c5 = MakeGuest(kIslandEur);
+    c5.composer = 5;
+    SetAmVersion(c5, 1025);
+    Seen s5 = GoodSeen(&c5);
+    s5.prepared_version = 1025;
+    CHECK(Decide(s5) == Act::Prepare);
+    Guest c6 = MakeGuest(kIslandEur);
+    c6.composer = 6;
+    SetAmVersion(c6, 1026);
+    Seen s6 = GoodSeen(&c6);
+    s6.prepared_version = 1026;
+    CHECK(Decide(s6) == Act::Nothing);
+    // Adopt: a title at the child's own version (an old black one, M3c1) or at the raise, ours by its product code; another version is refused
+    Seen unowned = GoodSeen(nullptr);
+    unowned.prepared_version = 1024;
+    CHECK(Decide(unowned) == Act::Adopt);
+    unowned.prepared_version = 1025;
+    CHECK(Decide(unowned) == Act::Adopt);
+    unowned.prepared_version = 1026;
+    CHECK(Decide(unowned) == Act::Adopt); // (the raise of composer 6: the composer of now)
+    unowned.prepared_version = 1027;
+    CHECK(Decide(unowned) == Act::Refuse);
+    unowned.prepared_version = 1023;
+    CHECK(Decide(unowned) == Act::Refuse);
+}
+
 // (the build 2f, 2026-11-19) the two ids of a prepared child: the record's form, the registry, Decide and the start with both forms
 static void TestForms() {
     // the ids: M3c1's id of AM is 00040001|low, the system form's (the build 2h) 00040010|low for AM AND the process; SlotKeyOf takes the three
@@ -1069,9 +1140,11 @@ static void TestForms() {
     CHECK(SlotKeyOf(0x0004001000022100ull) == 0 && SlotKeyOf(azl::title_rules::kAppTid) == azl::title_rules::kAppTid); // (3DS Link is in the band: Register refuses it)
     // (DPAPP-2j) the form M3c1 is made again (the real AM refused the system form on the SD card, prova-2i); no fallback to HOME; the system form
     // and the old form are never installed; the jump goes to M3c1 and to the old form, never to the system form
-    CHECK(kComposerVersion == 4 && kPreparedForm == kFormDlpChild && !kFallbackToApplicationForm && Installable(kFormDlpChild));
-    CHECK(!Installable(kFormSystem) && !Installable(kFormApplication) && Jumpable(kFormDlpChild) && Jumpable(kFormApplication) && !Jumpable(kFormSystem));
-    CHECK(kForms[0] == kFormDlpChild && kForms[1] == kFormApplication && kForms[2] == kFormSystem);
+    // (DPAPP-visible, 2026-11-23) the application form is the one made - ONE id, listed in HOME as "[Child] <game>"; M3c1 is read, migrated, jumped to
+    // while it is still there, never installed again; the system form never
+    CHECK(kComposerVersion == 6 && kPreparedForm == kFormApplication && Installable(kFormApplication));
+    CHECK(!Installable(kFormSystem) && !Installable(kFormDlpChild) && Jumpable(kFormDlpChild) && Jumpable(kFormApplication) && !Jumpable(kFormSystem));
+    CHECK(kForms[0] == kFormApplication && kForms[1] == kFormDlpChild && kForms[2] == kFormSystem);
     // (the build 2h) the record of the system form, the old child's form and the ticket: written and read again; a record of the builds 2f/2g has
     // no prev_other_form - the other of its two forms; an old child in the run's own form, a ticket word this version does not know: refused
     Guest sg = MakeGuest(kIslandEur);
@@ -1235,42 +1308,49 @@ static void TestForms() {
     // NEVER; the old child gone or at another version: taken away as before; AM silent about the old one: left for later
     Fresh();
     ClearRegistry();
+    // (DPAPP-visible) the new form is the application one, the old child M3c1 (its own composer 4: AM lists it at its own version)
     Guest mig = MakeGuest(kIslandEur, GuestState::Preparing); // (a finished new form: AM lists both)
-    mig.form = kFormDlpChild;
-    mig.composer = 1;
+    mig.form = kFormApplication;
+    mig.composer = 4;
     mig.prev_other = true;
     mig.prev_other_version = 1024;
+    mig.prev_other_form = kFormDlpChild;
     Guest cut = MakeGuest(kGameB, GuestState::Preparing); // (cut before the Finish: only the old one)
-    cut.form = kFormDlpChild;
-    cut.composer = 1;
+    cut.form = kFormApplication;
+    cut.composer = 4;
     cut.prev_other = true;
     cut.prev_other_version = 1024;
+    cut.prev_other_form = kFormDlpChild;
     Guest moved_on = MakeGuest(kGameC, GuestState::Preparing); // (the old one at another version than the record says: taken away)
-    moved_on.form = kFormDlpChild;
+    moved_on.form = kFormApplication;
+    moved_on.composer = 4;
     moved_on.prev_other = true;
     moved_on.prev_other_version = 1024;
+    moved_on.prev_other_form = kFormDlpChild;
     for (const Guest& x : {mig, cut, moved_on}) {
         CHECK(SaveGuest(x));
         Put(BlockPath(x.prepared), std::string(azl::dlp_children::kBlockBytes, 'b'));
     }
     FakeConsole mc;
-    mc.titles = {{AmTitleFor(mig.prepared, kFormDlpChild), 1024}, {mig.prepared, 1024}, {cut.prepared, 1024}, {moved_on.prepared, 1008}};
+    mc.titles = {{AmTitleFor(mig.prepared, kFormDlpChild), 1024}, {mig.prepared, static_cast<u16>(1024 + VersionAdd(kComposerVersion))}, {AmTitleFor(cut.prepared, kFormDlpChild), 1024},
+                 {AmTitleFor(moved_on.prepared, kFormDlpChild), 1008}}; // (the new child of mig is at the composer's raise: 1024 + VersionAdd(kComposerVersion))
     const StartReport rm = SweepAtStart(mc);
     CHECK(rm.reverted == 2 && rm.taken == 1 && rm.failed == 0);
-    // (DPAPP-2j) mig: the new hidden child (M3c1) is there whole and ours - kept (KeepNew: the old form, visible in HOME, is never installed again,
-    // never gone back to); its pending part dropped, nothing deleted - the old form is a Repair of the next look
-    CHECK(!Has(mc.deleted, AmTitleFor(mig.prepared, kFormDlpChild)) && !Has(mc.deleted, mig.prepared) && Has(mc.pending, AmTitleFor(mig.prepared, kFormDlpChild)));
-    CHECK(!Has(mc.deleted, AmTitleFor(cut.prepared, kFormDlpChild)) && !Has(mc.deleted, cut.prepared) && Has(mc.pending, AmTitleFor(cut.prepared, kFormDlpChild)));
-    CHECK(!Has(mc.pending, mig.prepared) && !Has(mc.pending, cut.prepared));
-    CHECK(Has(mc.deleted, moved_on.prepared) && !Has(mc.disabled, mig.prepared) && !Has(mc.disabled, cut.prepared));
+    // (DPAPP-visible) mig: the new child (the application form) is there whole and ours - kept (KeepNew: M3c1 is never installed again, never gone back to);
+    // its pending part dropped, nothing deleted - the old M3c1 is a Repair of the next look. cut: the new one never reached AM's Finish - back to M3c1
+    CHECK(!Has(mc.deleted, AmTitleFor(mig.prepared, kFormDlpChild)) && !Has(mc.deleted, mig.prepared) && Has(mc.pending, mig.prepared));
+    CHECK(!Has(mc.deleted, AmTitleFor(cut.prepared, kFormDlpChild)) && !Has(mc.deleted, cut.prepared) && Has(mc.pending, cut.prepared));
+    CHECK(!Has(mc.pending, AmTitleFor(mig.prepared, kFormDlpChild)) && !Has(mc.pending, AmTitleFor(cut.prepared, kFormDlpChild)));
+    CHECK(Has(mc.deleted, AmTitleFor(moved_on.prepared, kFormDlpChild)) && !Has(mc.disabled, mig.prepared) && !Has(mc.disabled, cut.prepared));
     left = LoadGuests();
     CHECK(left.size() == 2);
     for (const Guest& x : left) {
-        const bool kept_new = x.prepared == mig.prepared; // (DPAPP-2j: KeepNew, the M3c1 child; cut: back to the old form, RevertOther)
+        const bool kept_new = x.prepared == mig.prepared; // (KeepNew, the child of the form made now; cut: back to M3c1, RevertOther)
         CHECK((x.prepared == mig.prepared || x.prepared == cut.prepared) && x.state == GuestState::Installed);
-        CHECK(kept_new ? (x.form == kFormDlpChild && x.composer == 0 && FormOf(x.prepared) == kFormDlpChild)
-                       : (x.form == kFormApplication && x.composer == 1 && FormOf(x.prepared) == kFormApplication));
+        CHECK(kept_new ? (x.form == kFormApplication && x.composer == 0 && FormOf(x.prepared) == kFormApplication)
+                       : (x.form == kFormDlpChild && x.composer == 4 && FormOf(x.prepared) == kFormDlpChild));
         CHECK(!x.prev_other && x.prev_other_version == 0 && x.child_version == 1024 && IsOwnedGuestTid(x.prepared));
+        CHECK(AmVersionOf(x) == (kept_new ? 1024 + VersionAdd(kComposerVersion) : 1024)); // (the version AM lists: the raised one of the new child, the old child's own)
         CHECK(Exists(BlockPath(x.prepared))); // (the old child's block stays: it is the child that works)
     }
     CHECK(!Exists(BlockPath(moved_on.prepared)) && !IsOwnedGuestTid(moved_on.prepared));
@@ -1306,6 +1386,66 @@ static void TestForms() {
 // (the review of the build 2h) the start: R1 - a run cut after its Begin left the ticket its record says is ours, with no title: it goes with the
 // record (the record stays as a removal when it does not go); never a ticket the record does not say is ours. R2 - a migration from M3c1 cut after
 // AM's Finish keeps the new child (KeepNew), never goes back to M3c1. R3 - RevertOther never deletes a listed title whose code does not read.
+// (the review of 1.1.5) a run undone over a child at a RAISED version: the record of composer 0 (an adopted title, a run undone) keeps its child's own version when it already
+// says the version AM lists - nothing is taken off by a composer that raises nothing
+static void TestRevertRaised() {
+    Fresh();
+    ClearRegistry();
+    Guest c = MakeGuest(kIslandEur, GuestState::Preparing);
+    c.form = kFormApplication;
+    c.composer = 0;
+    c.child_version = 1024;
+    SetAmVersion(c, 1025);
+    c.prev_installed = true;
+    c.prev_version = 1025;
+    CHECK(SaveGuest(c));
+    FakeConsole con;
+    con.titles = {{c.prepared, 1025}};
+    const StartReport r = SweepAtStart(con);
+    CHECK(r.reverted == 1);
+    const std::vector<Guest> left = LoadGuests();
+    CHECK(left.size() == 1 && left[0].state == GuestState::Installed && left[0].child_version == 1024 && AmVersionOf(left[0]) == 1025 && left[0].composer == 0);
+    CHECK(OwnVersionListed(c, 1025) == 1024);  // (the record says 1025: its child_version stays)
+    Guest legacy = MakeGuest(kIslandEur);
+    legacy.composer = 4;
+    CHECK(OwnVersionListed(legacy, 1008) == 1008); // (a record that does not say it: the raise of its composer - none - taken off)
+    Guest raised = MakeGuest(kIslandEur);
+    raised.composer = 5;
+    CHECK(OwnVersionListed(raised, 1025) == 1024);
+    // the note "made by an older 3DS Link": M3c1 and the black ones yes; the new form at the raise, whatever composer the record says (0: adopted), no
+    Guest m3 = MakeGuest(kIslandEur);
+    m3.composer = 4;
+    m3.form = kFormDlpChild;
+    CHECK(MadeByOlderApp(m3));
+    Guest black = MakeGuest(kIslandEur);
+    black.composer = 1;
+    black.form = kFormApplication;
+    CHECK(MadeByOlderApp(black));
+    SetAmVersion(black, 1025); // (child_version 1024: the raise of composer 5 - the build 9fd0c381's: HOME lists it, with no banner and a long description)
+    CHECK(MadeByOlderApp(black));  // (composer 1 here: older)
+    black.composer = 5;
+    CHECK(MadeByOlderApp(black));  // (composer 5 is older than 6: "to update" - the raise says it too)
+    black.composer = 0;
+    CHECK(MadeByOlderApp(black));  // (adopted at the raise of composer 5: still the older raise)
+    SetAmVersion(black, static_cast<u16>(1024 + VersionAdd(kComposerVersion))); // (the raise of the composer of now)
+    CHECK(!MadeByOlderApp(black));
+    black.composer = 6;
+    CHECK(!MadeByOlderApp(black));
+    black.composer = 5;  // (a record that says composer 5 at the raise of 6: the title is what says it - not older)
+    CHECK(!MadeByOlderApp(black));
+    black.composer = 0;
+    black.form = kFormDlpChild; // (M3c1 is never at the raise: its form says it)
+    CHECK(MadeByOlderApp(black));
+    SetAmVersion(black, 1024);
+    black.form = kFormApplication;
+    CHECK(MadeByOlderApp(black) && MadeByOlderApp(raised));  // (the record of composer 5: older than the composer of now)
+    raised.composer = kComposerVersion;
+    CHECK(!MadeByOlderApp(raised));  // (a record of the composer of now)
+    // IsOwnOrRaised: a title Adopt may take - at the child's own version, or raised by the count of composer 5 up to the composer of now - and no other
+    CHECK(IsOwnOrRaised(1024, 1024) && IsOwnOrRaised(1024, 1025) && IsOwnOrRaised(1024, 1026));
+    CHECK(!IsOwnOrRaised(1024, 1027) && !IsOwnOrRaised(1024, 1023) && !IsOwnOrRaised(1024, 0));
+}
+
 static void TestStart2hRev() {
     // R1: TakeAway of a run that died with no title: the ticket alone, then the record
     for (int stays = 0; stays < 2; ++stays) {
@@ -1347,7 +1487,7 @@ static void TestStart2hRev() {
     ClearRegistry();
     {
         Guest mig = MakeGuest(kIslandEur, GuestState::Preparing);
-        mig.form = kFormDlpChild;
+        mig.form = kFormApplication; // (DPAPP-visible: the new child is in the form made now)
         mig.composer = 2;
         mig.prev_other = true;
         mig.prev_other_version = 1024;
@@ -1357,16 +1497,20 @@ static void TestStart2hRev() {
         CHECK(DecideAtStart(mig, Presence::Present, 1040, "CTR-P-ATSP", Presence::Present, 1024, "CTR-P-ATSP") == StartAct::KeepNew);
         CHECK(DecideAtStart(mig, Presence::Present, 1040, "", Presence::Present, 1024, "CTR-P-ATSP") == StartAct::RevertOther); // (its code unread)
         CHECK(DecideAtStart(mig, Presence::Absent, 0, "", Presence::Present, 1024, "CTR-P-ATSP") == StartAct::RevertOther);  // (cut before the Finish)
-        Guest from_app = mig;
-        from_app.prev_other_form = kFormApplication; // (DPAPP-2j: the old form shows in HOME and is never installed again - the new child is kept too)
-        CHECK(DecideAtStart(from_app, Presence::Present, 1040, "CTR-P-ATSP", Presence::Present, 1024, "CTR-P-ATSP") == StartAct::KeepNew);
+        Guest from_dlp = mig;
+        from_dlp.prev_other_form = kFormDlpChild; // (DPAPP-visible: M3c1 is never installed again either - the new child is kept too)
+        CHECK(DecideAtStart(from_dlp, Presence::Present, 1040, "CTR-P-ATSP", Presence::Present, 1024, "CTR-P-ATSP") == StartAct::KeepNew);
+        Guest to_dlp = mig; // (a record of the builds before: the new form was M3c1, the old child the black one - the old child is the form made now)
+        to_dlp.form = kFormDlpChild;
+        to_dlp.prev_other_form = kFormApplication;
+        CHECK(DecideAtStart(to_dlp, Presence::Present, 1040, "CTR-P-ATSP", Presence::Present, 1024, "CTR-P-ATSP") == StartAct::RevertOther);
         FakeConsole c;
-        c.titles = {{AmTitleFor(mig.prepared, kFormDlpChild), 1040}, {AmTitleFor(mig.prepared, kFormSystem), 1024}};
+        c.titles = {{mig.prepared, static_cast<u16>(1024 + VersionAdd(kComposerVersion))}, {AmTitleFor(mig.prepared, kFormSystem), 1024}};
         const StartReport r = SweepAtStart(c);
-        CHECK(r.reverted == 1 && c.deleted.empty() && c.tickets_alone.empty() && Has(c.pending, AmTitleFor(mig.prepared, kFormDlpChild)));
+        CHECK(r.reverted == 1 && c.deleted.empty() && c.tickets_alone.empty() && Has(c.pending, mig.prepared));
         const std::vector<Guest> left = LoadGuests();
-        CHECK(left.size() == 1 && left[0].state == GuestState::Installed && left[0].form == kFormDlpChild && left[0].composer == 0 &&
-              left[0].child_version == 1040 && !left[0].prev_other && FormOf(mig.prepared) == kFormDlpChild);
+        CHECK(left.size() == 1 && left[0].state == GuestState::Installed && left[0].form == kFormApplication && left[0].composer == 0 &&
+              left[0].child_version == 1024 && AmVersionOf(left[0]) == 1024 + VersionAdd(kComposerVersion) && !left[0].prev_other && FormOf(mig.prepared) == kFormApplication);
     }
     // R3: RevertOther with the new form's title listed and its code unread: never deleted; with no title and the ticket ours: the ticket alone
     Fresh();
@@ -1474,6 +1618,16 @@ static void TestSec2h() {
     CHECK(dl_recv_refusal(0x0003000042383841ull) == DL_RECV_NOT_SD && dl_recv_refusal(0x0004000000123402ull) == DL_RECV_NOT_SD);  // TWL, variation 02
     CHECK(dl_recv_refusal(azl::title_rules::kAppTid) == DL_RECV_SELF && dl_recv_refusal(azl::title_rules::kAppTid | 0x01) == DL_RECV_SELF);
     CHECK(dl_recv_refusal(0x0004000E0F83D100ull) == DL_RECV_OK); // (an update is not 3DS Link)
+    // the offer's entries themselves: one of 0 blocks (a size of 0) never finishes, the second entry with an earlier id would undo the first
+    {
+        const uint64_t empty_first[2] = {0x0004000000055D00ull, kIslandEur};
+        CHECK(dl_recv_entry_refusal(empty_first, 0, 0) == DL_RECV_NOT_TITLE && dl_recv_entry_refusal(empty_first, 3000, 1) == DL_RECV_OK);
+        const uint64_t twice[4] = {kIslandEur, 0x0004000E000F8200ull, kIslandEur, kIslandEur};
+        CHECK(dl_recv_entry_refusal(twice, 3000, 0) == DL_RECV_OK && dl_recv_entry_refusal(twice, 12, 1) == DL_RECV_OK);
+        CHECK(dl_recv_entry_refusal(twice, 3000, 2) == DL_RECV_NOT_TITLE && dl_recv_entry_refusal(twice, 3000, 3) == DL_RECV_NOT_TITLE);
+        const uint64_t single[1] = {kIslandEur};
+        CHECK(dl_recv_entry_refusal(single, 1, 0) == DL_RECV_OK); // (one block is a title: the last block may be partial)
+    }
     // every id the filter lets through is one FBI's rule (the module's ts_title_dest) puts on the SD card
     u64 seed = 0x9E3779B97F4A7C15ull;
     for (int i = 0; i < 20000; ++i) {
@@ -1770,6 +1924,122 @@ static void TestDelivery2j() {
     CHECK(dl_recv_refusal(0x000400010F8F8200ull) == DL_RECV_GUEST_OTHER && dl_recv_refusal(0x000400100FF15F00ull) == DL_RECV_GUEST_OTHER);
 }
 
+// (2026-12-04) Titles Delivery's receiver gives AM the first byte of a title only once the CIA's own ticket and TMD name the title the offer announced
+// (titleshare_host/cia_tid.h, asked by the module's writer_fn before its first write): every guard judges the announced id, AM installs what the CIA
+// names. Against the sender's own CIA (cia_front_build, the module's code) and hand-made ones: the same id passes, another id in the ticket, in the TMD or
+// in both does not (3DS Link itself, a child, a system title announced as a game), a CIA that cannot be read does not, and until the TMD's id is there
+// the answer is "more" at every length (copied to a buffer of that length: a read past it is ASan's).
+static void PutBe(std::vector<uint8_t>& v, size_t at, uint64_t x, int n) {
+    for (int i = 0; i < n; i++) {
+        v[at + i] = static_cast<uint8_t>(x >> (8 * (n - 1 - i)));
+    }
+}
+
+static std::vector<uint8_t> SenderCia(uint64_t tid, size_t* tmdIdEnd, size_t* tikIdAt, size_t* tmdIdAt) {
+    std::vector<uint8_t> tmd(0x140 + 0xC4 + 0x24 * 64 + 0x30, 0);
+    PutBe(tmd, 0, 0x10004, 4);                                   // RSA-2048 with SHA-256, as a console's TMD
+    std::memcpy(&tmd[0x140], "Root-CA00000003-CP0000000b", 26);  // (the issuer)
+    PutBe(tmd, 0x140 + 0x4C, tid, 8);
+    PutBe(tmd, 0x140 + 0x9E, 1, 2);                              // one content
+    PutBe(tmd, 0x140 + 0xC4 + 2, 1, 2);                          // its info record: from 0, one
+    const size_t cr = 0x140 + 0xC4 + 0x24 * 64;
+    PutBe(tmd, cr + 6, 0x0001, 2);                               // (encrypted: the builder clears it)
+    PutBe(tmd, cr + 8, 0x8000, 8);
+    static uint8_t certs[CIA_CERT_SIZE];
+    static cia_front f;
+    std::vector<uint8_t> out;
+    if (cia_front_build(&f, tmd.data(), tmd.size(), certs) != 0) {
+        return out;
+    }
+    out.assign(f.front, f.front + f.frontSize);
+    out.resize(out.size() + 0x8000, 0xAA);
+    *tikIdAt = f.offTicket + TICKET_TID_OFFSET;
+    *tmdIdAt = f.offTmd + 0x140 + 0x4C;
+    *tmdIdEnd = *tmdIdAt + 8;
+    return out;
+}
+
+static int CiaCheck(const std::vector<uint8_t>& cia, size_t len, size_t limit, uint64_t tid, uint64_t* tk = nullptr, uint64_t* tm = nullptr) {
+    std::vector<uint8_t> pre(cia.begin(), cia.begin() + static_cast<std::ptrdiff_t>(len)); // (exactly len bytes on the heap)
+    pre.shrink_to_fit();
+    return cia_tid_check(pre.data(), pre.size(), limit, tid, tk, tm);
+}
+
+static void TestCiaTid() {
+    const size_t limit = 128 * 1456; // (the module's stage: TS_AM_AGG blocks of TS_BLOCK)
+    const uint64_t game = 0x0004000000055D00ull;
+    size_t need = 0, tikAt = 0, tmdAt = 0;
+    std::vector<uint8_t> cia = SenderCia(game, &need, &tikAt, &tmdAt);
+    CHECK(!cia.empty());
+    if (cia.empty()) {
+        return;
+    }
+    CHECK(need == 0x2F54 && tikAt == 0x2A40 + 0x1DC); // (the sender's layout: 0x2020 + 0xA00 + 0x350, RSA-2048)
+    uint64_t tk = 1, tm = 1;
+    CHECK(CiaCheck(cia, cia.size(), limit, game, &tk, &tm) == CIA_TID_MATCH && tk == game && tm == game);
+    // every length before the TMD's id: wait (and nothing read past it); from it on: the answer
+    int more = 0;
+    for (size_t len = 0; len < need; len++) {
+        more += CiaCheck(cia, len, limit, game) == CIA_TID_MORE ? 1 : 0;
+    }
+    CHECK(more == static_cast<int>(need));
+    CHECK(CiaCheck(cia, need, limit, game) == CIA_TID_MATCH && CiaCheck(cia, need, need, game) == CIA_TID_MATCH);
+    CHECK(CiaCheck(cia, cia.size(), need - 1, game) == CIA_TID_BAD); // (the ids beyond what the caller can hold: it could never see them)
+    // another title announced than the CIA is: 3DS Link itself, a Download Play child, a system application, another game
+    const uint64_t reals[] = {azl::title_rules::kAppTid, 0x000400010F8F8200ull, 0x0004001000022000ull, 0x0004000000030800ull};
+    for (const uint64_t real : reals) {
+        size_t n2 = 0, a2 = 0, b2 = 0;
+        const std::vector<uint8_t> other = SenderCia(real, &n2, &a2, &b2);
+        tk = tm = 0;
+        CHECK(CiaCheck(other, other.size(), limit, game, &tk, &tm) == CIA_TID_OTHER && tk == real && tm == real);
+        CHECK(CiaCheck(other, n2 - 1, limit, game) == CIA_TID_MORE); // (and it is never judged on less than the TMD's id)
+        CHECK(CiaCheck(other, other.size(), limit, real) == CIA_TID_MATCH);
+    }
+    // the ticket alone, or the TMD alone, names another title
+    std::vector<uint8_t> t1 = cia;
+    PutBe(t1, tikAt, azl::title_rules::kAppTid, 8);
+    CHECK(CiaCheck(t1, t1.size(), limit, game, &tk, &tm) == CIA_TID_OTHER && tk == azl::title_rules::kAppTid && tm == game);
+    std::vector<uint8_t> t2 = cia;
+    PutBe(t2, tmdAt, azl::title_rules::kAppTid, 8);
+    CHECK(CiaCheck(t2, t2.size(), limit, game, &tk, &tm) == CIA_TID_OTHER && tk == game && tm == azl::title_rules::kAppTid);
+    std::vector<uint8_t> t3 = cia;
+    PutBe(t3, tmdAt + 7, 0x01, 1); // (one bit of the low byte)
+    CHECK(CiaCheck(t3, t3.size(), limit, game) == CIA_TID_OTHER);
+    // a CIA that cannot be read: a signature type that is not known (ticket, TMD), a header, a ticket or a TMD of a size that cannot be
+    std::vector<uint8_t> b1 = cia;
+    PutBe(b1, 0x2A40, 0x20000, 4);
+    CHECK(CiaCheck(b1, b1.size(), limit, game) == CIA_TID_BAD);
+    std::vector<uint8_t> b2 = cia;
+    PutBe(b2, 0x2DC0, 0x0, 4);
+    CHECK(CiaCheck(b2, b2.size(), limit, game) == CIA_TID_BAD);
+    std::vector<uint8_t> b3 = cia;
+    b3[0] = 0xFF; b3[1] = 0xFF; b3[2] = 0xFF; b3[3] = 0xFF; // (a header of 4 GiB: the ticket beyond any stage)
+    CHECK(CiaCheck(b3, b3.size(), limit, game) == CIA_TID_BAD);
+    std::vector<uint8_t> b4 = cia;
+    b4[0] = 0x10; b4[1] = 0; // (a header smaller than itself)
+    CHECK(CiaCheck(b4, b4.size(), limit, game) == CIA_TID_BAD);
+    std::vector<uint8_t> b5 = cia;
+    b5[0x0C] = 0x00; b5[0x0D] = 0x01; // (a ticket of 0x100 bytes: its id would be past it)
+    CHECK(CiaCheck(b5, b5.size(), limit, game) == CIA_TID_BAD);
+    std::vector<uint8_t> b6 = cia;
+    b6[0x10] = 0x40; b6[0x11] = 0x00; b6[0x12] = 0; b6[0x13] = 0; // (a TMD of 0x40 bytes)
+    CHECK(CiaCheck(b6, b6.size(), limit, game) == CIA_TID_BAD);
+    CHECK(CiaCheck(cia, cia.size(), 0x10, game) == CIA_TID_BAD);
+    // other signature types (RSA-4096 ticket, ECDSA TMD), a header of another size: the same reading
+    std::vector<uint8_t> h(0x3000, 0);
+    h[0] = 0x40; h[1] = 0; // header 0x40
+    h[0x08] = 0x00; h[0x09] = 0x01;          // certificates 0x100: the ticket at 0x140
+    h[0x0C] = 0x00; h[0x0D] = 0x03;          // ticket 0x300: the TMD at 0x440
+    h[0x10] = 0x00; h[0x11] = 0x02;          // TMD 0x200
+    PutBe(h, 0x140, 0x10003, 4);
+    PutBe(h, 0x140 + 0x240 + 0x9C, game, 8);
+    PutBe(h, 0x440, 0x10005, 4);
+    PutBe(h, 0x440 + 0x80 + 0x4C, game, 8);
+    CHECK(CiaCheck(h, h.size(), limit, game) == CIA_TID_MATCH);
+    CHECK(CiaCheck(h, 0x440 + 0x80 + 0x4C + 7, limit, game) == CIA_TID_MORE);
+    CHECK(CiaCheck(h, h.size(), limit, game + 0x100) == CIA_TID_OTHER);
+}
+
 int main() {
     const fs::path dir = fs::temp_directory_path() / ("azl_dlpstore_" + std::to_string(::getpid()));
     fs::remove_all(dir);
@@ -1792,12 +2062,15 @@ int main() {
     TestExclude();
     TestGuestFolderGuard();
     TestStart();
+    TestAmVersion();
     TestForms();
     TestStart2hRev();
+    TestRevertRaised();
     TestSec2h();
     TestSec2hSecond();
     TestOtherConsole2j();
     TestDelivery2j();
+    TestCiaTid();
     if (chdir("/") != 0) {
         std::fprintf(stderr, "cannot leave %s\n", dir.string().c_str());
     }

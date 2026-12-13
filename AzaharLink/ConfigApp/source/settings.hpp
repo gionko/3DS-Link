@@ -14,7 +14,7 @@
 
 namespace setup {
 
-constexpr const char* kVersion = "1.1.4";
+constexpr const char* kVersion = "1.1.5";
 // The places that are not the app's to choose: Luma3DS loads plugins from this folder (a title's copy of the plugin goes to
 // sdmc:/luma/plugins/<title id>/, games.hpp), and the plugin reads its settings and writes its logs in sdmc:/3ds/3DSLink, whatever folder
 // the app itself is in (kIniPath and the folder are in paths.hpp with the other fixed places). Until 2026-10-19 the settings were in
@@ -118,6 +118,12 @@ ServerParse ParseServer(const std::string& text, Server& out);
 // it was; a name that is not valid (too long, a character that is not allowed) is left out and the room kept.
 ServerParse ParseServerLine(const std::string& line, Server& out);
 
+// A password the keyboard gave that AzaharLink.ini keeps whole: the reader of the ini (azl::ini::SplitLine, the plugin's and the app's) drops the
+// blanks around a value and a line break would end the line, so a password that starts or ends with a space or a tab, or holds a line break, would
+// reach the plugin changed while the app's test of the room used it as typed. Such a password is refused where it is typed (the rooms already in
+// servers.txt are left as they are).
+bool PasswordKeptByIni(const std::string& password);
+
 // The rooms the user has used, the most recently used first, at most kMax of them, none twice. The file (servers.txt in the app's data folder)
 // is plain text, one room per line: "host", "host:port" (the port is left out when it is the default), and "|name" after it when the room has a
 // name, e.g. "192.168.1.20:24999|Home PC", and "|password" after that when it has one ("host||password" for a room with no name). A name never
@@ -137,6 +143,10 @@ public:
     // Like Add, but a full list gives up the room that was used the longest ago: for a room that was just proven to work.
     // Returns false when the list did not change (the room was on top already).
     bool Use(const Server& server);
+    // The room that just passed the connection test: Use, except for a public room the user never kept (`public_room` and not in the list),
+    // which leaves the list as it is: a test does not give up a saved room (and its password) for a room of the public list.
+    // Returns false when the list did not change.
+    bool UseTested(const Server& server, bool public_room);
     // Returns false when there is no such entry.
     bool Remove(std::size_t index);
     // Puts a room in the place of entry `index` (the name, the address, the port and the password may all be new), where it was in the list.

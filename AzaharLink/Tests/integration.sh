@@ -16,7 +16,10 @@
 #     one of ours a second, a chat switched off,
 #   - dlp_room_probe: the fake Download Play lobby over the real room (the whole lobby then the game's UDS, four players, a client that leaves and a creator that goes),
 #   - dlp_real_room_probe: the REAL Download Play of 1.1.3 over the real room (I1 our host and our searcher, I2 our host and a model of Azahar's client, I3 20 rounds, I4 the host's wait for the children, 1.1.4,
-#     I5 route B of 1.1.4: the 3DS Link app's Download Play page joins our host, leaves politely, and the prepared child's plugin comes back with its MAC and name),
+#     I5 route B of 1.1.4: the 3DS Link app's Download Play page joins our host, leaves politely, and the prepared child's plugin comes back with its MAC and name,
+#     I6 of 1.1.5: our host sends its child to the model of Azahar's client, through a gate that delays its link: the room's round trip, 100 ms, its network thread
+#     stopped 1.5 s), and again against the plugin's own ENet layer (dlp_real_room_probe_3ds, built by Tests/enet3ds/build.sh): I6 and I6t, the times with a
+#     send of the console faked under the layer, one line of figures per run for the simulation of a session,
 #   - ipc_test: libctru's real uds.c / ndm.c -> UdsHle -> the room (32-bit, fake kernel),
 #   - ffe_replay_test: the FFE golden replay through UdsHle against an Azahar host model and two Azahar client models,
 #   - trace_replay_test: the real traces of the console (FFE and TFH as host, the lid episode with a second lobby in the
@@ -55,8 +58,12 @@ sleep 2
 
 RC=0
 # (the whole repository is mounted: the policy check, run first by Tests/lane.sh as by Tests/run.sh, reads the neighbour DlpLink through ../DlpLink)
-MSYS_NO_PATHCONV=1 docker run --rm --network $NET -v "$(cd .. && (pwd -W 2>/dev/null || pwd)):/src" -w /src/AzaharLink \
-    -e BUILD_ONLY=1 -e R1=$R1 -e R2=$R2 $BUILD_IMAGE bash -c '
+# (Linux, native Docker: with vm.mmap_rnd_bits=32, the default of Ubuntu 23.10 and later, the AddressSanitizer of the image's gcc 12 fails at random
+#  with endless "AddressSanitizer:DEADLYSIGNAL": the build container runs without address randomization (setarch -R needs the personality call,
+#  which Docker's default seccomp profile refuses). Docker Desktop on Windows needs nothing.)
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) NO_ASLR_OPT=(); NO_ASLR=() ;; *) NO_ASLR_OPT=(--security-opt seccomp=unconfined); NO_ASLR=(setarch "$(uname -m)" -R) ;; esac
+MSYS_NO_PATHCONV=1 docker run --rm ${NO_ASLR_OPT[@]+"${NO_ASLR_OPT[@]}"} --network $NET -v "$(cd .. && (pwd -W 2>/dev/null || pwd)):/src" -w /src/AzaharLink \
+    -e BUILD_ONLY=1 -e R1=$R1 -e R2=$R2 $BUILD_IMAGE ${NO_ASLR[@]+"${NO_ASLR[@]}"} bash -c '
       bash Tests/lane.sh room && /tmp/azl_tests/room_integration $R1 24872 $R2 24872 &&
       /tmp/azl_tests/lobby_probe_test $R1 24872 $R2 24872 &&
       bash Tests/enet3ds/build.sh && /tmp/azl_e3ds/room_integration_3ds --tx-queue && /tmp/azl_e3ds/enet_path_test_3ds && /tmp/azl_e3ds/soc_send_test_3ds &&
@@ -64,6 +71,7 @@ MSYS_NO_PATHCONV=1 docker run --rm --network $NET -v "$(cd .. && (pwd -W 2>/dev/
       /tmp/azl_tests/chat_room_probe $R1 24872 &&
       /tmp/azl_tests/dlp_room_probe $R1 24872 &&
       /tmp/azl_tests/dlp_real_room_probe $R1 24872 &&
+      /tmp/azl_e3ds/dlp_real_room_probe_3ds $R1 24872 I6 I6t &&
       bash Tests/ipc_test/build.sh && /tmp/azl_tests32/ipc_test $R1 24872 &&
       /tmp/azl_tests32/ffe_replay_test && /tmp/azl_tests32/trace_replay_test && /tmp/azl_tests32/result_closure_test &&
       /tmp/azl_tests32/command_matrix_test && /tmp/azl_tests32/ndm_wiring_test && /tmp/azl_tests32/dlp_fkcl_test &&

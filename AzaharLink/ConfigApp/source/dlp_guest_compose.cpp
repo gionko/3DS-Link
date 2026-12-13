@@ -116,6 +116,24 @@ int SecondaryKey(const ComposeIn& in, const Source& src, const NcchPlan& plan, c
     return done(Slot25Step::Found, 0);
 }
 
+// (DPAPP-visible-2) 3DS Link's banner into the work file, at `out_at` of it (where the child's content stops to make room), and into the hash of the new content: the
+// banner, then zeros to the end of its room. Written through the stream's own chunk (`in.buf`, free at this point).
+int InsertBanner(const ComposeIn& in, const BannerPlan& bp, u64 out_at, sha256_ctx* fresh) {
+    for (u64 done = 0; done < bp.delta;) {
+        const std::size_t n = static_cast<std::size_t>(bp.delta - done < in.buf_size ? bp.delta - done : in.buf_size);
+        for (std::size_t i = 0; i < n; ++i) {
+            const u64 at = done + i;
+            in.buf[i] = at < bp.size ? bp.data[at] : 0;
+        }
+        sha256_update(fresh, in.buf, n);
+        if (!in.temp(in.tctx, out_at + done, in.buf, n)) {
+            return kErrTemp;
+        }
+        done += n;
+    }
+    return 0;
+}
+
 // The text of CryptoLine, made without printf (the composer writes nothing: Tests/policy_check.sh)
 struct Text {
     char* p;
@@ -168,14 +186,15 @@ int Compose(const ComposeIn& in, Composed* out) {
         return kErrNoMemory;
     }
 #ifndef DLPGUEST_TEST_VISIBLE
-    if ((in.variant & kHide) == 0) {
-        return kErrCannotHide;  // the user's decision: a prepared child is never installed visible (the plain P2a is made by Tests/ alone, for its md5)
+    if (in.variant != kMark) {
+        return kErrCannotHide;  // (DPAPP-visible) the decision of the user: a prepared child is the marked one and nothing else (the plain P2a and the hidden P2n are made by Tests/ alone, for their md5)
     }
 #endif
-    if ((in.variant & kFixCrr) != 0) {
+    if ((in.variant & kFixCrr) != 0 || ((in.variant & kHide) != 0 && (in.variant & kMark) != 0)) {
         return kErrVariant;
     }
     const bool hide = (in.variant & kHide) != 0;
+    const bool mark = (in.variant & kMark) != 0;
     Secrets sec;
 
     // ---- the CIA's parts: the layout against its length, the front (header, certificates, ticket, TMD), one content of the child
@@ -200,6 +219,10 @@ int Compose(const ComposeIn& in, Composed* out) {
     if (tmd.tid != out->tik.tid || (tmd.tid >> 32) != kChildCategory || tmd.size != lay.content || lay.content < kPlainHead || lay.content % kMediaUnit != 0) {
         return kErrNotCia;
     }
+    if (static_cast<u32>(tmd.version) + in.version_add > 0xFFFFu) {
+        return kErrVariant;  // (DPAPP-visible) the child's version cannot be raised: this version of the app does not make it
+    }
+    out->am_version = static_cast<u16>(tmd.version + in.version_add);
     const bool encrypted = (tmd.type & 1) != 0;
     if (encrypted) {
         if (!TitleKey(*in.keys, out->tik, sec.title_key)) {
@@ -241,6 +264,7 @@ int Compose(const ComposeIn& in, Composed* out) {
     u8 ncch_head[0x200];
     std::memcpy(ncch_head, plain_head, sizeof(ncch_head));
     PatchList patches;
+    BannerPlan banner;  // (DPAPP-visible-2) none until the ExeFS has been looked at
     if (HeaderPatches(plain_head, in.prepared, in.am_title != 0 ? in.am_title : in.prepared, &patches) != NcchWhy::Ok) {
         return kErrNcch;
     }
@@ -262,7 +286,7 @@ int Compose(const ComposeIn& in, Composed* out) {
             return kErrNcch;
         }
     }
-    if (hide) {
+    if (hide || mark) {
         if (plan.exefs_size < 0x200 || plan.exefs_hash_size < 0x200 || plan.exefs_hash_size > kHashedMax) {
             return kErrCannotHide;
         }
@@ -279,8 +303,16 @@ int Compose(const ComposeIn& in, Composed* out) {
         if (icon_bytes == nullptr) {
             return kErrNoSource;
         }
-        if (HidePatches(ncch_head, plan.exefs_at, hashed, static_cast<std::size_t>(plan.exefs_hash_size), icon, icon_bytes, &patches, &out->icon_flags_before) !=
-            NcchWhy::Ok) {
+        if (mark) {
+            // (DPAPP-visible-2) where 3DS Link's banner goes in the ExeFS (`hashed` starts with its header: plain): a child that does not take it has none
+            PlanBanner(ncch_head, hashed, plan, lay.content, in.banner, in.banner_size, &banner);
+        }
+        const NcchWhy icon_patched =
+            mark ? MarkPatches(ncch_head, plan.exefs_at, hashed, static_cast<std::size_t>(plan.exefs_hash_size), icon, icon_bytes, &patches,
+                               &out->icon_flags_before, out->smdh, &banner)
+                 : HidePatches(ncch_head, plan.exefs_at, hashed, static_cast<std::size_t>(plan.exefs_hash_size), icon, icon_bytes, &patches,
+                               &out->icon_flags_before);
+        if (icon_patched != NcchWhy::Ok) {
             return kErrCannotHide;
         }
     }
@@ -291,8 +323,20 @@ int Compose(const ComposeIn& in, Composed* out) {
     sha256_init(&fresh);
     sha256_init(&code);
     std::memcpy(sec.iv, content_iv, 16);
+    const bool add_banner = banner.state == BannerState::Added;
+    bool inserted = false;
+    u64 shift = 0;  // how much further the work file is than the child's content: after the banner
     for (u64 off = 0; off < lay.content;) {
-        const u32 n = static_cast<u32>(lay.content - off < in.buf_size ? lay.content - off : in.buf_size);
+        if (add_banner && !inserted && off == banner.at) {
+            const int put = InsertBanner(in, banner, off, &fresh);  // (the banner and the zeros up to its room, in the work file and in the new hash)
+            if (put != 0) {
+                return put;
+            }
+            inserted = true;
+            shift = banner.delta;
+        }
+        const u64 stop = add_banner && !inserted ? banner.at : lay.content;  // (a chunk never crosses the place of the banner)
+        const u32 n = static_cast<u32>(stop - off < in.buf_size ? stop - off : in.buf_size);
         if (!in.read(in.rctx, in.cia_at + lay.content_at + off, in.buf, n)) {
             return kErrNoSource;
         }
@@ -308,12 +352,18 @@ int Compose(const ComposeIn& in, Composed* out) {
         }
         ApplyPatches(patches, off, in.buf, n);
         sha256_update(&fresh, in.buf, n);
-        if (!in.temp(in.tctx, off, in.buf, n)) {
+        if (!in.temp(in.tctx, off + shift, in.buf, n)) {
             return kErrTemp;
         }
         off += n;
         if (in.step != nullptr && !in.step(in.sctx, kStageDecrypt, off, lay.content)) {
             return kErrCancel;
+        }
+    }
+    if (add_banner && !inserted) {
+        const int put = InsertBanner(in, banner, lay.content, &fresh);  // (an ExeFS that ends the content: no RomFS after it)
+        if (put != 0) {
+            return put;
         }
     }
     u8 orig_hash[32];
@@ -332,14 +382,22 @@ int Compose(const ComposeIn& in, Composed* out) {
     }
 
     // ---- the front and the meta block of the new CIA
-    if (!MakeFront(out->front, lay, out->tik, tmd, in.am_title != 0 ? in.am_title : in.prepared, out->new_hash)) {
+    const u64 grown = add_banner ? banner.delta : 0;
+    if (!MakeFront(out->front, lay, out->tik, tmd, in.am_title != 0 ? in.am_title : in.prepared, out->new_hash, in.version_add, grown)) {
         return kErrNotCia;
     }
     if (!in.read(in.rctx, in.cia_at + lay.meta_at, out->meta, lay.meta)) {
         return kErrNoSource;
     }
-    MakeMeta(out->meta, lay.meta, hide);
+    // (DPAPP-visible-2) the layout of what is emitted: the content longer by the banner's room, the meta block after it
+    lay.content += grown;
+    lay.meta_at = lay.content_at + Align64(lay.content);
+    lay.total = lay.meta_at + lay.meta;
+    out->banner = banner.state;
+    out->banner_delta = grown;
+    MakeMeta(out->meta, lay.meta, hide, mark ? out->smdh : nullptr);
     out->hidden = hide;
+    out->marked = mark;
     return 0;
 }
 

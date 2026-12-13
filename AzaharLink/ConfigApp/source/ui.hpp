@@ -495,6 +495,12 @@ protected:
     virtual bool StartEnabled() const;
     // "The plugin is still being put in your games: leave anyway?": Leave drops the looks that wait (CopyWorker::CancelRefreshes) and does what START does (OnStart).
     void AskLeaveDuringPluginPass();
+    // (1.1.5) Whether START asks that question while the pass over the games is open. Every page does, but the summary of the first start (Continue): the user has nothing to decide there
+    // (the pass is the app's own work, started by the first start: the old copies of the plugin that a deleted /3ds/3DSLink left in the games' folders), and Continue must go on
+    // WITHOUT cancelling it - the main page tells how it goes (the toast "Updating the plugin in your games ...", then the result).
+    virtual bool AsksBeforeLeavingDuringPluginPass() const {
+        return true;
+    }
     // Buttons after A (X, Y...): fills `out` and says how many. A page that has some has no START button.
     virtual int ExtraKeys(FooterKey* out) const {
         (void)out;

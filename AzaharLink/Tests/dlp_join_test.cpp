@@ -1254,6 +1254,24 @@ static void J9_Table() {
         CHECK(k.missing.empty());
         CHECK(dlpguest::Register(kIslandPrepared, dlpguest::kFormApplication));
     }
+    {  // two records of ours with the SAME child (an older install and the one that made the row): the row is there, nothing is missing;
+       // with no row at all the child is missing ONCE
+        constexpr u64 kOtherPrepared = kIslandPrepared + 0x100;
+        CHECK(dlpguest::Register(kOtherPrepared, dlpguest::kFormApplication));
+        dlpguest::Guest older = IslandGuest();
+        older.prepared = kOtherPrepared;
+        const std::vector<dlpguest::Guest> two = {older, IslandGuest()};
+        Kids k;
+        CHECK(Build(&text, two, Fakes(), &k));
+        CHECK(RowVerdict(k, kIslandChild) == dc::Verdict::Ready);
+        CHECK(k.missing.empty());
+        Kids k2;
+        const std::string empty = IndexText({});
+        CHECK(Build(&empty, two, Fakes(), &k2));
+        CHECK_EQ(k2.missing.size(), 1u);
+        CHECK(!k2.missing.empty() && k2.missing[0] == kIslandChild);
+        dlpguest::Unregister(kOtherPrepared);
+    }
     // the files: the index the plugin reads (sdmc: + kIndexPath), the records, the blocks; a temporary folder called "sdmc:"
     char old[1024];
     CHECK(getcwd(old, sizeof(old)) != nullptr);

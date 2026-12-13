@@ -92,7 +92,8 @@ elif cmd == "guard":
     if not same and "--check-only" in sys.argv[2:]:
         print("versione %d non ancora registrata in %s: controllo soltanto (--register la registra alla consegna) [%s]" % (v, tsv, brief))
     elif not same:
-        open(tsv, "a").write("%d\t%d.%d.%d\t%s\t%s\t%s\n" % (v, *read(), digest, datetime.date.today().isoformat(), brief))
+        with open(tsv, "ab") as f:   # (binary: LF also from the Python of Windows - L14)
+            f.write(("%d\t%d.%d.%d\t%s\t%s\t%s\n" % (v, *read(), digest, datetime.date.today().isoformat(), brief)).encode())
         print("registrata la versione %d in %s [%s]" % (v, tsv, brief))
     else:
         print("versione %d gia' registrata con gli stessi tre file: ok [%s]" % (v, brief))

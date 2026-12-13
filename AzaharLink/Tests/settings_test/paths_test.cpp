@@ -198,6 +198,14 @@ static void TestMakeDirsAndFirstStart() {
     cfg.first_start_done = true;
     CHECK(setup::SaveAppConfig(p.config_file, cfg));
     CHECK(!setup::IsFirstStart(p));
+    // a save cut between its two renames leaves only 3DSLink.cfg.bak (and the .tmp): not a first start, and the next read puts it back
+    CHECK(std::rename(p.config_file.c_str(), (p.config_file + ".bak").c_str()) == 0);
+    Put(p.config_file + ".tmp", "first_start_done=1\n");
+    CHECK(!setup::IsFirstStart(p));
+    setup::AppConfig back;
+    CHECK(setup::LoadAppConfig(p.config_file, back) && back.first_start_done);
+    CHECK(Exists(p.config_file)); // (put back by the read)
+    CHECK(!setup::IsFirstStart(p));
     CHECK(setup::MakeDirs("sdmc:")); // the root is there
     Put("sdmc:/blocker", "a file");
     CHECK(!setup::MakeDirs("sdmc:/blocker/sub")); // a file in the way

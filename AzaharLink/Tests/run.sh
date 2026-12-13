@@ -114,6 +114,10 @@ g++ $CXXFLAGS Tests/test_main.cpp $CORE "$OUT"/enet_*.o -o "$OUT/test_main"
 g++ $CXXFLAGS Tests/ring_test.cpp $CORE "$OUT"/enet_*.o -o "$OUT/ring_test"
 g++ $CXXFLAGS Tests/dedupe_test.cpp $CORE "$OUT"/enet_*.o -o "$OUT/dedupe_test"
 g++ $CXXFLAGS Tests/link_policy_test.cpp $CORE "$OUT"/enet_*.o -o "$OUT/link_policy_test"
+# start_stop_test (2026-12-04, the table of L1): RoomClient started and stopped every way a session ends, the thread Stop abandons, and UdsEngine's
+# events over Initialize / Bind / Shutdown; after the rounds the counts are where they started. The link wraps what the network thread takes from ENet
+# (initialize, hosts, sockets, memory) so that the test can count it; a release that is forgotten fails it
+g++ $CXXFLAGS Tests/start_stop_test.cpp $CORE "$OUT"/enet_*.o -Wl,--wrap=enet_initialize -Wl,--wrap=enet_deinitialize -Wl,--wrap=enet_host_create -Wl,--wrap=enet_host_destroy -Wl,--wrap=enet_socket_create -Wl,--wrap=enet_socket_destroy -Wl,--wrap=enet_malloc -Wl,--wrap=enet_free -o "$OUT/start_stop_test"
 # beacon_cache_test (2026-11-10): the host's beacon is made again only when its network changed (UdsEngine::BeaconFrameLocked), byte for byte against
 # GenerateBeaconFrame in a game's network, the fake lobby's and the real Download Play's; it counts the SHA-1 calls through the linker's --wrap
 g++ $CXXFLAGS -DAZL_HAS_BEACON_CACHE -Wl,--wrap=_ZN3azl4Sha1EPKhmPh Tests/beacon_cache_test.cpp $CORE "$OUT"/enet_*.o -o "$OUT/beacon_cache_test"
@@ -258,7 +262,7 @@ g++ $CXXFLAGS Tests/dlp_real_net_test.cpp Sources/azl/dlp_real_net.cpp Sources/a
 # dlp_real_client_test (1.1.3, phase F4): the SEARCHER of the real Download Play (the same adapter) in front of a model of Azahar's Download Play host
 # (Tests/azahar_dlp_host.hpp, with the capture's bytes): the probe as a spectator and its cache, the join and the answers A2/A4/A6/A9, the statuses 5-6-9,
 # the host's silent end, losses, three hosts in a room, malformed / silent hosts, a full host, our own host, the releases on the game's thread (R2, R2c,
-# R5b, R5c, R6, R6f, R9c, R12c, R3a; real time, about 2 minutes).
+# R5b, R5c, R6, R6m, R6x, R6f, R9c, R12c, R3a; real time, about 2 minutes).
 # (1.1.4, route B: dlp_real_client_test is built with G1's join path - RC1, RC3, RC4, RC8 join - and dlp_real_client_test_default as the plugin has dlp:CLNT: RC1b, RC2, RC5, RC6)
 g++ $CXXFLAGS -DAZL_CLNT_SYSTEM_JOINS=1 Tests/dlp_real_client_test.cpp Sources/azl/dlp_real_net.cpp Sources/azl/dlp_real_wire.cpp "$OUT/dlph_wire.o" $CORE "$OUT"/enet_*.o -o "$OUT/dlp_real_client_test"
 g++ $CXXFLAGS Tests/dlp_real_client_test.cpp Sources/azl/dlp_real_net.cpp Sources/azl/dlp_real_wire.cpp "$OUT/dlph_wire.o" $CORE "$OUT"/enet_*.o -o "$OUT/dlp_real_client_test_default"
@@ -298,7 +302,7 @@ g++ $CXXFLAGS Tests/dlp_real_mk7_test.cpp Sources/azl/dlp_lobby_net.cpp Sources/
 # StartAccepting by hand, AcceptClient for every client and StartDistribution in the SAME frame, the passphrase once) - in front of models of Azahar's Download Play client, held to
 # the capture of two Azahar that played it (Tests/dlp_real_island_golden.inc, made by Tests/make_dlp_real_island_goldens.py; the name, the icon, the passphrase and the nodes' names
 # and addresses are not in it): the capture against the codec field by field, every frame the host sends compared with the capture's form, the game's own network from the same
-# address with the three back in, a client that asks for the child's content (ejected: the child never travels), and the limits of the row held as they are (a command of the game
+# address with the three back in, a client that asks for the child's content (ejected when the host has no feed, the fallback; part D: the host sends it, 1.1.5), and the limits of the row held as they are (a command of the game
 # the hub refuses with its network thread held up; the game's back-while-distributing). Real time, about 70 s.
 g++ $CXXFLAGS Tests/dlp_real_island_test.cpp Sources/azl/dlp_hub.cpp Sources/azl/dlp_lobby_net.cpp Sources/azl/dlp_real_net.cpp Sources/azl/dlp_real_wire.cpp "$OUT/dlph_wire.o" $CORE "$OUT"/enet_*.o -o "$OUT/dlp_real_island_test"
 # dlp_real_lobby_games_test (1.1.4, D6): Kirby Triple Deluxe, Kirby Planet Robobot and Mario Tennis Open on the REAL Download Play, each held to the capture of
@@ -329,6 +333,9 @@ g++ $CXXFLAGS -pthread Tests/settings_test/builtin_keys_test.cpp "$OUT"/ts_aes.o
 # the app's own aes_cbc.cpp and dlp_guest_compose.cpp (with dlp_guest_logic.hpp) on made-up children (Tests/settings_test/dlp_guest_synth.hpp) and, when the
 # working tree has them, on the child of Island Tour against the PC's P2a and P2n by their md5. DLPGUEST_TEST_VISIBLE is defined on this line alone: only here may a child be made visible.
 g++ $CXXFLAGS -DDLPGUEST_TEST_VISIBLE -IConfigApp/source Tests/settings_test/dlp_guest_test.cpp ConfigApp/source/aes_cbc.cpp ConfigApp/source/dlp_guest_compose.cpp "$OUT"/ts_aes.o "$OUT"/ts_sha256.o "$OUT"/ts_sdcrypt.o "$OUT"/ts_builtin_keys.o -o "$OUT/dlp_guest_test"
+# child_home_test (1.1.5, DPAPP-visible-4): the signal that says a prepared Download Play child was started from HOME (azl/child_home.hpp), pure, on simulated sequences and on the
+# numbers of the console's real logs: a start from HOME says "show" after kZeroScansToShow empty scans and kMinMsToShow, a Join never says it, once per start.
+g++ $CXXFLAGS Tests/child_home_test.cpp -o "$OUT/child_home_test"
 # dlp_guest_store_test (1.1.4, piece APP-STORE of the same child): the app's own dlp_guest_store.cpp (the .guest records, which titles are ours, children.cache, the
 # index and the blocks the plugin reads, the leftovers, the start), dlp_guest_decide.hpp, dlp_guest_exclude.hpp and games.cpp's DisableGuestFolder, against a folder "sdmc:"
 g++ $CXXFLAGS -ITests/settings_test/shim -IConfigApp/source Tests/settings_test/dlp_guest_store_test.cpp ConfigApp/source/dlp_guest_store.cpp ConfigApp/source/dlp_guest_paths.cpp ConfigApp/source/games.cpp ConfigApp/source/settings.cpp ConfigApp/source/fileio.cpp ConfigApp/source/paths.cpp "$OUT"/ts_sha256.o -o "$OUT/dlp_guest_store_test"
@@ -389,6 +396,21 @@ g++ $CXXFLAGS -ITests/settings_test/shim -IConfigApp/source Tests/settings_test/
 gcc -O1 -g -Wall -DLOGROT_MAX_BYTES=4096 -ITests/settings_test/logshim -IConfigApp/titleshare/source -IConfigApp/titleshare/common -IConfigApp/titleshare_host -c ConfigApp/titleshare/source/log.c -o "$OUT/lm_log.o"
 gcc -O1 -g -Wall -DLOGROT_MAX_BYTES=4096 -c ConfigApp/titleshare_host/logrot.c -o "$OUT/lm_logrot.o"
 g++ $CXXFLAGS -DLOGROT_MAX_BYTES=4096 -IConfigApp/titleshare/source -IConfigApp/titleshare_host Tests/settings_test/log_module_test.cpp "$OUT"/lm_log.o "$OUT"/lm_logrot.o "$OUT"/th_hostcfg.o -o "$OUT/log_module_test"
+# radio_test (1.1.5): the one recovery of a wireless the system took away (ConfigApp/titleshare_host/radio.c, the only udsInit / udsExit of the app) against a model of the nwm service
+# and of libctru's bind slots: the stopped service that comes back only closed and opened again, the slots a refused bind keeps, the thread of the recovery and its cancel.
+gcc -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -pthread -ITests/radio_stub -IConfigApp/titleshare/source -IConfigApp/titleshare_host Tests/radio_test.c ConfigApp/titleshare_host/radio.c -o "$OUT/radio_test"
+# certsdb_test (2026-12-06): the reader of the system's certs.db (ConfigApp/titleshare_host/certsdb.c: the DIFF container read through its maps, the three certificates of the retail chain
+# chosen by name, the chain judged by its SHA-256) against containers made by Tests/certsdb_fixtures.py (a New console's layout, an Old console's, every layout of the copies, the
+# geometries, broken files), then every length of a truncated file and every bit flipped, with the sanitizers. The old search of the bytes (cia_front.c) is built too, only to say what it makes.
+python3 -I Tests/certsdb_fixtures.py "$OUT/certsdb_fixtures" > /dev/null
+gcc -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -IConfigApp/titleshare/common -IConfigApp/titleshare_host Tests/certsdb_test.c ConfigApp/titleshare_host/certsdb.c ConfigApp/titleshare/common/cia_front.c ConfigApp/titleshare/common/sha256.c -o "$OUT/certsdb_test"
+# the same file with the strictest warnings, as plain C99 (the app builds it as C)
+gcc -std=c99 -pedantic -Wall -Wextra -Wshadow -Wconversion -Wsign-conversion -Wcast-qual -Wvla -Werror -O2 -IConfigApp/titleshare/common -IConfigApp/titleshare_host -c ConfigApp/titleshare_host/certsdb.c -o "$OUT/certsdb_c99.o"
+# rx_batch_test (2026-12-06): the bound of a round of the receiver's network thread on an Old 3DS (ConfigApp/titleshare_host/rx_batch.h), against a model of the loop
+gcc -std=gnu11 -O1 -g -Wall -Wextra -Wconversion -fsanitize=address,undefined -IConfigApp/titleshare_host Tests/rx_batch_test.c -o "$OUT/rx_batch_test"
+# delivery_log_test (2026-12-08, F2 of the merge for 1.1.5, diagnostics only): the log of a room of Titles Delivery as the bridge writes it (ConfigApp/titleshare_host/delivery.c, the very
+# file, on a stand-in of libctru, Tests/delivery_stub): what certs.db says and the refusal of a check made before the room, in the room's own log at its first tick, once; nothing with the log off
+gcc -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -ITests/delivery_stub -IConfigApp/titleshare/source -IConfigApp/titleshare/common -IConfigApp/titleshare_host Tests/delivery_log_test.c ConfigApp/titleshare_host/delivery.c ConfigApp/titleshare_host/certsdb.c ConfigApp/titleshare/common/sha256.c -Wl,--wrap=certsdb_retail_chain -o "$OUT/delivery_log_test"
 # ncch_icon_test: the app's keyed reading of a game's icon file against a made-up title
 g++ $CXXFLAGS -ITests/settings_test/shim -IConfigApp/source Tests/settings_test/ncch_icon_test.cpp ConfigApp/source/ncch_icon.cpp ConfigApp/source/games.cpp "$OUT"/ts_*.o -o "$OUT/ncch_icon_test"
 # (room_integration and room_ack_probe talk to a real room and read ENet's clock: a monotonic one, Tests/mono_clock.cpp - the wall clock of a VM steps by seconds)
@@ -415,6 +437,7 @@ if [ -z "$BUILD_ONLY" ]; then
   "$OUT/ring_test"
   "$OUT/dedupe_test" $DEDUPE_TRACES
   "$OUT/link_policy_test"
+  "$OUT/start_stop_test"
   "$OUT/beacon_cache_test"
   "$OUT/uds_eight_test"
   "$OUT/enet_path_test"
@@ -495,8 +518,15 @@ if [ -z "$BUILD_ONLY" ]; then
   "$OUT/room_choices_test"
   "$OUT/logrot_test"
   "$OUT/log_module_test"
+  "$OUT/radio_test"
+  "$OUT/certsdb_test" "$OUT/certsdb_fixtures"
+  "$OUT/rx_batch_test"
+  "$OUT/delivery_log_test"
+  bash Tests/ts_old_rules.sh "$OUT"
+  bash Tests/wp_slow_check.sh "$OUT"
   "$OUT/ncch_icon_test"
   "$OUT/builtin_keys_test"
+  "$OUT/child_home_test"
   "$OUT/dlp_guest_test"
   "$OUT/dlp_guest_store_test"
   "$OUT/dlp_guest_run_test"

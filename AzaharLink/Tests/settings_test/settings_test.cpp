@@ -574,6 +574,28 @@ static void TestIniBakAlone() {
     fs::remove_all("sdmc:");
 }
 
+static void TestForeignFileOnlyRead() {
+    std::printf("P13: Luma3DS's config.ini is only read: a config.ini.bak without its file is left as it is, never put in its place\n");
+    fs::remove_all("sdmc:");
+    fs::create_directories("sdmc:/luma");
+    const std::string ini = "sdmc:/luma/config.ini", bak = ini + ".bak";
+    const std::string text = "[rosalina]\nrosalina_menu_combo = R+X+Select\n";
+    if (FILE* f = std::fopen(bak.c_str(), "wb")) {
+        std::fwrite(text.data(), 1, text.size(), f);
+        std::fclose(f);
+    }
+    std::string read = "stale";
+    CHECK(setup::ReadForeignTextFile(ini, 0x23FF, read) == setup::LoadResult::Missing && read.empty());
+    CHECK(!fs::exists(ini) && fs::exists(bak)); // nothing written on Luma3DS's folder
+    if (fs::exists(bak)) {
+        fs::rename(bak, ini);
+    }
+    CHECK(setup::ReadForeignTextFile(ini, 0x23FF, read) == setup::LoadResult::Loaded && read == text);
+    CHECK(fs::exists(ini) && !fs::exists(bak));
+    CHECK(setup::ReadForeignTextFile("sdmc:/luma", 0x23FF, read) == setup::LoadResult::Unreadable && read.empty()); // (a folder)
+    fs::remove_all("sdmc:");
+}
+
 static setup::Server Srv(const std::string& host, int port = 24872) {
     setup::Server s;
     s.host = host;
@@ -669,6 +691,25 @@ static void TestServerList() {
     setup::Server changed = Srv("room.example");
     changed.password = "other";
     CHECK(keep.Add(changed) == setup::ServerList::AddResult::Moved && keep.entries()[0].password == "other" && keep.entries()[0].name == "Casa");
+
+    // the connection test on a public room the user never kept (Public lobbies, Select): the list stays as it is, even a full one (its oldest
+    // room and that room's password are not given up); a public room that was kept, and any room that is not public, go on as Use
+    setup::ServerList tested;
+    for (int i = 0; i < 10; ++i) {
+        setup::Server s = Srv("t" + std::to_string(i));
+        s.password = "pw" + std::to_string(i);
+        CHECK(tested.Add(s) == setup::ServerList::AddResult::Added);
+    }
+    const std::string before = tested.Serialise();
+    setup::Server lobby = Srv("lobby.example", 24873);
+    lobby.password = "lp";
+    CHECK(!tested.UseTested(lobby, true) && tested.Serialise() == before && tested.Find(lobby) < 0);
+    CHECK(tested.Find(Srv("t0")) == 9 && tested.entries()[9].password == "pw0"); // the oldest is still there, with its password
+    setup::ServerList room_for_it = setup::ServerList::Parse("a\nb\n");
+    CHECK(!room_for_it.UseTested(lobby, true) && Order(room_for_it) == "a:24872 b:24872"); // (not added either, with room to spare)
+    CHECK(tested.UseTested(Srv("T3"), true) && tested.Find(Srv("t3")) == 0 && tested.entries()[0].password == "pw3"); // kept: moved
+    CHECK(!tested.UseTested(Srv("t3"), true) && !tested.UseTested(Srv("t3"), false)); // (on top already)
+    CHECK(tested.UseTested(lobby, false) && tested.Find(lobby) == 0 && tested.size() == 10 && tested.Find(Srv("t0")) < 0); // not public: Use
 }
 
 static void TestServerFile() {
@@ -809,6 +850,36 @@ static void TestServerNames() {
     fs::remove_all("sdmc:");
 }
 
+// The password AzaharLink.ini gives back (what the plugin and the app read at their next start) for a password the app writes.
+static std::string PasswordThroughIni(const std::string& password) {
+    azl::ini::Fields fields;
+    fields.password = password;
+    const std::string text = azl::ini::Render(fields);
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const std::size_t end = text.find('\n', pos);
+        const azl::ini::KeyValue kv = azl::ini::SplitLine(text.substr(pos, end == std::string::npos ? std::string::npos : end - pos));
+        if (kv.ok && kv.key == "password") {
+            return kv.value;
+        }
+        pos = end == std::string::npos ? text.size() : end + 1;
+    }
+    return "(no password line)";
+}
+
+static void TestPasswordKeptByIni() {
+    std::printf("passwords: the app takes only a password AzaharLink.ini gives back whole (the one its test used is the one the plugin reads)\n");
+    const char* const kept[] = {"", "abc", "a b", "s3cret pass", "a\tb", "x=y|z", "caf\xC3\xA9", "#1;2"};
+    const char* const refused[] = {" abc", "abc ", "\tabc", "abc\t", " ", "\t", "  pw  ", "a\nb", "ab\r", "\npw"};
+    // the rule is exactly the ini's: a password is taken when, and only when, Render then SplitLine gives it back as it is
+    for (const char* p : kept) {
+        CHECK(setup::PasswordKeptByIni(p) && PasswordThroughIni(p) == p);
+    }
+    for (const char* p : refused) {
+        CHECK(!setup::PasswordKeptByIni(p) && PasswordThroughIni(p) != p);
+    }
+}
+
 static void TestPluginVersionText() {
     std::printf("3gx header: the version word is major << 24 | minor << 16 | revision << 8\n");
     CHECK(setup::PluginVersionText(0x00011100) == "0.1.17"); // the word of 0.1.17 in the README
@@ -841,11 +912,13 @@ int main() {
     TestOldPlaceIsMoved();
     TestTextFiles();
     TestIniBakAlone();
+    TestForeignFileOnlyRead();
     TestServerParse();
     TestServerList();
     TestServerFile();
     TestServerNames();
     TestPluginVersionText();
+    TestPasswordKeptByIni();
     if (chdir("/") != 0) {
         return 2;
     }

@@ -116,6 +116,8 @@ struct ChildPackage {
     u32 transfer_size;  // where the CIA's meta block starts
     u32 required_size;  // the CIA's length
     u64 smdh_at;        // where the SMDH of its meta block is in the RomFS image (kSmdhBytes from there)
+    u64 cia_at;         // (2026-12-07) where the CIA starts in the RomFS image: the first byte sent to an Azahar that asks for the child
+                        // (transfer_size bytes from there); smdh_at - transfer_size - kCiaMetaSmdhAt, the number the app computes
     // For the log of a NoFile only (a region whose container names its file another way is told by one line of one session):
     u32 first_name_bytes;                // the length of the name of the root directory's first file, as the image gives it (0 = no file)
     char first_name[kCiaNameUnits + 1];  // its first units as text ('?' = not a printable ASCII character), "" = not read
@@ -229,6 +231,7 @@ inline PackageWhy FindChildPackage(ReadAt read, void* ctx, u32 child_tid_low, Ch
     out->transfer_size = static_cast<u32>(meta_at);
     out->required_size = static_cast<u32>(data_size);
     out->smdh_at = cia_at + meta_at + kCiaMetaSmdhAt;
+    out->cia_at = cia_at;
     return PackageWhy::Ok;
 }
 

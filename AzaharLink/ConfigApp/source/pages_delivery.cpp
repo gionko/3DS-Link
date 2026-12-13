@@ -751,7 +751,13 @@ public:
                   "close to each other; the Wi-Fi must be on.",
                   4);
         const float note_h = g.ToastActive() ? 86.0f : 120.0f;
-        if (!error_.empty()) {
+        if (error_.empty() && dl_radio_down()) {
+            DrawCard(10, 112, 380, note_h);
+            gfx::FillRect(10, 112, 3, note_h, col::kOff);
+            gfx::DrawText(26, 128, 0.55f, col::kOff, "The wireless stopped");
+            gfx::DrawWrapped(26, 142, 354, 0.43f, col::kText,
+                             "Is it switched on? It is the switch on the side of the console. The search starts again by itself; B leaves.", 4);
+        } else if (!error_.empty()) {
             DrawCard(10, 112, 380, note_h);
             gfx::FillRect(10, 112, 3, note_h, col::kOff);
             gfx::DrawText(26, 128, 0.55f, col::kOff, "The wireless is not available");
@@ -779,6 +785,10 @@ public:
             if (!error_.empty()) {
                 gfx::DrawText(160, 60, 0.55f, col::kOff, "Wi-Fi?", gfx::Align::Center);
                 gfx::DrawWrapped(22, 76, 276, 0.45f, col::kText, error_, 6);
+            } else if (dl_radio_down()) {
+                gfx::DrawText(160, 80, 0.55f, col::kOff, "Waiting for the wireless", gfx::Align::Center);
+                DrawSpinner(104.0f);
+                gfx::DrawWrapped(22, 124, 276, 0.42f, col::kText, "Switch it on: the rooms show up again by themselves.", 3);
             } else {
                 gfx::DrawText(160, 80, 0.55f, col::kText, "Searching for rooms", gfx::Align::Center);
                 DrawSpinner(104.0f);
@@ -1038,6 +1048,8 @@ protected:
                 row.note = delivery::SizeText(s.title[i].size) + ", " + gfx::Clean(s.title[i].code) + "\n";
                 if (s.result[i] == DL_RES_ERROR && s.err[i] == 0xC8604C03u) {
                     row.note += "The receiving was stopped before this title was complete: what had been written was removed."; // (receiver.c's stop path)
+                } else if (s.result[i] == DL_RES_ERROR && s.err[i] == 0xC8604C05u) {
+                    row.note += "What was sent is not this title: nothing of it was installed."; // (receiver.c: the CIA's own ids are not the offer's)
                 } else if (s.result[i] == DL_RES_ERROR) {
                     row.note += Fmt("The installation failed (error 0x%08lX).", static_cast<unsigned long>(s.err[i]));
                 } else if (s.result[i] == DL_RES_INSTALLED) {

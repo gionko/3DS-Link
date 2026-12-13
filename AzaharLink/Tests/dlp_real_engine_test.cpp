@@ -458,9 +458,17 @@ static void D12_Spectators() {
     CHECK(WaitFor(3000, [&] { return s2.Poll() == 1; }));
     CHECK(WaitFor(1000, [&] { return h.e().SpectatorCount() == 2u; }));
     CHECK_EQ(h.Mask(), 1u);
+    // a spectator's goodbye (or its leaving the room, or an eject) is no node's departure: node_removed keeps to the nodes,
+    // whatever free slot the network has (a free slot carries node id 0, the spectator's)
+    u32 removed_before[5];
+    std::memcpy(removed_before, g_stats.node_removed, sizeof(removed_before));
+    const auto removed_unchanged = [&removed_before] {
+        return std::memcmp(removed_before, g_stats.node_removed, sizeof(removed_before)) == 0;
+    };
     s1.Leave();  // one goodbye
     CHECK(WaitFor(1000, [&] { return h.e().SpectatorCount() == 1u; }));
     CHECK_EQ(h.Mask(), 1u);
+    CHECK(removed_unchanged());
     // a client next to the spectator: node 2, the mask 3, the count still 1
     CHECK(c.Join(h.mac(), 6));
     CHECK(WaitFor(3000, [&] { return c.Poll() == 1; }));
@@ -470,10 +478,14 @@ static void D12_Spectators() {
     c.Leave();
     CHECK(WaitFor(1000, [&] { return h.Mask() == 1u; }));
     CHECK_EQ(h.e().SpectatorCount(), 1u);
+    CHECK_EQ(g_stats.node_removed[0], removed_before[0] + 1);  // (the client's goodbye is one)
+    removed_before[0] += 1;
+    CHECK(removed_unchanged());
     // the room's member list: a spectator that left the room is gone after the debounce
     h.e().OnRoomMembers({h.mac(), s1.mac(), s2.mac(), c.mac()});
     h.e().OnRoomMembers({h.mac(), s1.mac(), c.mac()});
     CHECK(WaitFor(6000, [&] { return h.e().SpectatorCount() == 0u; }));
+    CHECK(removed_unchanged());
     h.e().ResetRoomPresence();
     s2.Leave();
     // a broadcast eject takes the spectators with it; the end of the network leaves none
@@ -482,6 +494,7 @@ static void D12_Spectators() {
     CHECK(WaitFor(1000, [&] { return h.e().SpectatorCount() == 1u; }));
     CHECK_EQ(h.e().EjectClient(kBroadcastNetworkNodeId), 0u);
     CHECK_EQ(h.e().SpectatorCount(), 0u);
+    CHECK(removed_unchanged());
     s2.Leave();
     CHECK(s2.Join(h.mac(), 6, ConnectionType::Spectator));
     CHECK(WaitFor(3000, [&] { return s2.Poll() == 1; }));

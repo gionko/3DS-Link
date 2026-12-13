@@ -9,11 +9,13 @@
 
 #include "amsink.h"
 #include "catalog.h"
+#include "certsdb.h"
 #include "ciastream.h"
 #include "ctx.h"
 #include "log.h"
 #include "net.h"
 #include "power.h"
+#include "radio.h"
 #include "receiver.h"
 #include "sender.h"
 
@@ -175,8 +177,6 @@ const char* dl_item_name(int item) {
 
 // ---------------------------------------------------------------- the wireless
 
-static int gUdsOk;
-
 int dl_net_open(uint32_t* result) {
 #ifdef AZL_TEST_DELIVERY_DEMO
     if(result != NULL) {
@@ -185,13 +185,12 @@ int dl_net_open(uint32_t* result) {
 
     return 0;
 #endif
-    Result r = udsInit(TS_SHARED_MEM, NULL);
-    gUdsOk = R_SUCCEEDED(r);
+    Result r = radio_open(TS_SHARED_MEM); // (radio.c: the one place that opens and closes the wireless, and brings it back when the system takes it)
     if(result != NULL) {
         *result = (uint32_t) r;
     }
 
-    return gUdsOk ? 0 : 1;
+    return R_SUCCEEDED(r) ? 0 : 1;
 }
 
 int dl_wifi_channel(void) {
@@ -199,7 +198,7 @@ int dl_wifi_channel(void) {
     return 6;
 #endif
     u8 channel = 0;
-    if(!gUdsOk || R_FAILED(udsGetChannel(&channel))) {
+    if(!radio_up() || R_FAILED(udsGetChannel(&channel))) {
         return 0;
     }
 
@@ -207,10 +206,25 @@ int dl_wifi_channel(void) {
 }
 
 void dl_net_close(void) {
-    if(gUdsOk) {
-        udsExit();
-        gUdsOk = 0;
+    radio_close();
+}
+
+int dl_radio_down(void) {
+#ifdef AZL_TEST_DELIVERY_DEMO
+    return 0;
+#endif
+    return radio_down();
+}
+
+int dl_radio_ready(uint32_t failed) {
+#ifdef AZL_TEST_DELIVERY_DEMO
+    return 1;
+#endif
+    if(failed != 0) {
+        radio_failed("3DS Link Delivery", (Result) failed);
     }
+
+    return radio_ready("3DS Link Delivery");
 }
 
 void dl_power_exit(void) {
@@ -233,8 +247,24 @@ int dl_system_ok(void) {
     return aptMainLoop() ? 1 : 0;
 }
 
+// What every title's virtual CIA stands on, once per log: the read of certs.db (the container, the three certificates by name and size, the chain). It
+// waits for the context (the scan of the titles) to be attached, so it is asked again by the first check of a title if the log was opened before.
+static int gCertsLogged;
+
+static void log_certs_report(void) {
+    if(gCertsLogged || gCtx == NULL || !ts_log_active()) {
+        return;
+    }
+    gCertsLogged = 1;
+    char line[400];
+    int ok = dl_certs_report(line, sizeof(line));
+    ts_log("%s%s", ok == 0 ? "" : "PROBLEM: ", line);
+}
+
 void dl_log_open(const char* role) {
     ts_log_open(role);
+    gCertsLogged = 0;
+    log_certs_report();
 }
 
 void dl_log_line(const char* line) {
@@ -261,6 +291,26 @@ uint32_t dl_heap_free(void) {
 
 // The virtual CIA of one installed title, kept between dl_cia_open and dl_cia_close (about 400 KB: made on the heap, not on a stack).
 static cia_stream* gAppCia;
+
+int dl_certs_report(char* out, size_t out_size) {
+    if(out == NULL || out_size == 0) {
+        return -1;
+    }
+    out[0] = 0;
+    if(gCtx == NULL) {
+        snprintf(out, out_size, "certs.db: not read (the scan of the titles is not done)");
+        return -1;
+    }
+    if(gCtx->certsDb == NULL) {
+        snprintf(out, out_size, "certs.db: not read (%s)", gCtx->haveKeys ? "no database" : "no keys, so the module stopped before reading it");
+        return -1;
+    }
+    certsdb_info info;
+    uint8_t chain[CERTSDB_CHAIN_SIZE];
+    certsdb_err r = certsdb_retail_chain(gCtx->certsDb, gCtx->certsDbSize, "CP0000000b", chain, &info);
+    certsdb_describe(&info, r, "CP0000000b", out, out_size);
+    return r == CERTSDB_OK ? 0 : -1;
+}
 
 void dl_cia_close(void) {
     if(gAppCia != NULL) {
@@ -356,6 +406,8 @@ static void english_msg(const char* in, char* out, size_t size) {
         {"annullato", "cancelled"},
         {"stanza aperta: aspetto i riceventi", "room open: waiting for receivers"},
         {"sala chiusa", "room closed"},
+        {"wireless fermo", "the wireless stopped: is it switched on?"},
+        {"rete persa", "the room was lost: making it again"},
     };
     for(size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
         if(strstr(in, table[i].it) == in) {
@@ -392,6 +444,13 @@ static void english_msg(const char* in, char* out, size_t size) {
         } else {
             snprintf(out, size, "The room is full, still trying");
         }
+    } else if(strstr(in, "collegamento perso, wireless fermo") == in) {
+        unsigned secs = 0;
+        if(tail == NULL || sscanf(tail, "(%u s)", &secs) != 1) {
+            secs = 0;
+        }
+
+        snprintf(out, size, "connection lost: wireless off? Switch it on (%u s)", secs);
     } else if(strstr(in, "collegamento perso") == in) {
         unsigned secs = 0;
         if(tail != NULL && sscanf(tail, "(%u s)", &secs) == 1) {
@@ -419,6 +478,8 @@ static void english_reason(const char* module_text, char* out, size_t size) {
         snprintf(out, size, "the keys are not available");
     } else if(strstr(module_text, "4 GiB") != NULL) {
         snprintf(out, size, "over 4 GiB (the FAT32 limit)");
+    } else if(strstr(module_text, "certs.db") != NULL) {
+        snprintf(out, size, "the console's certificates cannot be read (%s)", module_text);
     } else if(strstr(module_text, "non leggibile") != NULL) {
         snprintf(out, size, "its files cannot be read");
     } else {
@@ -426,8 +487,26 @@ static void english_reason(const char* module_text, char* out, size_t size) {
     }
 }
 
+// (2026-12-08, F2 of the merge for 1.1.5, the user's decision: diagnostics only) The page checks the titles before the module's sender opens the
+// room's log, so a refusal found the log closed and was lost. With the log open it is said at once, as before; else the last one is kept and said in
+// the log of the room that follows, at the room's first tick (log_room_open).
+static uint64_t gRefusedTid;
+static char gRefusedWhy[96];
+static int gRefusedKept;
+
+static void log_refusal(uint64_t tid, const char* why) {
+    if(ts_log_active()) {
+        ts_log("send check: %016llX refused: %s", (unsigned long long) tid, why);
+        return;
+    }
+    gRefusedTid = tid;
+    snprintf(gRefusedWhy, sizeof(gRefusedWhy), "%s", why);
+    gRefusedKept = 1;
+}
+
 int dl_send_check(int item, uint64_t* size, char* error, size_t error_size) {
     error[0] = 0;
+    log_certs_report();
     if(!attached() || item < 0 || item >= gCat->nItems) {
         snprintf(error, error_size, "it is not in the list");
         return -1;
@@ -460,6 +539,7 @@ int dl_send_check(int item, uint64_t* size, char* error, size_t error_size) {
         if(sender_check_title(gCtx, gCat->items[item].tid, &t, why, sizeof(why)) != 0) {
 #endif
             english_reason(why, error, error_size);
+            log_refusal(gCat->items[item].tid, why);
             return -1;
         }
 
@@ -532,8 +612,25 @@ uint64_t dl_send_total_bytes(void) {
 static dl_send_tick_fn gSendTick;
 static void* gSendUser;
 
+// (2026-12-08, F2 of the merge for 1.1.5, the user's decision: diagnostics only) The module's sender opens the room's log after the room is made,
+// and the room's first tick comes after that: there the bridge says what certs.db says (once per room: dl_send_run asks it again) and the refusal a
+// check kept, once. With the log closed (the Debug log off, or the one tick of a room that could not be made) nothing is read or written.
+static void log_room_open(void) {
+    if(!ts_log_active()) {
+        return;
+    }
+    log_certs_report();
+    if(gRefusedKept) {
+        static char why[sizeof(gRefusedWhy)]; // (a copy: log_refusal keeps what it is given in gRefusedWhy, so it is never given gRefusedWhy itself)
+        memcpy(why, gRefusedWhy, sizeof(why));
+        gRefusedKept = 0;
+        log_refusal(gRefusedTid, why); // (the log is open: it is said, not kept again)
+    }
+}
+
 static int send_adapter(void* arg, const ts_sender_stats* st) {
     (void) arg;
+    log_room_open(); // (F2: the room's first tick with its log open; what the screen gets and answers does not change)
     static dl_send_stats s; // (static: the stack of a callback that runs inside the module's loops stays small)
     memset(&s, 0, sizeof(s));
     s.phase = st->phase;
@@ -544,6 +641,8 @@ static int send_adapter(void* arg, const ts_sender_stats* st) {
     s.sent_bytes = ((uint64_t) st->next + st->repairs) * TS_BLOCK;
     s.mibps = st->mibps;
     s.cur_title = st->curTitle;
+    s.net_down = st->netDown;
+    s.net_down_s = st->netDownS;
     s.n_clients = st->nClients < DL_MAX_CLIENTS ? st->nClients : DL_MAX_CLIENTS;
     for(int i = 0; i < s.n_clients; i++) {
         s.client[i].down = st->pctDown[i];
@@ -581,6 +680,7 @@ int dl_send_run(dl_send_tick_fn tick, void* user) {
 #endif
     gSendTick = tick;
     gSendUser = user;
+    gCertsLogged = 0; // (F2) the room has a log of its own: what certs.db says is said in it, at the room's first tick (log_room_open)
     return sender_run(gCtx, &gMan, send_adapter, NULL);
 }
 
@@ -596,14 +696,47 @@ static unsigned gScanGeneration;
 static udsNetworkScanInfo gPicked; // the room dl_scan_pick took
 static int gPickedOk;
 
+static int gScanLogOpened; // the module's log was opened by the search itself (a wireless that stopped while only the list was up)
+
+static void scan_publish(udsNetworkScanInfo* nets, size_t total) {
+    LightLock_Lock(&gScanLock);
+    free(gNets);
+    gNets = nets;
+    gNetsN = total;
+    gScanGeneration++;
+    LightLock_Unlock(&gScanLock);
+}
+
 static void scan_main(void* arg) {
     (void) arg;
+    int down = 0;
     while(!gScanStop) {
+        if(!ts_log_active() && (radio_down() || radio_stopped())) {
+            dl_log_open("ricerca"); // (with the Debug log on: what happens to the wireless while the list is up is written too)
+            gScanLogOpened = ts_log_active();
+        }
+
+        // the system can take the wireless away while the list is up (the switch): the search brings it back itself (radio.h)
+        if(!radio_ready("ricerca delle stanze")) {
+            if(!down) {
+                down = 1;
+                scan_publish(NULL, 0); // (the rooms seen before are not to be joined now)
+            }
+
+            svcSleepThread(100ULL * 1000000ULL);
+            continue;
+        }
+
+        down = 0;
         udsNetworkScanInfo* nets = NULL;
         size_t total = 0;
-        if(receiver_scan(&nets, &total) != 0) {
+        const int sr = receiver_scan(&nets, &total);
+        if(sr != 0) {
             nets = NULL;
             total = 0;
+            radio_failed("ricerca delle stanze", (Result) sr);
+        } else {
+            radio_worked();
         }
 
         if(gScanStop) {
@@ -611,12 +744,7 @@ static void scan_main(void* arg) {
             break;
         }
 
-        LightLock_Lock(&gScanLock);
-        free(gNets);
-        gNets = nets;
-        gNetsN = total;
-        gScanGeneration++;
-        LightLock_Unlock(&gScanLock);
+        scan_publish(nets, total);
         for(int i = 0; i < 15 && !gScanStop; i++) {
             svcSleepThread(100ULL * 1000000ULL);
         }
@@ -660,6 +788,10 @@ void dl_scan_stop(void) {
     threadJoin(gScanThread, U64_MAX);
     threadFree(gScanThread);
     gScanThread = NULL;
+    if(gScanLogOpened) {
+        gScanLogOpened = 0;
+        dl_log_close(); // (before a receiving opens its own)
+    }
 }
 
 int dl_scan_count(void) {
@@ -784,10 +916,24 @@ static int recv_refusal(uint64_t tid) {
     return gRecvOwned != NULL && gRecvOwned(tid) ? DL_RECV_GUEST : DL_RECV_OK;
 }
 
+// Why entry i of the offer `m` is never chosen here: an entry the module could never finish (no block, the id of an earlier entry:
+// recv_filter.h dl_recv_entry_refusal), else what its id says (recv_refusal).
+static int recv_entry_refusal(const ts_manifest* m, int i) {
+    if(i < 0 || i >= TS_MAX_TITLES) {
+        return DL_RECV_NOT_TITLE;
+    }
+    uint64_t tids[TS_MAX_TITLES];
+    for(int j = 0; j <= i; j++) {
+        tids[j] = m->t[j].tid;
+    }
+    const int why = dl_recv_entry_refusal(tids, m->t[i].blocks, i);
+    return why != DL_RECV_OK ? why : recv_refusal(m->t[i].tid);
+}
+
 // The titles the screen may never choose, out of `want` (bit i = title i of the offer).
 static void recv_drop_refused(uint8_t* want, const ts_manifest* m, int count) {
     for(int i = 0; i < count && i < m->count; i++) {
-        if(recv_refusal(m->t[i].tid) != DL_RECV_OK) {
+        if(recv_entry_refusal(m, i) != DL_RECV_OK) {
             ts_set_bit(want, i, 0);
         }
     }
@@ -815,7 +961,7 @@ static int recv_adapter(void* arg, ts_recv_stats* st) {
         s.exists[i] = st->exists[i];
         s.old_size[i] = st->oldSize[i];
         s.n3ds_only[i] = st->n3dsOnly[i];
-        s.refused[i] = (uint8_t) recv_refusal(st->m.t[i].tid);
+        s.refused[i] = (uint8_t) recv_entry_refusal(&st->m, i);
         s.result[i] = st->result[i];
         s.err[i] = st->err[i];
     }

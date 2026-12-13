@@ -107,7 +107,7 @@ inline Act Decide(const Seen& s) {
         if (!s.keys) {
             return Act::Nothing; // (no boot9.bin: what is there stays, nothing is made)
         }
-        if (!s.prepared_installed || s.prepared_version != g->child_version) {
+        if (!s.prepared_installed || s.prepared_version != AmVersionOf(*g)) {
             return Act::Prepare; // the title was taken away (the Installation check, by hand) or replaced: made again, not an error
         }
         // (the build 2f: the other form's id of our child, left by a migration that was cut, goes too)
@@ -144,7 +144,9 @@ inline Act Decide(const Seen& s) {
         return Act::Refuse; // (the build 2h: an id of the slot is somebody else's - the NAND, a ticket, a process, the card: never written, never adopted)
     }
     if (s.prepared_installed) {
-        const bool same = s.product[0] != '\0' && std::strncmp(s.product, s.prepared_product, kProductCompared) == 0 && s.prepared_version == s.child_version;
+        // (DPAPP-visible) the title is at the child's own version (the builds before: the black one of the 2e-2i, M3c1) or at the composer's raise
+        const bool same = s.product[0] != '\0' && std::strncmp(s.product, s.prepared_product, kProductCompared) == 0 &&
+                          IsOwnOrRaised(s.child_version, s.prepared_version);
         // (the build 2f) the two ids: one that is not this child, on either, is never adopted over (Refuse)
         return same && (!s.other_form_present || s.other_form_ours) ? Act::Adopt : Act::Refuse;
     }
@@ -164,8 +166,8 @@ enum class StartAct : u8 {
     /// (the review of the build 2f) a migration that died (Guest::prev_other): its old child, in the other form, is there whole at its version and
     /// ours - Installed again in that form, made again by the next look; what the run made of the new form goes
     RevertOther,
-    /// (the review of the build 2h, R2) a migration from the form M3c1 (never installed again, never jumped to) cut after AM's Finish: the new child,
-    /// in the record's form, is there and ours - it is kept (Installed, composer 0: made again by the next look), never deleted to go back to M3c1
+    /// (the review of the build 2h, R2; DPAPP-visible) a migration from a form never installed again (M3c1, the system form) cut after AM's Finish: the
+    /// new child, in the record's form (the application one), is there and ours - it is kept (Installed, composer 0: made again by the next look)
     KeepNew,
 };
 /// `at` and `version` are AM's (StartConsole::Installed), `product` the product code of the title at the id ("" when it could not be read).
@@ -182,8 +184,11 @@ inline StartAct DecideAtStart(const Guest& g, Presence at, u16 version, const ch
         return StartAct::Disown;
     }
     if (g.state == GuestState::Preparing && g.prev_other) {
-        if (!Installable(g.prev_other_form) && at == Presence::Present && product[0] != '\0' && g.product[0] != '\0' && !OtherProduct(product, g.product)) {
-            return StartAct::KeepNew; // (the review of the build 2h, R2: going back to M3c1 would leave the slot with no child that works)
+        if (Installable(g.form) && !Installable(g.prev_other_form) && at == Presence::Present && product[0] != '\0' && g.product[0] != '\0' &&
+            !OtherProduct(product, g.product)) {
+            // (the review of the build 2h, R2; DPAPP-visible) a migration from a form never installed again (M3c1, the system form) cut after AM's
+            // Finish: the new child - in the form made now - is there and ours: it is kept, never deleted to go back to the old one
+            return StartAct::KeepNew;
         }
         if (other_at == Presence::Unknown) {
             return StartAct::Later; // (AM said nothing of the old child: nothing is taken away on a guess)

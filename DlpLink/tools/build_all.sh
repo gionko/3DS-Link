@@ -1,5 +1,5 @@
 #!/bin/bash
-# build_all.sh -- tutto il giro, da Git Bash (usa Docker), dalla cartella che si vuole.
+# build_all.sh -- tutto il giro, da Git Bash su Windows o da bash su Linux (usa Docker), dalla cartella che si vuole.
 #   bash DlpLink/tools/build_all.sh [--bump micro|minor|major] [--register] [--dist] [--no-app] [--no-plugin]
 # 3DS Link e' UN CIA solo (3DSLink.cia): il figlio per il Download Play (child.cia) non si consegna, lo fa l'app sulla console (AzaharLink/ConfigApp/dlpc, DlpLink/docs/COMPOSITORE.md)
 # dal proprio CIA, dal plugin e dal MODELLO del figlio, che porta dentro come risorse (il plugin e' una risorsa dell'app: la mette lei sulla SD, in /3ds/3DSLink, e il figlio si compone
@@ -28,7 +28,7 @@
 #                  se il plugin e' cambiato la catena rifiuta (l'app porta un altro plugin).
 #     --no-plugin  non ricostruisce il plugin (usa l'AzaharLink.3gx che c'e'): solo se la versione e il plugin non sono cambiati. Il plugin che c'e' va comunque nell'app.
 # 3DS Link e' un'app sola con UNA versione sola (il file AzaharLink/VERSION): il plugin, l'app, il CIA, il modello e i documenti dicono tutti lo stesso numero.
-# Dopo l'app e prima dei CIA l'icona deve essere quella giusta (AzaharLink/ConfigApp/tools/make_icon.py, Python di Windows): lo SMDH dell'app e del figlio
+# Dopo l'app e prima dei CIA l'icona deve essere quella giusta (AzaharLink/ConfigApp/tools/make_icon.py, Python con Pillow e i font di Windows): lo SMDH dell'app e del figlio
 # nascono da icon.png, e verify_cia.py rifiuta un SMDH con gli angoli neri.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -46,9 +46,18 @@ while [ $# -gt 0 ]; do
   shift
 done
 cd "$ROOT"
+# Windows (Git Bash, Docker Desktop) e Linux (Docker nativo): il Python fuori da Docker e' `python` su Windows e `python3` su Linux (PYTHON=... lo sceglie);
+# il volume si monta con `pwd -W` (C:/...) dove c'e' (Git Bash) e con `pwd` altrove; su Linux i contenitori girano con l'utente di chi lancia, perche' con
+# Docker nativo i file che scrivono nel repo (build/, out/, .elf, .3gx) sarebbero di root e il giro dopo non potrebbe cancellarli (rm -f/rm -rf qui sotto).
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) PY="${PYTHON:-python}"; DOCKER_USER=(); NO_ASLR_OPT=(); NO_ASLR=() ;;
+  # Linux, Docker nativo con vm.mmap_rnd_bits=32: l'ASan del gcc 12 dell'immagine (child_logic_test, dlpc_test dei controlli) gira a caso
+  # all'infinito su "AddressSanitizer:DEADLYSIGNAL": il contenitore va senza casualita' degli indirizzi (setarch -R vuole seccomp=unconfined).
+  *) PY="${PYTHON:-python3}"; DOCKER_USER=(--user "$(id -u):$(id -g)"); NO_ASLR_OPT=(--security-opt seccomp=unconfined); NO_ASLR=(setarch "$(uname -m)" -R) ;;
+esac
 docker_run() {   # docker_run <cartella di lavoro dentro /src> <comando...>
   local wd="$1"; shift
-  MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W 2>/dev/null || pwd):/src" -w "/src/$wd" devkitpro/devkitarm "$@"
+  MSYS_NO_PATHCONV=1 docker run --rm ${DOCKER_USER[@]+"${DOCKER_USER[@]}"} ${NO_ASLR_OPT[@]+"${NO_ASLR_OPT[@]}"} -v "$(pwd -W 2>/dev/null || pwd):/src" -w "/src/$wd" devkitpro/devkitarm ${NO_ASLR[@]+"${NO_ASLR[@]}"} "$@"
 }
 
 # make_in <cartella> <file da cancellare prima...>: un make che FALLISCE ferma tutto. (Prima l'uscita di make andava in un grep con `|| true` e il test -s
@@ -75,11 +84,11 @@ stale_deps() {
 }
 
 if [ -n "$BUMP" ]; then
-  python DlpLink/tools/version.py bump "$BUMP"
+  "$PY" DlpLink/tools/version.py bump "$BUMP"
 fi
 export PYTHONIOENCODING=utf-8
-python AzaharLink/Tests/set_version.py --check
-echo "== versione di 3DS Link per questo giro: $(python AzaharLink/Tests/set_version.py --show)"
+"$PY" AzaharLink/Tests/set_version.py --check
+echo "== versione di 3DS Link per questo giro: $("$PY" AzaharLink/Tests/set_version.py --show)"
 
 if [ "$PLUGIN" = 0 ]; then
   # (DPAPP-2h-rev) --no-plugin impacchetta l'AzaharLink.3gx che c'e': mai uno piu' vecchio dei sorgenti del plugin (la 2h ha cambiato title_rules.hpp e
@@ -94,7 +103,7 @@ fi
 if [ "$PLUGIN" = 1 ]; then
   echo "== 0. il plugin (da zero: il Makefile del plugin non sempre ricollega l'ELF)"
   rm -rf AzaharLink/AzaharLink.elf AzaharLink/AzaharLink.3gx AzaharLink/Build
-  MSYS_NO_PATHCONV=1 docker run --rm -v "$(cd AzaharLink && pwd -W 2>/dev/null || pwd):/src" -w /src pablomk7/libctrpf:0.8.0 make 2>&1 | grep -E "warning|error|Error|built|3gx" | tail -8 || true
+  MSYS_NO_PATHCONV=1 docker run --rm ${DOCKER_USER[@]+"${DOCKER_USER[@]}"} -v "$(cd AzaharLink && pwd -W 2>/dev/null || pwd):/src" -w /src pablomk7/libctrpf:0.8.0 make 2>&1 | grep -E "warning|error|Error|built|3gx" | tail -8 || true
   test -s AzaharLink/AzaharLink.3gx
 fi
 
@@ -122,6 +131,11 @@ if [ "$APP" = 1 ]; then
   mkdir -p AzaharLink/ConfigApp/data
   cp DlpLink/out/child_model.bin AzaharLink/ConfigApp/data/child_model.bin     # la risorsa che l'app porta (data/ -> child_model_bin)
   echo "   AzaharLink/ConfigApp/data/child_model.bin = DlpLink/out/child_model.bin ($(stat -c %s DlpLink/out/child_model.bin) byte)"
+  # il banner di 3DS Link (la schermata alta della HOME), la terza risorsa: il compositore lo mette nell'ExeFS di ogni figlio che prepara (data/ -> banner_bin)
+  docker_run . bash DlpLink/tools/make_banner.sh
+  test -s DlpLink/out/banner.bnr
+  cp DlpLink/out/banner.bnr AzaharLink/ConfigApp/data/banner.bin
+  echo "   AzaharLink/ConfigApp/data/banner.bin = DlpLink/out/banner.bnr ($(stat -c %s DlpLink/out/banner.bnr) byte)"
   cp AzaharLink/AzaharLink.3gx AzaharLink/ConfigApp/data/AzaharLink.3gx          # l'altra risorsa: il plugin di questo giro (passo 0), che l'app mette sulla SD (data/ -> AzaharLink_3gx)
   echo "   AzaharLink/ConfigApp/data/AzaharLink.3gx = AzaharLink/AzaharLink.3gx ($(stat -c %s AzaharLink/AzaharLink.3gx) byte, sha256 $(sha256sum AzaharLink/AzaharLink.3gx | cut -c1-16))"
 else
@@ -139,11 +153,16 @@ if [ "$APP" = 1 ]; then
 fi
 
 # l'app e il plugin che si impacchettano portano DAVVERO la versione di questo giro (--no-app / --no-plugin dopo un --bump li lascerebbero vecchi)
-python DlpLink/tools/check_version_in_binary.py "$(python AzaharLink/Tests/set_version.py --show | cut -d' ' -f1)" AzaharLink/ConfigApp/3DSLink.elf AzaharLink/AzaharLink.3gx
+"$PY" DlpLink/tools/check_version_in_binary.py "$("$PY" AzaharLink/Tests/set_version.py --show | cut -d' ' -f1)" AzaharLink/ConfigApp/3DSLink.elf AzaharLink/AzaharLink.3gx
 
 echo "== 4. i CIA e i controlli"
-GUARD=check; [ "$REGISTER" = 1 ] && GUARD=register
+GUARD=check     # (--register: the registry is written only at the end, on a build that is green - see the last step)
 docker_run . env GUARD="$GUARD" NO_APP="$((1 - APP))" DLP_AD="${DLP_AD:-wild}" bash DlpLink/tools/build_cias.sh
+if [ "$APP" = 1 ]; then
+  # il banner che il compositore mette nei figli e' quello del CIA dell'app (make_3dslink_cia.sh lo ha rifatto da zero in questo passo), byte per byte
+  cmp DlpLink/out/banner.bnr AzaharLink/ConfigApp/data/banner.bin || { echo "ERRORE: AzaharLink/ConfigApp/data/banner.bin non e' il banner del CIA dell'app (DlpLink/out/banner.bnr)" >&2; exit 1; }
+  echo "   il banner dei figli = il banner del CIA dell'app (byte per byte)"
+fi
 
 if [ "$DIST" = 1 ]; then
   echo "== 5. AzaharLink/dist"
@@ -164,12 +183,18 @@ if [ "$DIST" = 1 ]; then
   fi
   cp AzaharLink/ConfigApp/3DSLink.3dsx AzaharLink/dist/3DSLink.3dsx
   cp DlpLink/out/3dslink.cia AzaharLink/dist/3DSLink.cia
-  python AzaharLink/Tests/update_dist_numbers.py
+  "$PY" AzaharLink/Tests/update_dist_numbers.py
   for f in 3DSLink.3dsx 3DSLink.cia; do
     printf '   %-18s %9s byte  md5 %s\n' "$f" "$(stat -c %s "AzaharLink/dist/$f")" "$(md5sum "AzaharLink/dist/$f" | cut -d' ' -f1)"
   done
   printf '   %-18s %9s byte  md5 %s  (DENTRO i due file sopra: la risorsa che l'"'"'app scrive in sdmc:/3ds/3DSLink/)\n' "AzaharLink.3gx" "$(stat -c %s AzaharLink/ConfigApp/data/AzaharLink.3gx)" "$(md5sum AzaharLink/ConfigApp/data/AzaharLink.3gx | cut -d' ' -f1)"
   echo "== 6. Tests/policy_check.sh"
   (cd AzaharLink && bash Tests/policy_check.sh)
+fi
+if [ "$REGISTER" = 1 ]; then
+  # SOLO ora: CIA, controlli, banner e (con --dist) policy_check sono verdi. Registrare prima lasciava in releases.tsv il digest di una build rossa,
+  # e la build corretta con la stessa versione veniva poi rifiutata come gia' consegnata.
+  echo "== 7. il registro delle versioni (DlpLink/releases.tsv)"
+  "$PY" DlpLink/tools/version.py guard DlpLink/out/3dslink.cia DlpLink/out/child_model.bin AzaharLink/AzaharLink.3gx DlpLink/releases.tsv
 fi
 echo "FATTO. Si consegna 3DSLink.cia (o 3DSLink.3dsx): il plugin e' dentro e lo scrive l'app in sdmc:/3ds/3DSLink, il figlio Download Play lo fa l'app. DlpLink/out/3dslink-child*.cia sono il riferimento dei test e la prova per Azahar (.emu.cia), non si consegnano."

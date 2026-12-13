@@ -1,6 +1,7 @@
 # common.sh -- variabili e controlli comuni. Si "sourcea" dagli script; si esegue DENTRO Docker, dalla radice del repo:
-#   MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/src" -w /src devkitpro/devkitarm bash DlpLink/tools/<script>.sh
-# (Windows/Git Bash: fuori da Docker usare `python`, non `python3`; qui dentro python3 e openssl ci sono.)
+#   MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W 2>/dev/null || pwd):/src" -w /src devkitpro/devkitarm bash DlpLink/tools/<script>.sh
+#   (su Linux, con Docker nativo, anche --user "$(id -u):$(id -g)" dopo --rm: se no i file scritti nel repo sono di root; build_all.sh lo fa da se')
+# (fuori da Docker: `python` su Windows/Git Bash, `python3` su Linux; qui dentro python3 e openssl ci sono.)
 set -euo pipefail
 PKG="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"          # .../DlpLink
 ROOT="${ROOT:-$(cd "$PKG/.." && pwd)}"                          # radice del repo
@@ -25,6 +26,8 @@ CHILD_NAME="${CHILD_NAME:-3DS Link Installer}"; CHILD_AUTHOR="${CHILD_AUTHOR:-Gi
 APP_SYSTEM_MODE="${APP_SYSTEM_MODE:-64MB}"; APP_SYSTEM_MODE_EXT="${APP_SYSTEM_MODE_EXT:-124MB}"   # Legacy = Luma limita l'app a 64 MiB anche su New 3DS (heap ~29 MiB invece di ~89); mai 178MB (heap > 96 MiB: crash)
 need() { [ -e "$1" ] || { echo "MANCA: $1 ($2)" >&2; exit 2; }; }
 [ -x "$MAKEROM" ] || chmod +x "$MAKEROM" 2>/dev/null || true
+# (Docker Desktop su Windows mostra ogni file come eseguibile; su Linux il bit conta: run_checks.sh usa ctrtool, passo 4, prima che dlpc_check.sh lo metta)
+[ -x "$CTRTOOL" ] || chmod +x "$CTRTOOL" 2>/dev/null || true
 command -v openssl >/dev/null || { echo "serve openssl (c'e' nell'immagine devkitpro/devkitarm)" >&2; exit 2; }
 VERSION="$(python3 "$TOOLS/version.py" show)"                   # "1.0.0": l'UNICO numero di 3DS Link, il file AzaharLink/VERSION
 VER16="$(python3 "$TOOLS/version.py" u16)"                      # (M<<10)|(m<<4)|u  -> 1024

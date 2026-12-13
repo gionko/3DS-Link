@@ -6,8 +6,17 @@
 #include "azl/dlp_clnt_book.hpp"
 #include "azl/dlp_title_block.hpp"
 #include "azl/platform.hpp"
+#include "azl/swap_gate.hpp"
+#include "azl/tx_queue.hpp"    // (read only: the static_assert of the child's window below)
+#include "azl/uds_frames.hpp"
 
 namespace azl {
+
+// 1.1.5: the child's fragments in flight fit the room's queue of expendable frames with room to spare for the rest of the game's traffic. A
+// fragment in the room: the room's header of a Wi-Fi packet (19 bytes), LLC, SecureData, the fragment's header and 1440 bytes (STUDIO.md, 1.x).
+static_assert(dlp_real::kSendWindow * (19 + kLlcHeaderSize + kSecureDataHeaderSize + dlp_real::kDataHeaderBytes + dlp_real::kFragmentBytes) + 4096 <=
+                  TxQueue::Limits{}.max_bytes,
+              "the window of the child's fragments (16 x 1509 bytes) and 4 KB more fit the TxQueue's 32 KB: the room never drops a fragment for room");
 
 // >>> game-thread code (Tests/policy_check.sh: no printf family, no Log()/DebugEvent() with a format, no big buffer)
 
@@ -81,6 +90,10 @@ void RealDlpNet::ClearHost() {
     grouped_ = false;
     group_now_ = false;
     spectators_ = 0;
+    session_flags_ = static_cast<u8>(session_flags_ & ~kUntitledSeen);  // (1.1.5: a new hosting starts with no group without the title)
+    if (feed_ != nullptr) {
+        feed_->Stop(dlp_real::ChildFeed::Cause::Closed);  // (1.1.5: the send under way, if any, ends with the network; the plugin's thread frees)
+    }
     frame_ = dlp_real::kAnnounceFrames;
 }
 
@@ -134,6 +147,7 @@ void RealDlpNet::Kick(u8 node) {
     }
     engine_->EjectClient(node);  // (an id that is not there is no error; the host's own refuses)
     if (hosting_ && node >= kFirstClientNode && node <= players_) {
+        LeaveLine(node, dlp_real::ChildFeed::Cause::Kicked);
         Peer& p = peers_[node - kFirstClientNode];
         p = Peer();
         p.st = kEjected;  // (nothing more to it until the engine no longer lists the node)
@@ -211,8 +225,7 @@ bool RealDlpNet::ScanRead(u32 index, HeardGroup* out) {
         if (h == nullptr || h->st != kHeardVerified || listed++ != index) {
             continue;
         }
-        h->t_ms = Now();  // (listed: the entry is in use)
-        out->host = beacon.host;
+        out->host = beacon.host;  // (no stamp here: a host of another game, or a full one, is reported too - only ScanWanted keeps an entry)
         out->total_nodes = beacon.total_nodes;
         out->signal = 3;
         out->announce.child_tid_low = h->child_tid_low;
@@ -224,6 +237,15 @@ bool RealDlpNet::ScanRead(u32 index, HeardGroup* out) {
         return true;
     }
     return false;
+}
+
+/// The lobby took `host` for its game (its title, accepting): a verified entry stays in the cache while that lasts (StartProbe evicts it for
+/// no new host until kGroupTtlMs + kPollMs after the last call, when the lobby has dropped it). Anything else is left as it is.
+void RealDlpNet::ScanWanted(const Mac& host) {
+    Heard* h = FindHeard(host);
+    if (h != nullptr && h->st == kHeardVerified) {
+        h->t_ms = Now();
+    }
 }
 
 /// The join: the engine, the client's connection on the channel of the host's beacon (heard within the engine's 3 s: nothing of the scan
@@ -279,11 +301,13 @@ u8 RealDlpNet::MyNode() {
 
 /// A client that is no longer in the mask loses its dialogue: the next node with its id starts from the Auth. Done wherever the mask is read
 /// (the Pump, and the lobby's own Members), so that the adapter forgets a client no later than the lobby does. Over the dialogues of the
-/// title (2..its ceiling: the places past it are never used). The three loops over the dialogues (here, Receive, PumpHost) say the size
+/// title (2..its ceiling: the places past it are never used). The four loops over the dialogues (here, Receive, Line, PumpHost) say the size
 /// of the table too: whatever the ceiling says, no index past peers_ (the bytes after it are the object's own: no sanitizer would see it).
+/// 1.1.5: a client the child was being sent to stops it (the plugin's thread frees what it held).
 void RealDlpNet::ForgetGone(u16 mask) {
     for (u32 s = 0; s < kRealClients && s + 1 < players_; ++s) {
         if ((mask & (1u << (s + kFirstClientNode - 1))) == 0) {
+            LeaveLine(static_cast<u8>(s + kFirstClientNode), dlp_real::ChildFeed::Cause::Gone);
             peers_[s] = Peer();
         }
     }
@@ -378,6 +402,34 @@ bool RealDlpNet::Receive(u8* from_node, u8* data, u32 capacity, u32* size) {
         return true;
     }
     return false;
+}
+
+/// 1.1.5: the line for the child, oldest first (the stamp of the A4 that put it there; the lowest node of two with the same stamp).
+u8 RealDlpNet::Line(u8* first) const {
+    u8 mask = 0;
+    u8 pick = 0;
+    u32 since = 0;
+    for (u32 s = 0; s < kRealClients && s + 1 < players_; ++s) {
+        const Peer& p = peers_[s];
+        if (p.st != kSendWait && p.st != kSending) {
+            continue;
+        }
+        mask = static_cast<u8>(mask | (1u << s));
+        if (p.st == kSendWait && (pick == 0 || static_cast<s32>(p.t_ms - since) < 0)) {
+            pick = static_cast<u8>(s + kFirstClientNode);
+            since = p.t_ms;
+        }
+    }
+    if (first != nullptr) {
+        *first = pick;
+    }
+    return mask;
+}
+
+void RealDlpNet::LeaveLine(u8 node, dlp_real::ChildFeed::Cause why) {
+    if (feed_ != nullptr && feed_->node() == node) {
+        feed_->Stop(why);
+    }
 }
 
 // <<< game-thread code
@@ -501,16 +553,22 @@ void RealDlpNet::StartProbe(u32 now) {
             continue;  // (a full host answers no spectator - Azahar's even asserts on a late one: not probed, not cached, looked at again)
         }
         slot = FindHeard(beacon.host);
-        if (slot == nullptr) {  // a free entry, else the one used longest ago
-            slot = &heard_[0];
+        if (slot == nullptr) {  // a free entry, else the one used longest ago - never a verified host the lobby still wants
             for (u32 k = 0; k < kProbeCache; ++k) {
                 if (heard_[k].st == kHeardNone) {
                     slot = &heard_[k];
                     break;
                 }
-                if (Elapsed(now, heard_[k].t_ms) > Elapsed(now, slot->t_ms)) {
+                if (heard_[k].st == kHeardVerified && Elapsed(now, heard_[k].t_ms) < DlpLobby::kGroupTtlMs + DlpLobby::kPollMs) {
+                    continue;  // (wanted, until the lobby's next poll drops it: evicted, it would be probed again at its next beacon and
+                               //  evict another, for ever - 6+ hosts)
+                }
+                if (slot == nullptr || Elapsed(now, heard_[k].t_ms) > Elapsed(now, slot->t_ms)) {
                     slot = &heard_[k];
                 }
+            }
+            if (slot == nullptr) {
+                continue;  // (the cache holds wanted hosts only: design R19, four are seen; the next beacon may be a retry that is due)
             }
         } else if (slot->st != kHeardRetry || Elapsed(now, slot->t_ms) < kProbeRetryMs) {
             slot = nullptr;  // (known: verified, ignored, or not due)
@@ -653,12 +711,18 @@ void RealDlpNet::TakePackets(u32 now) {
 
 void RealDlpNet::OnPacket(u8 node, const dlp_real::Packet& p, u32 now) {
     Peer& peer = peers_[node - kFirstClientNode];
+    if (p.kind == dlp_real::Kind::FinishAck && peer.st == kSending && !SendAnswer(node, p, now)) {
+        return;  // (1.1.5: an answer to a probe of the child; the last one goes on below as the A6 of kFinWait)
+    }
     if (p.kind == dlp_real::Kind::AuthAck && peer.st == kAuthWait) {
         peer.rid[0] = p.rid[0];
         peer.rid[1] = p.rid[1];
         peer.st = kAuthed;
     } else if (p.kind == dlp_real::Kind::DistAck && peer.st == kDistWait) {
-        if (p.needs_content) {  // (a download: this mode carries none; the lobby sees the node go and expels it)
+        if (p.needs_content && QueueChild(node, now)) {  // (1.1.5: a download the feed offers - the child is sent: azl/dlp_child_feed.hpp)
+            return;
+        }
+        if (p.needs_content) {  // (a download the host cannot send: today's ejection; the lobby sees the node go and expels it)
             NoteContentGuest(node);  // (H3: named on the host's screen by the plugin's thread - its MAC is read before the node goes)
             engine_->EjectClient(node);
             peer = Peer();
@@ -749,9 +813,162 @@ void RealDlpNet::StepPeer(u8 node, u32 now) {
         }
         break;
     }
+    case kSendWait:  // (1.1.5: no A3 again in the child's states - the client's counts would start again)
+        StepQueue(node, now);
+        break;
+    case kSending:
+        StepSend(node, now);
+        break;
     default:  // kGoAcked, kEjected: nothing more
         break;
     }
+}
+
+// ---- 1.1.5: the child sent to the client that asks for it (azl/dlp_child_feed.hpp) -----------------------------------------
+
+namespace {
+
+/// The review of 2026-12-08 (R1): HOME on an Old 3DS host. At SWAP_ENTER the gate of the plugin's threads closes (azl/swap_gate.hpp) and this
+/// thread stops in front of its next socket call until SWAP_EXIT: a fragment or a probe put on the way after that waits in the room client's
+/// queue the whole HOME, the queue throws it away as stale at the resume (it keeps an expendable frame 1 s), and the client's answer at the
+/// block's end stops the send (Lost). So nothing new goes once the gate is closed. What went on the way before it closed can still be lost
+/// (a HOME of more than 1 s in the middle of a block: D12 of the design). On a New 3DS the gate is never on: one test of a flag.
+bool SwapComing() {
+    return g_swap_gate.on != 0 && __atomic_load_n(&g_swap_gate.closed, __ATOMIC_SEQ_CST) != 0;
+}
+
+}  // namespace
+
+bool RealDlpNet::QueueChild(u8 node, u32 now) {
+    if (feed_ == nullptr) {
+        return false;  // (no feed: today's ejection, nothing to note)
+    }
+    const dlp_real::TitleBlock* const title = title_.load(std::memory_order_acquire);
+    const u32 announced = title != nullptr && title->child_tid_low == static_cast<u32>(child_tid_) ? title->transfer_size : 0u;
+    const dlp_real::ChildFeed::Cause why = (session_flags_ & kUntitledSeen) != 0 ? dlp_real::ChildFeed::Cause::Untitled
+                                                                                 : feed_->Offers(static_cast<u32>(child_tid_), announced);
+    if (why != dlp_real::ChildFeed::Cause::None) {
+        Mac mac;
+        if (engine_->NodeMac(node, &mac)) {
+            feed_->Refuse(node, mac, why);
+        }
+        return false;
+    }
+    Peer& peer = peers_[node - kFirstClientNode];
+    peer.st = kSendWait;
+    peer.t_ms = now;
+    return true;
+}
+
+/// In line: the first one begins when the feed is free; the one that began starts when the plugin's thread opened the file, or gets today's
+/// ejection when it did not.
+void RealDlpNet::StepQueue(u8 node, u32 now) {
+    if (feed_->node() != node) {
+        u8 first = 0;
+        Line(&first);
+        Mac mac;
+        if (first == node && feed_->phase() == dlp_real::ChildFeed::kIdle && engine_->NodeMac(node, &mac)) {
+            feed_->Begin(node, mac, now);
+        }
+        return;
+    }
+    dlp_real::ChildFeed::Cause why = dlp_real::ChildFeed::Cause::None;
+    if (feed_->phase() == dlp_real::ChildFeed::kOpen) {
+        Peer& p = peers_[node - kFirstClientNode];
+        p.st = kSending;
+        p.t_ms = now;
+        feed_->Started(now);
+    } else if (feed_->OpenFailed(now, &why)) {
+        feed_->Abort(why);
+        EjectContentGuest(node);
+    }
+}
+
+/// Up to kSendPerPump fragments, each followed by its probe when one is due; then the feed's times.
+void RealDlpNet::StepSend(u8 node, u32 now) {
+    if (feed_->node() != node) {
+        StopSending(node, dlp_real::ChildFeed::Cause::Closed);  // (the feed let it go without this client: it is not left waiting)
+        return;
+    }
+    for (u32 k = 0; k < dlp_real::kSendPerPump; ++k) {
+        if (SwapComing()) {
+            return;  // (R1: nothing new on the way while the gate is closed; the feed's times are looked at again at the resume)
+        }
+        u32 frag = 0;
+        u16 bytes = 0;
+        const u8* const src = feed_->Next(&frag, &bytes);
+        if (src == nullptr) {
+            break;
+        }
+        const std::size_t len =
+            dlp_real::Data(buf_, dlp_real::kTxSeed, frag / dlp_real::kBlockFragments, static_cast<u16>(frag % dlp_real::kBlockFragments), src, bytes);
+        if (len == 0) {
+            StopSending(node, dlp_real::ChildFeed::Cause::Read);  // (never a packet without its fragment: azahar-room drops a member that sends one)
+            return;
+        }
+        SendDialogue(node, len);
+        if (feed_->Went(now)) {
+            SendProbe(node, now);
+        }
+    }
+    dlp_real::ChildFeed::Cause why = dlp_real::ChildFeed::Cause::None;
+    const dlp_real::ChildFeed::Due due = feed_->Check(now, &why);
+    if (due == dlp_real::ChildFeed::Due::Ask) {
+        SendProbe(node, now);
+    } else if (due == dlp_real::ChildFeed::Due::Stop) {
+        StopSending(node, why);
+    }
+}
+
+/// A Finish with a label of the feed's: the client answers it with its counts.
+void RealDlpNet::SendProbe(u8 node, u32 now) {
+    if (SwapComing()) {
+        return;  // (R1: the gate closed in the middle of the Pump; the feed asks again after the resume - Check, kProbeResendMs)
+    }
+    const Peer& p = peers_[node - kFirstClientNode];
+    const u8 label = feed_->Ask(now);
+    SendDialogue(node, dlp_real::Finish(buf_, dlp_real::kTxSeed, label, p.rid, feed_->sent() / dlp_real::kBlockFragments));
+    Bump(&count_.finish);
+}
+
+bool RealDlpNet::SendAnswer(u8 node, const dlp_real::Packet& p, u32 now) {
+    if (feed_ == nullptr || feed_->node() != node) {
+        Bump(&count_.ignored);
+        return false;
+    }
+    const dlp_real::ChildFeed::Answered a = feed_->Answer(p.seq, p.finished, p.needs_content, p.seq_ack, now);
+    if (a == dlp_real::ChildFeed::Answered::Done) {
+        feed_->Complete();
+        Peer& peer = peers_[node - kFirstClientNode];
+        peer.st = kFinWait;  // (its A6: kReady and the START_ACK the lobby waits for, as for a client that has the child)
+        peer.t_ms = now;
+        return true;
+    }
+    if (a == dlp_real::ChildFeed::Answered::Stale) {
+        Bump(&count_.ignored);  // (the answer to a probe asked again: a late copy)
+    } else if (a == dlp_real::ChildFeed::Answered::Lost) {
+        StopSending(node, dlp_real::ChildFeed::Cause::Lost);  // (a fragment lost: Azahar's count went on without it - D6)
+    }
+    return false;
+}
+
+/// The send stops: the feed noted why (the plugin's thread says it), the client is ejected (it stays in Azahar's download until its player
+/// leaves it); not the content's ejection of H3.
+void RealDlpNet::StopSending(u8 node, dlp_real::ChildFeed::Cause why) {
+    LeaveLine(node, why);
+    engine_->EjectClient(node);
+    Peer& p = peers_[node - kFirstClientNode];
+    p = Peer();
+    p.st = kEjected;
+}
+
+void RealDlpNet::EjectContentGuest(u8 node) {
+    NoteContentGuest(node);  // (its MAC before the node goes)
+    engine_->EjectClient(node);
+    Peer& p = peers_[node - kFirstClientNode];
+    p = Peer();
+    p.st = kEjected;
+    Bump(&count_.content);
 }
 
 /// One frame of the announcement, while the host accepts and a spectator is connected: a group at once when a spectator comes,
@@ -779,6 +996,9 @@ void RealDlpNet::Announce(u32 now) {
         // (the title, if the plugin gave one and it is THIS child's: decided here for the whole group)
         const dlp_real::TitleBlock* const given = title_.load(std::memory_order_acquire);
         group_titled_ = given != nullptr && given->child_tid_low == static_cast<u32>(child_tid_);
+    }
+    if (!group_titled_) {
+        session_flags_ = static_cast<u8>(session_flags_ | kUntitledSeen);  // (1.1.5: a client may count from this group: nobody is sent the child)
     }
     const dlp_real::TitleBlock* const title = group_titled_ ? title_.load(std::memory_order_acquire) : nullptr;
     const std::size_t len = dlp_real::AnnounceFrame(buf_, frame_, child_tid_, max_nodes_, dlp_real::kTxSeed, title);

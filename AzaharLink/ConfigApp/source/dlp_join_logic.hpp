@@ -296,7 +296,7 @@ inline bool BuildTable(const char* index_text, std::size_t size, const std::vect
         }
         const int r = dc::FindPrepared(*x.index, title_id);
         u16 version = 0;
-        return r >= 0 && x.match[r] != nullptr && (*x.present)(title_id, &version) == dlpguest::Presence::Present && version == x.index->rows[r].version;
+        return r >= 0 && x.match[r] != nullptr && (*x.present)(title_id, &version) == dlpguest::Presence::Present && version == dlpguest::AmVersionOf(*x.match[r]);
     };
     probe.plugin_present = [](void* c, u64 prepared) -> bool {
         const Ctx& x = *static_cast<const Ctx*>(c);
@@ -312,8 +312,22 @@ inline bool BuildTable(const char* index_text, std::size_t size, const std::vect
             dc::NoBlock(&t, r);
         }
     }
+    // a child is missing from the index only if NO record of ours with that child has its row there (two records can share a child: the
+    // one of an older install and the one that made the row), and it is said once
     for (const dlpguest::Guest& g : guests) {
-        if (g.state == dlpguest::GuestState::Installed && dlpguest::IsOwnedGuestTid(g.prepared) && dc::FindPrepared(t.index, g.prepared) < 0) {
+        if (g.state != dlpguest::GuestState::Installed || !dlpguest::IsOwnedGuestTid(g.prepared)) {
+            continue;
+        }
+        bool has_row = false;
+        for (const dlpguest::Guest& o : guests) {
+            has_row = has_row || (o.child == g.child && o.state == dlpguest::GuestState::Installed && dlpguest::IsOwnedGuestTid(o.prepared) &&
+                                  dc::FindPrepared(t.index, o.prepared) >= 0);
+        }
+        bool said = false;
+        for (const u64 c : *missing_row) {
+            said = said || c == g.child;
+        }
+        if (!has_row && !said) {
             missing_row->push_back(g.child);
         }
     }

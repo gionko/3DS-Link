@@ -92,6 +92,8 @@ ASSUMED_RESOLVER_MAP = 76         # the game's address mapper when it cannot be 
 CLOCK_METHODS = ('NowMs', 'NowTicks')   # the only LobbyNet methods a game thread may call
 BOOK_METHODS = ('ClntBook',)             # 1.1.4 (G1): ... and the pointer of the book of dlp:CLNT (a getter: the Download Play application's adapter only)
 AWAITED_METHODS = ('ChildrenAwaited',)   # 1.1.4 (H5): ... and the mask of the clients the host still waits for in its state 9 (a getter: LobbyNet's default 0, the adapter's a load)
+WANTED_METHODS = ('ScanWanted',)         # 1.1.5: ... and the searcher's word to the network on a host of its game (PollScan, the network thread: LobbyNet's default does nothing)
+DOWNLOADING_METHODS = ('Downloading',)   # 1.1.5: ... and the mask of the clients the host sends its child to, read in its state 6 (a getter: LobbyNet's default 0, the adapter's a loop over its table)
 
 # Who makes the std::function call that the compiler inlined (the call edge says only "std_function.h:581 _M_invoker"):
 # a regex on the demangled name of the CALLER -> the signature of the std::function it calls, as the demangler prints it.
@@ -378,6 +380,14 @@ class Graph:
             # (1.1.4, H5: net_->ChildrenAwaited(), read by the lobby in its state 9 - LobbyNet's default answers 0, the adapter of the real Download
             #  Play the mask of its wait, wait_.Awaited(): no call below it, nothing of the network)
             return Edge(caller, 'awaited', [], loc, ident, text)
+        if ident in WANTED_METHODS:
+            # (1.1.5: net_->ScanWanted(host), told by the searcher's ScanAbsorb in PollScan - LobbyNet's default does nothing, the adapter of the real
+            #  Download Play stamps an entry of its cache of probes: no call below it but its clock, nothing of the network)
+            return Edge(caller, 'wanted', [], loc, ident, text)
+        if ident in DOWNLOADING_METHODS:
+            # (1.1.5: net_->Downloading(), read by the lobby's Advance in its state 6 - LobbyNet's default answers 0, the adapter of the real Download
+            #  Play its Line(nullptr), a loop over its table of dialogues: no call below it, nothing of the network)
+            return Edge(caller, 'downloading', [], loc, ident, text)
         self.unresolved.append((caller, loc, text))
         return Edge(caller, 'unresolved', [], loc, ident, text)
 

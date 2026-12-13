@@ -65,9 +65,10 @@ bool DecodeRoomInformation(const u8* data, std::size_t size, RoomInfo* out) {
     const u32 count = r.U32();
     out->members.clear();
     // Each member needs at least 6 (mac) + 5*4 (string lengths) + 8 (game id) bytes.
-    if (!r.ok() || count > size / 34) {
+    if (!r.ok() || count > kMaxRoomMembers || count > size / 34) {
         return false;
     }
+    out->members.reserve(count); // (at most 254: no copies of the doublings)
     for (u32 i = 0; i < count; ++i) {
         MemberInfo m;
         m.nickname = r.String(kKeepNickname);

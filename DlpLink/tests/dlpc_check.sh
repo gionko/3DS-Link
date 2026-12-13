@@ -1,6 +1,8 @@
 #!/bin/bash
 # dlpc_check.sh -- the proof of the composer of the Download Play child (AzaharLink/ConfigApp/dlpc/dlpc.c) on the PC. Run_checks.sh calls it (step 6); alone:
-#   MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/src" -w /src devkitpro/devkitarm bash DlpLink/tests/dlpc_check.sh
+#   MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W 2>/dev/null || pwd):/src" -w /src devkitpro/devkitarm bash DlpLink/tests/dlpc_check.sh
+#   (on Linux with vm.mmap_rnd_bits=32, Ubuntu 23.10 and later, the image's gcc 12 ASan can loop forever on "AddressSanitizer:DEADLYSIGNAL": add
+#    --security-opt seccomp=unconfined after --rm and put setarch x86_64 -R before bash; the -m32 build is not touched)
 # It needs what build_all.sh leaves in DlpLink/out (3dslink.cia, 3dslink-child.cia, 3dslink-child.emu.cia, child_romfs/): the real child is the reference.
 # Environment (all optional):
 #   DLPC_ARCH=-m32   a 32-bit build, where size_t is 32 bits as on the console (needs a 32-bit libc: the devkitarm image has none, the azl-hle-build image has)

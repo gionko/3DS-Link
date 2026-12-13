@@ -21,6 +21,10 @@
 //      the game's own network from the same address, and the three come back in as the child would
 //   C  a client that asks for the CONTENT (it has no child): it is ejected and nothing of the child travels; what the game reads meanwhile -
 //      it counted that client among its players - with two other clients and alone
+//   D  (1.1.5, analysis/dlp-invio-figlio-2026-12-04/PROGETTO.md) the same client in front of a host that SENDS the child (azl/dlp_child_feed.hpp,
+//      the plugin's side played by Tests/dlp_child_feed_rig.hpp with a synthetic CIA): the game reads its state 6 while the child travels - the
+//      client starting (06), the two others confirmed (07) - past the lobby's START grace, then 8 with all three confirmed, the passphrase once,
+//      9; the client installed the child byte for byte, every fragment went to it alone, once; nobody ejected
 //   R  EVERY REGION of the game (2026-11-14: the rows of USA, Japan, Taiwan and Korea have the values of the European one): the hub of each of
 //      the five ids announces the child of ITS OWN title (00040001 above its low word), on every frame, and its lobby goes to its end; what
 //      the code of the other four regions does is not read and is not held here
@@ -50,6 +54,7 @@
 #include "azahar_peer.hpp"
 #include "azl/dlp_hub.hpp"
 #include "azl/dlp_real_net.hpp"
+#include "dlp_child_feed_rig.hpp"
 #include "dlp_real_luigi_golden.inc"
 #include "dlp_real_island_golden.inc"
 
@@ -657,9 +662,20 @@ static WireCount CheckWire(Tap& wire, std::size_t mark_start) {
 static void RunHost(u32 rtt, u32 think_ms) {
     std::printf("H: the console hosts Island Tour, three Azahar clients; answers %u ms away, the player confirms %s\n", static_cast<unsigned>(rtt),
                 think_ms == 0 ? "the moment the third is listed" : "after a wait");
+    // 1.1.5 (T7): with the answers 100 and 250 ms away the host has the child's feed, published (the feature on); nobody asks for the
+    // content, so every byte is still the capture's and the feed is never begun (the runs with the answers at once have no feed: off)
+    const bool feed_on = rtt >= 100;
+    dlp_real::ChildFeed feed;  // (before the host: the adapter holds a pointer to it until it is gone)
+    if (feed_on) {
+        feed.Publish(ChildSource(kIslandTid, 0x5000, 1000u * 1440u, static_cast<u32>(kIslandChild)));
+        std::printf("   with the child's feed published (1.1.5, T7): nobody asks for the content\n");
+    }
     g_rules.Reset();
     MockRoom room;
     Host h(room, 1, "Daisy");
+    if (feed_on) {
+        h.real.SetChildFeed(&feed);
+    }
     Tap wire(h.con);
     std::vector<std::unique_ptr<AzaharDlpClient>> cl;
     std::vector<UdsEngine*> engines;
@@ -875,6 +891,9 @@ static void RunHost(u32 rtt, u32 think_ms) {
         }
         h.e().Shutdown();
     }
+    if (feed_on) {
+        CHECK_EQ(feed.counters().begun + feed.counters().refused, 0u);  // (T7: nobody asked for the content - never begun, nobody refused)
+    }
     cl.clear();
     CHECK_RULES();  // no frame of the room broke a rule of Azahar's (Tests/azahar_rules.hpp)
 }
@@ -1000,6 +1019,125 @@ static void C_WantsContent() {
     c = g_checks;
     RunContent(true);
     Ran("C, alone", c, kLeastContentAlone);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// D. (1.1.5) The same client in front of a host that sends the child.
+
+static constexpr int kLeastDownload = 1000;
+
+static void D_Downloads() {
+    std::printf("D: a client that asks for the child's content and the host sends it, with two clients that have the child\n");
+    const int c = g_checks;
+    const u32 transfer = 1000u * 1440u - 700u, total = dlp_real::FragmentsFor(transfer);
+    const u64 cia_at = 0x5000;
+    const std::vector<u8> child = SyntheticChild(transfer + 0x2020u, 0x15);
+    FakeChildFile file(child, cia_at);
+    dlp_real::ChildFeed feed;
+    feed.Publish(ChildSource(kIslandTid, cia_at, transfer, static_cast<u32>(kIslandChild)));
+    const std::unique_ptr<dlp_real::TitleBlock> title = ChildTitle(static_cast<u32>(kIslandChild), transfer);
+    g_rules.Reset();
+    MockRoom room;
+    Host h(room, 1, "Daisy");
+    h.real.SetTitleBlock(title.get());
+    h.real.SetChildFeed(&feed);
+    Tap wire(h.con);
+    const u32 asks = 1;  // (the second of the three: node 3)
+    std::vector<std::unique_ptr<AzaharDlpClient>> cl;
+    std::vector<UdsEngine*> engines;
+    for (u8 i = 0; i < kIslandClients; ++i) {
+        const std::string name = "Az" + std::to_string(i + 2);
+        cl.emplace_back(new AzaharDlpClient(room, static_cast<u8>(0x12 + i), name.c_str()));
+        engines.push_back(&cl.back()->e());
+    }
+    cl[asks]->want_content = true;  // (D: this one downloads its child)
+    {
+        Ticker ticker(engines);
+        FeedServer server(feed, file.file());  // (the plugin's thread)
+        NetThread net(h);
+        CHECK(WaitFor(2000, [&] { return net.rounds() >= 2; }));
+        Game g(h);
+        OpenIsland(h, g);
+        Seen seen("the game");
+        for (u8 i = 0; i < kIslandClients; ++i) {
+            AzaharDlpClient::Probe pr;
+            CHECK(ModelJoin(*cl[i], h.mac(), &pr));
+            CHECK_EQ(pr.transfer_size, transfer);  // (the announcement carries the title: what the client counts its fragments from)
+        }
+        std::vector<u32> waiting;
+        CHECK(WaitFor(3000, [&] {
+            g.Frame(&waiting);
+            return waiting.size() == kIslandClients;
+        }));
+        seen.Add(g.Frame());
+        const std::size_t mark_start = wire.Mark();
+        const u64 t_start = platform::NowMs();
+        Confirm(g, waiting);
+        // while the child travels the game reads 6: the lobby's START grace waits for the download
+        bool held = true;
+        CHECK(Frames(g, seen, 30000, [&](const std::string& line) {
+            if (!cl[asks]->installed()) {
+                held = held && line.compare(0, 8, "state 6,") == 0;
+            }
+            return line.compare(0, 8, "state 8,") == 0;
+        }));
+        const u32 to8 = static_cast<u32>(platform::NowMs() - t_start);
+        CHECK(held);
+        CHECK(to8 > DlpLobby::kStartGraceMs);  // (1000 fragments take longer than the grace)
+        CHECK(seen.Has("state 6, 3 clients: 2=07 3=06 4=07"));
+        CHECK(seen.Has("state 8, 3 clients: 2=07 3=07 4=07"));  // (D: the one that downloaded too)
+        // the child installed, byte for byte; nobody ejected
+        CHECK(cl[asks]->installed());
+        const std::vector<u8> got = cl[asks]->cia();
+        CHECK(got.size() == transfer && std::equal(got.begin(), got.end(), child.begin()));
+        CHECK(cl[asks]->install_ok());
+        CHECK(!cl[asks]->install_mismatch);
+        CHECK_EQ(h.real.counters().content, 0u);
+        Mac guest = {};
+        CHECK(!h.real.TakeContentGuest(&guest));
+        // the passphrase once, 9, all three have it
+        CHECK_EQ(g.SendPassphrase(kDlpRealIslandPass).res(), 0u);
+        CHECK(Frames(g, seen, DlpLobby::kGoGraceMs + 1500, [&](const std::string& line) { return line.compare(0, 8, "state 9,") == 0; }));
+        CHECK(seen.Has("state 9, 0 clients:"));
+        CHECK_EQ(g.calls(0x07), 1u);
+        CHECK_EQ(g.calls(0x08), 1u);
+        for (u8 i = 0; i < kIslandClients; ++i) {
+            CHECK(WaitFor(3000, [&] { return cl[i]->state() == AzaharDlpClient::kComplete; }));
+            const std::vector<u8> pass = cl[i]->passphrase();
+            CHECK(pass.size() == 9 && std::memcmp(pass.data(), kDlpRealIslandPass, 9) == 0);  // (D: the one that downloaded too)
+            CheckModel(*cl[i]);
+        }
+        // the wire: every fragment to the client that asked, once; none to the others
+        const std::vector<Tap::Out> all = wire.All();
+        u32 to_it = 0, to_others = 0;
+        for (std::size_t i = mark_start; i < all.size(); ++i) {
+            Tap::Dlp d;
+            if (!Tap::AsDlp(all[i], &d) || d.channel != RealDlpNet::kChannelDialogue || d.p.size() < dlp_real::kDataHeaderBytes || d.p[0] != 4) {
+                continue;
+            }
+            to_it += d.dest == asks + 2 ? 1u : 0u;
+            to_others += d.dest != asks + 2 ? 1u : 0u;
+        }
+        CHECK_EQ(to_it, total);
+        CHECK_EQ(to_others, 0u);
+        std::printf("   state 8 %u ms after the confirmation: %u fragments sent\n", static_cast<unsigned>(to8), static_cast<unsigned>(to_it));
+        CHECK_EQ(g.Finalize().res(), 0u);
+        h.hub.OnGameUdsStarting();
+        CHECK(EngFree(h));
+    }
+    // the feed and the plugin's side, once both threads are gone
+    const dlp_real::ChildFeed::Counters fc = feed.counters();
+    CHECK_EQ(fc.fragments, total);
+    CHECK_EQ(fc.begun, 1u);
+    CHECK_EQ(fc.ended, 1u);
+    CHECK_EQ(fc.stopped + fc.refused, 0u);
+    CHECK(file.Balanced());
+    CHECK_EQ(file.opens.load(), 1);
+    CHECK_EQ(file.source_cia_at.load(), cia_at);
+    CHECK_EQ(file.furthest.load(), cia_at + transfer);
+    cl.clear();
+    CHECK_RULES();
+    Ran("D, one client downloads, two have the child", c, kLeastDownload);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1425,6 +1563,7 @@ int main() {
     Ran("G", c, kLeastCapture);
     H_HostThree();
     C_WantsContent();
+    D_Downloads();
     R_Regions();
     L_Limits();
     W_ChildWait();

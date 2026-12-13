@@ -122,10 +122,11 @@ std::vector<std::string> Wrap(const std::string& s, int max_w, int max_lines) {
         const std::string word = s.substr(pos, space - pos);
         const std::string tried = line.empty() ? word : line + " " + word;
         if (!line.empty() && TextW(tried) > max_w) {
-            lines.push_back(line);
+            const std::string full = line;
+            lines.push_back(Fit(full, max_w)); // (2026-12-03: a first word wider than the line was drawn past the edge, uncut)
             line = word;
             if (static_cast<int>(lines.size()) == max_lines) {
-                lines.back() = Fit(lines.back() + " " + s.substr(pos), max_w);
+                lines.back() = Fit(full + " " + s.substr(pos), max_w);
                 return lines;
             }
         } else {
@@ -866,6 +867,54 @@ u32 Keys(Menu& m) {
     return down;
 }
 
+// ---------------------------------------------------------------------------------------------
+// "This is the Download Play child" (DPAPP-visible-4)
+// ---------------------------------------------------------------------------------------------
+
+// The top screen: the bar of the menu, and ONE panel with the statement (the stripe in the warning colour, the lines far apart: the text is what there is to read).
+void DrawChildTop(const Screen& scr, const char* game) {
+    Rect(scr, 0, 0, kTopW, kScreenH, kBg);
+    Bar(scr, kTopW, "3DS Link  -  Download Play child", std::string("v") + kVersion);
+    Rect(scr, 8, 40, kTopW - 16, 150, kPanel);
+    Rect(scr, 8, 40, 3, 150, kWarn);
+    Text(scr, 24, 56, kWarn, "This is the Download Play child");
+    int y = 84;
+    if (game != nullptr && game[0] != '\0') {
+        Text(scr, 24, y, kDim, "of");
+        y += kLineH + 2;
+        for (const std::string& line : Wrap(game, kTopW - 56, 2)) {
+            Text(scr, 24, y, kText, line);
+            y += kLineH + 2;
+        }
+        y += 8;
+    } else {
+        y += 8;
+    }
+    for (const std::string& line : Wrap("It does nothing from HOME: there is no host for it to join. 3DS Link starts it when you join a host.", kTopW - 56, 3)) {
+        Text(scr, 24, y, kDim, line);
+        y += kLineH + 2;
+    }
+}
+
+// The bottom screen: what to do, in three steps, and the key.
+void DrawChildBottom(const Screen& scr) {
+    Rect(scr, 0, 0, kBottomW, kScreenH, kBg);
+    Bar(scr, kBottomW, "How to run it", "");
+    Rect(scr, 8, 34, kBottomW - 16, 164, kPanel);
+    Rect(scr, 8, 34, 3, 164, kAccent);
+    Text(scr, 20, 44, kAccent, "1");
+    Text(scr, 40, 44, kText, "Close this and quit the game");
+    Text(scr, 40, 44 + kLineH, kText, "from HOME.");
+    Text(scr, 20, 86, kAccent, "2");
+    Text(scr, 40, 86, kText, "Open 3DS Link:");
+    Text(scr, 40, 86 + kLineH, kOn, "Download Play > Join");
+    Text(scr, 20, 128, kAccent, "3");
+    Text(scr, 40, 128, kText, "Join a host there: 3DS Link");
+    Text(scr, 40, 128 + kLineH, kText, "starts this game by itself.");
+    Rect(scr, 0, 214, kBottomW, 26, kPanel);
+    KeyHint(scr, 8, 218, "A/B", "Close");
+}
+
 void Run(bool active, const GameMenuHooks& hooks) {
     Log("menu: opened");
     Process::Pause();
@@ -924,11 +973,57 @@ void Run(bool active, const GameMenuHooks& hooks) {
 
 } // namespace
 
+bool ShowChildNotice(const char* game, const GameMenuHooks& hooks) {
+    if (!MirrorBeforePause()) {
+        return false; // (as the menu's chord: the game's input page is given back first; not now - at the next frame)
+    }
+    Log("menu: the Download Play child's notice opened (%s)", game != nullptr && game[0] != '\0' ? game : "no name of its game");
+    Process::Pause();
+#ifdef AZL_MENU_TOUR
+    int rounds = 0;
+#endif
+    bool held_open = true;
+    while (held_open) {
+        Controller::Update();
+        const u32 down = Controller::GetKeysPressed();
+#ifdef AZL_MENU_TOUR
+        if (++rounds == 45) {
+            TourShotScreens("10-child-notice"); // (Sources/game_menu_tour.cpp)
+        }
+        held_open = rounds < 60;
+#else
+        held_open = !(down & (Key::B | Key::A));
+#endif
+        if (hooks.tick) {
+            hooks.tick();
+        }
+        DrawChildTop(OSD::GetTopScreen(), game);
+        DrawChildBottom(OSD::GetBottomScreen());
+        OSD::SwapBuffers();
+        svcSleepThread(16 * 1000 * 1000LL);
+    }
+    // (the key is let go before the game runs again, as the menu does: a B still held would reach the game)
+    for (int i = 0; i < 60; ++i) {
+        Controller::Update();
+        if (!(Controller::GetKeysDown() & (Key::B | Key::A))) {
+            break;
+        }
+        svcSleepThread(16 * 1000 * 1000LL);
+    }
+    Process::Play();
+    Log("menu: the Download Play child's notice closed");
+    return true;
+}
+
 bool PollGameMenu(u32 chord, bool active, const GameMenuHooks& hooks, bool may_open) {
 #ifdef AZL_MENU_TOUR
     static int frames = 0;
     if (!g_tour_done && ++frames == 900) {
         Run(active, hooks);
+        return true;
+    }
+    if (g_tour_done && ++frames == 1100) {
+        ShowChildNotice("Mario Party: Island Tour", hooks); // (DPAPP-visible-4: the notice's view, after the menu's)
         return true;
     }
     return false;

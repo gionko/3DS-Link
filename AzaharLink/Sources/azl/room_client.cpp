@@ -94,7 +94,7 @@ RoomClient::LinkStats RoomClient::link_stats() const {
 
 u32 RoomClient::RecentStallMs(u64 now_ms, u32 within_ms) const {
     platform::LockGuard lock(mutex_);
-    return stall_ms_ != 0 && now_ms - stall_end_ms_ <= within_ms ? stall_ms_ : 0;
+    return stalls_.Recent(now_ms, within_ms);
 }
 
 u32 EnetPacketFlags(bool reliable) {
@@ -134,8 +134,7 @@ void RoomClient::NoteLoopPause(u64 ms, u64 now_ms) {
     }
     {
         platform::LockGuard lock(mutex_);
-        stall_ms_ = Ms(ms); // (the newest one is the one a loss is put down to)
-        stall_end_ms_ = now_ms;
+        stalls_.Note(Ms(ms), now_ms); // (a shorter pause after it does not hide the longest one: a loss is put down to that)
     }
     ++g_stats.net_stalls;
     static u32 logged = 0;
@@ -289,7 +288,7 @@ bool RoomClient::Start(const Config& config) {
         tx_.Clear();
         mac_ = Mac{};
         room_info_ = room::RoomInfo{};
-        stall_ms_ = 0; // (a pause of the thread before this attempt explains nothing that happens in it)
+        stalls_.Clear(); // (a pause of the thread before this attempt explains nothing that happens in it)
     }
     SetState(State::Connecting);
     start_request_ms_ = platform::NowMs();

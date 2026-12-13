@@ -547,6 +547,12 @@ bool UdsEngine::RemoveNodeLocked(std::map<Mac, Node>::iterator it, RemovedBy cau
     if (node_it == node_info_.end()) {
         return false;
     }
+    if (node.spec) {
+        // A spectator (node id 0) has no slot: the slot found is a FREE one. Not a node's departure - no count, no slot, nobody
+        // told (a searcher of the real Download Play comes and goes at every probe). The event stays as Azahar's host gives it
+        // (nwm_uds.cpp, HandleDeauthenticationFrame: the same search by node id, the event while a slot is free).
+        return true;
+    }
     ++g_stats.node_removed[cause];
     if (!node.spec && node.node_id >= 1 && node.node_id <= kUdsMaxNodes) {
         connection_status_.node_bitmask &= static_cast<u16>(~(1u << (node.node_id - 1)));
@@ -1418,10 +1424,16 @@ void UdsEngine::HandleDeauthenticationFrame(const WifiPacket& packet) {
         NoteLeftLocked(packet.transmitter_address, now);
     }
     const u16 left_node = it->second.node_id;
+    const bool left_spec = it->second.spec;
     if (RemoveNodeLocked(it, kRemovedDeauth)) {
         QueueSignalLocked(connection_status_event_);
-        Log("uds: node %u sent a Deauthentication: removed", left_node);
-        LogNodeMapLocked("a node left");
+        if (left_spec) {
+            Log("uds: a spectator sent a Deauthentication: gone");
+            LogNodeMapLocked("a spectator left");
+        } else {
+            Log("uds: node %u sent a Deauthentication: removed", left_node);
+            LogNodeMapLocked("a node left");
+        }
     }
 }
 
@@ -1612,10 +1624,15 @@ void UdsEngine::MemberLeftLocked(const Mac& mac) {
     if (it == node_map_.end()) {
         return; // not a node of this network (another game's player, or one that never joined)
     }
-    Log("uds: node %u left the room: removed", it->second.node_id);
+    const bool left_spec = it->second.spec;
+    if (left_spec) {
+        Log("uds: a spectator left the room: gone");
+    } else {
+        Log("uds: node %u left the room: removed", it->second.node_id);
+    }
     if (RemoveNodeLocked(it, kRemovedPresence)) {
         QueueSignalLocked(connection_status_event_);
-        LogNodeMapLocked("a node left the room");
+        LogNodeMapLocked(left_spec ? "a spectator left the room" : "a node left the room");
     }
 }
 

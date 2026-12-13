@@ -35,6 +35,7 @@
 #include <thread>
 
 #include "azl/log.hpp"
+#include "ctr/gate_flag.hpp" // (1.1.5, issue 14: TestStatusYield closes the gate)
 
 #include "hle_harness.hpp"
 
@@ -663,6 +664,70 @@ static void TestEveryCallGuard() {
     ds.Close(uds);
 }
 
+// 1.1.5 (issue 14, Culdcept): the rule of the HLE a game's row gives (UdsHle::SetStatusYield, once before the hooks: Plugin::EarlyInit). Culdcept's
+// status thread runs above the thread that ends its network and waits for the status event; a GetConnectionStatus answered without ever giving the
+// core up sent it back to its wait before the end was flagged, and the join never ended (2026-12-07: the debugger and the probe on two consoles; the
+// real nwm keeps the caller for an IPC round). With the rule each GetConnectionStatus waits that long first and its reply is the same words; no other
+// command waits; while the gate closes (an Old 3DS's swap of the plugin's block) it answers at once; at 0 - every other game - it never waits.
+static void TestStatusYield() {
+    std::printf("status yield (issue 14): with the rule each GetConnectionStatus waits 0.1 ms first, the same reply; no other command; not while the"
+                " gate closes; never at 0\n");
+    MockRoom room;
+    HleConsole ds(room, 3);
+    const Handle uds = ds.Open("nwm::UDS");
+    g_test_real_sleep = false; // (counted, not slept)
+    g_test_sleep_calls = 0;
+    g_test_sleep_ns = 0;
+    CHECK_EQ(ds.Call(uds, req::Initialize(MakeNode(0x1234, "Yield", 0), 0x14000, 0x400)).result(), 0u);
+    // the default (every game but Culdcept): never a wait
+    Reply plain = {};
+    for (int i = 0; i < 20; ++i) {
+        plain = ds.Call(uds, req::GetConnectionStatus());
+        CHECK_EQ(plain.w[0], 0x000B0340u);
+        CHECK_EQ(plain.result(), 0u);
+    }
+    CHECK_EQ(g_test_sleep_calls.load(), 0ull);
+    // Culdcept's row: one wait of 0.1 ms before each answer, and the answer the same words (the header, the result, the twelve words of the status)
+    ds.hle->SetStatusYield(100000);
+    for (int i = 0; i < 20; ++i) {
+        const Reply r = ds.Call(uds, req::GetConnectionStatus());
+        CHECK_EQ(g_test_sleep_calls.load(), static_cast<unsigned long long>(i + 1));
+        CHECK(std::memcmp(r.w, plain.w, 14 * sizeof(u32)) == 0);
+    }
+    CHECK_EQ(g_test_sleep_ns.load(), 20ull * 100000ull);
+    // no other command waits: a bind and its unbind
+    const unsigned long long mark = g_test_sleep_calls.load();
+    CHECK_EQ(ds.Call(uds, req::Bind(2, kBindSize, kChannel, 0xFFFF)).result(), 0u);
+    CHECK_EQ(ds.Call(uds, req::Unbind(2)).result(), 0u);
+    CHECK_EQ(g_test_sleep_calls.load(), mark);
+    // the gate closing (an Old 3DS's swap of the plugin's block waits for the game's threads to leave the plugin's code): the answer at once, the same
+    volatile u32 closed = 0;
+    volatile u32* const open = azl::ctr::g_gate_flag;
+    azl::ctr::g_gate_flag = &closed;
+    for (int i = 0; i < 5; ++i) {
+        const Reply r = ds.Call(uds, req::GetConnectionStatus());
+        CHECK(std::memcmp(r.w, plain.w, 14 * sizeof(u32)) == 0);
+    }
+    azl::ctr::g_gate_flag = open;
+    CHECK_EQ(g_test_sleep_calls.load(), mark);
+    // sleeping for real: 20 answers take 2 ms at the least
+    g_test_real_sleep = true;
+    const auto began = std::chrono::steady_clock::now();
+    for (int i = 0; i < 20; ++i) {
+        CHECK_EQ(ds.Call(uds, req::GetConnectionStatus()).result(), 0u);
+    }
+    CHECK(std::chrono::steady_clock::now() - began >= std::chrono::microseconds(2000));
+    CHECK_EQ(g_test_sleep_calls.load(), mark + 20);
+    // back to 0: never a wait again
+    ds.hle->SetStatusYield(0);
+    for (int i = 0; i < 20; ++i) {
+        CHECK_EQ(ds.Call(uds, req::GetConnectionStatus()).result(), 0u);
+    }
+    CHECK_EQ(g_test_sleep_calls.load(), mark + 20);
+    CHECK_EQ(ds.Call(uds, req::Shutdown()).result(), 0u);
+    ds.Close(uds);
+}
+
 int main() {
     LogOn log_on; // (the polling guard test reads the lines of the log)
     SetLogSink([](const char* line) {
@@ -678,6 +743,8 @@ int main() {
     TestFailingPollIsThrottled();
     dog.Step("the polling guard");
     TestEveryCallGuard();
+    dog.Step("the status yield of a row (issue 14)");
+    TestStatusYield();
     dog.Step("");
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;

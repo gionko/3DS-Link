@@ -20,19 +20,20 @@ area() {
     dlp)   echo dlp_lobby_test dlp_ipc_test dlp_ipc_test_joins dlp_lobby_sim_test dlp_adv_lobby_test dlp_adv_ipc_test dlp_net_test dlp_net_adv_test dlp_net_churn_test \
                 dlp_net_extra_test dlp_real_engine_test dlp_hub_test dlp_hub_test_tsan plugin_dlp_test dlp_real_wire_test dlp_title_block_test \
                 dlp_real_net_test dlp_real_client_test dlp_real_client_test_default dlp_real_hub_test dlp_cap_guard_test dlp_eight_test dlp_eight_hub_test dlp_real_mk7_test \
-                dlp_real_island_test dlp_real_lobby_games_test make_dlp_real_lobby_games_goldens dlp_chain_report dlp_stack_check dlp_net_stack_check dlp_text_test dlp_prepare_test dlp_children_test dlp_clnt_test dlp_child_wait_test dlp_content_notice_test dlp_guest_test dlp_guest_store_test dlp_guest_run_test dlp_guest_ids_test dlp_join_test ;;
+                dlp_real_island_test dlp_real_lobby_games_test make_dlp_real_lobby_games_goldens dlp_chain_report dlp_stack_check dlp_net_stack_check dlp_text_test dlp_prepare_test dlp_children_test child_home_test dlp_clnt_test dlp_child_wait_test dlp_content_notice_test dlp_guest_test dlp_guest_store_test dlp_guest_run_test dlp_guest_ids_test dlp_join_test ;;
     app)   echo settings_test whole_file_test whole_file_states_test config_file_test games_test paths_test plugin_install_test eta_test dlp_text_test dlp_prepare_test guide_test about_test update_test \
-                public_lobbies_test heap_plan_test zombie_plan_test room_choices_test logrot_test log_module_test ncch_icon_test builtin_keys_test dlp_children_test dlp_guest_test dlp_guest_store_test dlp_guest_run_test dlp_guest_ids_test dlp_join_test ;;
+                public_lobbies_test heap_plan_test zombie_plan_test room_choices_test logrot_test log_module_test ts_old_rules wp_slow_check ncch_icon_test builtin_keys_test dlp_children_test dlp_guest_test dlp_guest_store_test dlp_guest_run_test dlp_guest_ids_test dlp_join_test ;;
     chat)  echo chat_core_test chat_core_test_tsan chat_draw_test osk_test chat_host_test chat_host_test_tsan ;;
     hook)  echo hook_swap_test hook_swap_test_tsan gate_plan_test kernel_books_test traced_sessions_test traced_sessions_test_tsan swap_gate_test \
                 swap_gate_test_tsan gsp_wrapper_test text_search_guard_test plugin_compare_test exit_guard_test plg_guard_test zombie_probe_test \
                 hid_mirror_test game_card_calls_test screen_text_test sleep_crumbs_test ;;
     room)  echo room_integration lobby_probe_test room_routing_probe chat_room_probe dlp_room_probe dlp_real_room_probe room_probe room_observe room_ack_probe ;;
+    cycles) echo start_stop_test ;;
     all)   all_tests ;;
     *)     echo "$1" ;;
   esac
 }
-AREAS="net enet lists dlp app chat hook room all"
+AREAS="net enet lists dlp app chat hook room cycles all"
 
 # every binary run.sh builds, and the run lines that are not a binary of $OUT (a python or bash check: named after its script)
 all_tests() {

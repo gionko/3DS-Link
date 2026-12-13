@@ -1,6 +1,6 @@
 # tools_ctr
 
-The build chain needs two tools of [Project_CTR](https://github.com/3DSGuy/Project_CTR), as **Linux binaries** run inside Docker:
+The build chain needs two tools of [Project_CTR](https://github.com/3DSGuy/Project_CTR), as **Linux x86_64 binaries**: the scripts run them inside Docker (on Windows that is the only way); on Linux x86_64 they also run directly:
 
 * `makerom` v0.19.0 — makes the CIA of the app (and the reference CIAs the tests compare with).
 * `ctrtool` — checks a CIA from outside.

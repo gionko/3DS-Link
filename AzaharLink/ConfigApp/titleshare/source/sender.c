@@ -16,6 +16,7 @@
 #include "runcache.h"
 #include "sched.h"
 #include "power.h"
+#include "radio.h"
 #include "seed.h"
 
 static int gPaceMode = 7; // predefinito: libero (senza passo). Con un ricevente adattivo e libero rendono uguale (2,0 MiB/s), con piu' riceventi l'adattivo scende per la perdita di UN ricevente (prova a 4 DS del 12.10: fino a 450 blocchi/s) mentre la perdita non dipende dal passo; si cambia con Y a stanza vuota
@@ -490,6 +491,18 @@ static void drain(udsBindContext* bind, uint8_t* rx, ts_sched* sc, const ts_mani
                 sched_set_window(sc, token, (uint32_t) flags * TS_WIN_UNIT); // la finestra del ricevente (blocchi): oltre inst + finestra non gli si invia
             }
 
+            if(rc >= 0) {
+                // S1: la classe che il ricevente dichiara in coda al READY (0 se non c'e': una New, o un 3DS Link vecchio). Una riga alla prima volta che una console si dichiara lenta
+                // e quando smette: dice al registro se la precedenza e' accesa e per chi.
+                int sl = sched_find(sc, token);
+                int wasSlow = sl >= 0 && sc->cl[sl].slow;
+                sched_set_class(sc, token, ts_unpack_ready_class(rx, actual));
+                int isSlow = sl >= 0 && sc->cl[sl].slow;
+                if(isSlow != wasSlow) {
+                    ts_log("ricevente %04x: %s", token, isSlow ? "console lenta (Old 3DS): precedenza accesa, le si manda per prime i blocchi che le servono" : "non e' piu' dichiarata lenta: la precedenza per lei si spegne");
+                }
+            }
+
             if(oldTok != 0) {
                 ts_log("ricevente %04x: stessa console del %04x, che e' stata riavviata: la voce vecchia si toglie subito", token, oldTok);
             }
@@ -820,7 +833,7 @@ static void progress_fill(const ts_sched* sc, const ts_manifest* m, uint32_t now
             st->cstate[k] = 3;
         } else if(sched_remain_blocks(sc, cl) == 0) {
             st->cstate[k] = 1;
-        } else if(curTitle >= 0 && curTitle < TS_MAX_TITLES && !(ts_bit(cl->want, curTitle) && cl->remain[curTitle] > 0 && !(cl->flags[curTitle] & (TS_SF_DONE | TS_SF_ERROR)))) {
+        } else if(curTitle >= 0 && curTitle < TS_MAX_TITLES && !(ts_bit(cl->want, curTitle) && cl->remain[curTitle] > 0 && !(cl->flags[curTitle] & (TS_SF_DONE | TS_SF_ERROR))) && !sched_slow_covered(sc, i, now)) {
             st->cstate[k] = 5; // it still needs blocks, but not of the title that is being sent: it waits for its turn
         } else {
             st->cstate[k] = 0;
@@ -852,6 +865,42 @@ static void log_mult(const uint32_t n[4], uint32_t sum, uint32_t* lastN, uint32_
     *lastSum = sum;
 }
 
+// La stanza del mittente: si fa all'inizio e si rifa' quando il sistema si e' preso il wireless (titleshare_host/radio.h). Un tentativo fallito
+// restituisce il posto del bind.
+static Result make_room(udsBindContext* bind, const ts_appdata* ad) {
+    udsNetworkStruct ns;
+    udsGenerateDefaultNetworkStruct(&ns, TS_WLANCOMM_ID, 0, TS_NET_NODES);
+    const Result r = udsCreateNetwork(&ns, TS_PASSPHRASE, sizeof(TS_PASSPHRASE), bind, TS_DATA_CHANNEL, TS_HOST_RECV_BUF);
+    if(R_FAILED(r)) {
+        radio_free_bind(bind);
+        return r;
+    }
+
+    udsSetApplicationData(ad, sizeof(*ad));
+    return r;
+}
+
+typedef struct {
+    udsBindContext* bind;
+    const ts_appdata* ad;
+    volatile int channel;
+} remake_t;
+
+// Un tentativo di rifare la stanza (il `build` del recupero comune).
+static int remake_try(void* arg) {
+    remake_t* k = (remake_t*) arg;
+    const Result r = make_room(k->bind, k->ad);
+    if(R_FAILED(r)) {
+        ts_log("rete non rifatta: udsCreateNetwork 0x%08x", (unsigned int) r);
+        radio_failed("mittente", r);
+        return 0;
+    }
+
+    u8 chan = 0;
+    k->channel = R_SUCCEEDED(udsGetChannel(&chan)) ? chan : 0;
+    return 1;
+}
+
 int sender_run(ts_ctx* c, ts_manifest* m, int (*ui)(void* arg, const ts_sender_stats* st), void* uiArg) {
     int wdMain = -1;
     ts_sender_stats st;
@@ -864,10 +913,25 @@ int sender_run(ts_ctx* c, ts_manifest* m, int (*ui)(void* arg, const ts_sender_s
     st.etaSec = -1;
     st.curTitle = -1;
 
-    udsNetworkStruct ns;
+    ts_appdata ad;
+    memset(&ad, 0, sizeof(ad));
+    ad.magic = TS_APPDATA_MAGIC;
+    ad.titles = (uint8_t) m->count;
+    for(int i = 0; i < m->count; i++) {
+        ad.totalBytes += m->t[i].size;
+    }
+
+    snprintf(ad.firstCode, sizeof(ad.firstCode), "%.15s", m->t[0].name);
+    snprintf(ad.firstName, sizeof(ad.firstName), "%s", m->t[0].name);
+
     udsBindContext bind;
-    udsGenerateDefaultNetworkStruct(&ns, TS_WLANCOMM_ID, 0, TS_NET_NODES);
-    Result r = udsCreateNetwork(&ns, TS_PASSPHRASE, sizeof(TS_PASSPHRASE), &bind, TS_DATA_CHANNEL, TS_HOST_RECV_BUF);
+    memset(&bind, 0, sizeof(bind));
+    // la stanza che il sistema si e' presa (l'interruttore del wireless): si guarda ogni 100 ms, e persa si rifa' in un thread a parte
+    remake_t remake = {&bind, &ad, 0};
+    radio_link roomLink = {.who = "mittente", .bind = &bind, .host = 1, .retry_ms = RL_RETRY_MS, .build = remake_try, .arg = &remake};
+    uint32_t netBadSince = 0, netDownAt = 0, netDownLog = 0;
+    int netDown = 0, netRemade = 0;
+    Result r = make_room(&bind, &ad);
     if(R_FAILED(r)) {
         st.phase = 3;
         snprintf(st.msg, sizeof(st.msg), "rete non creata (0x%08" PRIx32 ")", (uint32_t) r);
@@ -890,18 +954,6 @@ int sender_run(ts_ctx* c, ts_manifest* m, int (*ui)(void* arg, const ts_sender_s
                (double) m->t[i].size / 1048576.0, (unsigned int) m->t[i].firstBlock, (unsigned int) m->t[i].blocks, m->t[i].hasSeed ? " seed" : "");
     }
     wdMain = ts_wd_add("invio");
-
-    ts_appdata ad;
-    memset(&ad, 0, sizeof(ad));
-    ad.magic = TS_APPDATA_MAGIC;
-    ad.titles = (uint8_t) m->count;
-    for(int i = 0; i < m->count; i++) {
-        ad.totalBytes += m->t[i].size;
-    }
-
-    snprintf(ad.firstCode, sizeof(ad.firstCode), "%.15s", m->t[0].name);
-    snprintf(ad.firstName, sizeof(ad.firstName), "%s", m->t[0].name);
-    udsSetApplicationData(&ad, sizeof(ad));
 
     ts_sched* sc = sched_create(m);
     if(sc == NULL) {
@@ -1032,6 +1084,60 @@ int sender_run(ts_ctx* c, ts_manifest* m, int (*ui)(void* arg, const ts_sender_s
             }
         }
 
+        // ---- la stanza e' persa: niente si manda e niente si legge finche' non e' rifatta; lo schermo e B restano
+        if(netDown) {
+            if(radio_link_poll(&roomLink)) {
+                netDown = 0;
+                netBadSince = 0;
+                netRemade++;
+                ts_log("rete rifatta dopo %u ms (%d volte), canale %d", (unsigned int) (now - netDownAt), netRemade, (int) remake.channel);
+                for(int i = 0; i < TS_S_MAX; i++) {
+                    if(sc->cl[i].used) {
+                        sc->cl[i].lastHeard = now; // un'attesa nuova per ognuno: mentre la stanza non c'era non potevano rispondere
+                    }
+                }
+
+                prevNodes = 0;
+                lastManifest = lastState = lastRoster = lastDrain = 0;
+                joinBoostUntil = now + 1000;
+                sendErrors = 0;
+                nextTx = svcGetSystemTick();
+                st.channel = remake.channel;
+                st.netDown = 0;
+                st.netDownS = 0;
+                st.msg[0] = 0;
+            } else {
+                const unsigned int downSecs = (unsigned int) ((now - netDownAt) / 1000);
+                st.phase = 0; // (B chiude la stanza in questa fase)
+                st.netDown = radio_down() ? 2 : 1;
+                st.netDownS = downSecs;
+                st.connected = 0;
+                st.mibps = 0;
+                if(st.netDown == 2) {
+                    snprintf(st.msg, sizeof(st.msg), "wireless fermo (%u s): e' acceso? B = chiudi", downSecs);
+                } else {
+                    snprintf(st.msg, sizeof(st.msg), "rete persa (%u s): rifaccio la stanza", downSecs);
+                }
+
+                if(now - netDownLog >= 10000) {
+                    netDownLog = now;
+                    ts_log("la stanza manca da %u s (%s)", downSecs, st.msg);
+                }
+
+                if(now - lastUi >= 250) {
+                    lastUi = now;
+                    if(ui(uiArg, &st) == TS_UI_CANCEL) {
+                        snprintf(st.msg, sizeof(st.msg), "sala chiusa");
+                        result = 0;
+                        break;
+                    }
+                }
+
+                svcSleepThread(20ULL * 1000000ULL);
+                continue;
+            }
+        }
+
         // la coda UDS si legge solo se l'evento dice che c'e' qualcosa (o ogni 5 ms): una richiesta IPC a nwm per ogni frame costa piu' del frame
         uint64_t tkD = svcGetSystemTick();
         if(svcWaitSynchronization(bind.event, 0) == 0 || now - lastDrain >= 5) {
@@ -1048,7 +1154,23 @@ int sender_run(ts_ctx* c, ts_manifest* m, int (*ui)(void* arg, const ts_sender_s
         if(now - lastNodeCheck >= 100) {
             lastNodeCheck = now;
             udsConnectionStatus ncs;
-            if(R_SUCCEEDED(udsGetConnectionStatus(&ncs))) {
+            memset(&ncs, 0, sizeof(ncs));
+            const Result nr = udsGetConnectionStatus(&ncs);
+            if(rl_host_up((int32_t) nr, ncs.status, ncs.node_bitmask)) {
+                netBadSince = 0;
+            } else if(netBadSince == 0) {
+                netBadSince = now;
+                ts_log("la rete non c'e' piu' (stato 0x%x, nodi %d, bitmask 0x%x, rc 0x%08x)", (unsigned int) ncs.status, (int) ncs.total_nodes, (unsigned int) ncs.node_bitmask, (unsigned int) nr);
+            } else if(now - netBadSince >= RL_HOST_GRACE_MS) {
+                netDown = 1;
+                netDownAt = netBadSince;
+                netDownLog = now;
+                radio_link_drop(&roomLink);
+                radio_link_start(&roomLink);
+                continue;
+            }
+
+            if(R_SUCCEEDED(nr)) {
                 int nodes = ncs.total_nodes > 0 ? (int) ncs.total_nodes - 1 : 0;
                 if(nodes > prevNodes) {
                     joinBoostUntil = now + 1000;
@@ -1262,9 +1384,9 @@ int sender_run(ts_ctx* c, ts_manifest* m, int (*ui)(void* arg, const ts_sender_s
                 sumFr += sc->fr[t];
             }
 
-            ts_log("stato: titolo %d gen %u serviti %d | marcia massima %llu blocchi | inviati/s %.0f occupato/s %.0f | scelte %u turno %u urgenti %u cambi %u (rimasugli %u isteresi %u) a vuoto %u | anello %llu cache %llu SD %llu | errori invio %u | nodi %d stato 0x%x | lettore max %u ms | passo %.0f/s (%s)",
+            ts_log("stato: titolo %d gen %u serviti %d | marcia massima %llu blocchi | inviati/s %.0f occupato/s %.0f | scelte %u turno %u urgenti %u cambi %u (rimasugli %u isteresi %u) a vuoto %u precedenza %u | anello %llu cache %llu SD %llu | errori invio %u | nodi %d stato 0x%x | lettore max %u ms | passo %.0f/s (%s)",
                    sc->cur, (unsigned int) sc->gen, serving, (unsigned long long) sumFr, (double) (sentFrames - lastSent) / dts, (double) (busyCount - lastBusy) / dts, (unsigned int) ss.picks,
-                   (unsigned int) ss.turnPicks, (unsigned int) ss.urgentPicks, (unsigned int) ss.switches, (unsigned int) ss.tinySwitches, (unsigned int) ss.dwellSwitches, (unsigned int) ss.idle,
+                   (unsigned int) ss.turnPicks, (unsigned int) ss.urgentPicks, (unsigned int) ss.switches, (unsigned int) ss.tinySwitches, (unsigned int) ss.dwellSwitches, (unsigned int) ss.idle, (unsigned int) ss.slowPicks,
                    (unsigned long long) F.nRing, (unsigned long long) F.nCache, (unsigned long long) F.nSd, (unsigned int) sendErrors, okc ? (int) lcs.total_nodes : -1, okc ? (unsigned int) lcs.status : 0,
                    (unsigned int) rd.maxReadMs, pace.rate, pace_mode_name(pace.mode));
             {
@@ -1382,6 +1504,8 @@ int sender_run(ts_ctx* c, ts_manifest* m, int (*ui)(void* arg, const ts_sender_s
         }
     }
 
+    radio_link_cancel(&roomLink);
+    st.netDown = 0;
     st.phase = result == 0 ? 2 : 3;
 
     {
@@ -1393,9 +1517,9 @@ int sender_run(ts_ctx* c, ts_manifest* m, int (*ui)(void* arg, const ts_sender_s
             sumFr += sc->fr[t];
         }
 
-        ts_log("riepilogo invio: durata %.1f s, frame inviati %llu (%.2f MiB/s medi), marcia massima %llu blocchi, ripetizioni %llu, scelte %u (turno %u, urgenti %u), cambi di titolo %u, anello %llu cache %llu SD %llu, spostamenti del lettore %u",
+        ts_log("riepilogo invio: durata %.1f s, frame inviati %llu (%.2f MiB/s medi), marcia massima %llu blocchi, ripetizioni %llu, scelte %u (turno %u, urgenti %u, precedenza %u), cambi di titolo %u, anello %llu cache %llu SD %llu, spostamenti del lettore %u",
                secs, (unsigned long long) sentFrames, secs > 0 ? (double) sentFrames * TS_BLOCK / 1048576.0 / secs : 0.0, (unsigned long long) sumFr,
-               (unsigned long long) (sentFrames > sumFr ? sentFrames - sumFr : 0), (unsigned int) ss.picks, (unsigned int) ss.turnPicks, (unsigned int) ss.urgentPicks, (unsigned int) ss.switches,
+               (unsigned long long) (sentFrames > sumFr ? sentFrames - sumFr : 0), (unsigned int) ss.picks, (unsigned int) ss.turnPicks, (unsigned int) ss.urgentPicks, (unsigned int) ss.slowPicks, (unsigned int) ss.switches,
                (unsigned long long) F.nRing, (unsigned long long) F.nCache, (unsigned long long) F.nSd, (unsigned int) F.nSeeks);
         ts_log("cache ripetizioni: %u corse, hit %llu, corse lette %llu (%llu blocchi), letture fallite %llu, aperture fallite %llu, in pausa %llu (nessuna lettura per 2 s dopo un errore)",
                (unsigned int) F.rc.nSlots, (unsigned long long) F.rc.hits, (unsigned long long) F.rc.fills, (unsigned long long) F.rc.blocksRead, (unsigned long long) F.rc.failed,
@@ -1412,6 +1536,7 @@ int sender_run(ts_ctx* c, ts_manifest* m, int (*ui)(void* arg, const ts_sender_s
     }
 
 cleanup:
+    radio_link_cancel(&roomLink);
     if(th != NULL) {
         rd.stop = 1;
         threadJoin(th, U64_MAX);
@@ -1439,7 +1564,7 @@ cleanup:
         ts_wd_beat(wdEnd, 2);
         ts_log("chiusura: rete distrutta, rilascio il collegamento...");
         ts_log_flush();
-        udsUnbind(&bind);
+        radio_free_bind(&bind); // (niente da fare se la stanza era persa e non rifatta)
         ts_wd_beat(wdEnd, 3);
         ts_log("chiusura: rete rilasciata, torno al menu");
         ts_log_flush();

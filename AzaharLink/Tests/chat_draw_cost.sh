@@ -11,6 +11,10 @@
 #   bash Tests/chat_draw_cost.sh        (Git Bash, from anywhere; Docker running; Python 3 with the unicorn package; run by Tests/stack_usage.sh)
 set -e
 cd "$(dirname "$0")/.."
+# (Docker on Linux writes the mounted folder as the container's user, root unless told: the copy could not be removed at the end, and
+#  the EXIT trap, under set -e, would turn a pass into a failure. Docker Desktop under Git Bash has no such owner: nothing added there.)
+DOCKER_USER=""
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) ;; *) DOCKER_USER="--user $(id -u):$(id -g)" ;; esac
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/Includes" "$WORK/Tests"
@@ -18,7 +22,7 @@ cp -r Includes/azl "$WORK/Includes/"
 cp Tests/chat_draw_cost_probe.cpp "$WORK/Tests/"
 # (the Makefile's ARCH and CFLAGS/CXXFLAGS, then a bare program: no C library, no start-up files)
 FLAGS="-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft -Os -mword-relocations -fomit-frame-pointer -ffunction-sections -fno-strict-aliasing -D__3DS__ -DAZL_USE_CTRPF -Wall -Wno-psabi -fno-rtti -fno-exceptions -std=gnu++17 -IIncludes"
-(cd "$WORK" && MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W 2>/dev/null || pwd):/src" -w /src pablomk7/libctrpf:0.8.0 \
+(cd "$WORK" && MSYS_NO_PATHCONV=1 docker run --rm $DOCKER_USER -v "$(pwd -W 2>/dev/null || pwd):/src" -w /src pablomk7/libctrpf:0.8.0 \
     bash -c "set -e; for v in probe:-UAZL_GFX_NO_BURST probe_ref:-DAZL_GFX_NO_BURST; do \$DEVKITARM/bin/arm-none-eabi-g++ $FLAGS \${v#*:} -fno-threadsafe-statics -nostdlib -nostartfiles -static -Wl,-e,_start -Wl,-Ttext-segment=0x10000 -Wl,--gc-sections -Wl,-u,azl_cost_setup -Wl,-u,azl_cost_draw -Wl,-u,azl_copy_setup -Wl,-u,azl_copy_run -Wl,-u,azl_copy_check -Wl,-u,azl_osk_setup -Wl,-u,azl_osk_draw -Wl,-u,azl_osk_check Tests/chat_draw_cost_probe.cpp -lgcc -o \${v%%:*}.elf; done") \
     || { echo "chat draw cost FAILED: the probe does not build"; exit 1; }
 PY=""

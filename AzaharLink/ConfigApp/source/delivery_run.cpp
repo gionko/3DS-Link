@@ -152,7 +152,11 @@ public:
 
     void DrawTop() override {
         DrawTitleBarStatus(gfx::kTopW, "Send Titles", s_.channel);
-        const char* state = s_.phase == DL_S_OPEN ? "room open" : s_.phase == DL_S_SENDING ? "sending" : s_.phase == DL_S_CLOSED ? "room closed" : "error";
+        const char* state = s_.net_down                  ? "room down"
+                            : s_.phase == DL_S_OPEN      ? "room open"
+                            : s_.phase == DL_S_SENDING   ? "sending"
+                            : s_.phase == DL_S_CLOSED    ? "room closed"
+                                                         : "error";
 
         // What is offered, a game with its update and DLC on one line. Only three lines fit: the three that show are always the ones around the title
         // that is being sent (the green dot), so that it is never out of sight.
@@ -255,7 +259,16 @@ public:
         const float y3 = y2 + 43.0f;
         const float h3 = 234.0f - y3;
         DrawCard(10, y3, 380, h3);
-        if (s_.n_clients > 0 && sel_ < s_.n_clients) {
+        if (s_.net_down) {
+            // the system took the wireless away (the switch): the room is made again by itself, B closes it
+            gfx::FillRect(10, y3, 3, h3, col::kOff);
+            gfx::DrawText(22, y3 + 13, 0.5f, col::kOff,
+                          Fmt("%s (%u s)", s_.net_down == 2 ? "The wireless stopped" : "The room was lost", s_.net_down_s));
+            gfx::DrawWrapped(22, y3 + 24, 358, 0.4f, col::kText,
+                             s_.net_down == 2 ? "Is the wireless switched on? Switch it on: the room comes back by itself and the receivers go on from where they were."
+                                              : "Making the room again: the receivers go on from where they were.",
+                             3);
+        } else if (s_.n_clients > 0 && sel_ < s_.n_clients) {
             const auto& c = s_.client[sel_];
             gfx::FillRect(10, y3, 3, h3, ReceiverStateColor(c.state));
             gfx::FillCircle(24, y3 + 11, 4.0f, ReceiverStateColor(c.state));
@@ -805,6 +818,8 @@ protected:
                                 : s.refused[i] == DL_RECV_GUEST ? "\nIt is a Download Play guest this console prepared: it is never installed over."
                                 : s.refused[i] == DL_RECV_GUEST_OTHER
                                     ? "\nIt is a Download Play guest: each console prepares its own in Download Play > Enable games." // (DPAPP-2j)
+                                : s.refused[i] == DL_RECV_NOT_TITLE
+                                    ? "\nThis entry of the sender's list is broken (a title with no size, or one already listed above): it is skipped."
                                                                 : "\nIt is not a game, a demo, an update or a DLC of the SD card (a system title, a Download Play guest): "
                                                                   "Titles Delivery never installs it.";
                 } else if (s.exists[i]) {

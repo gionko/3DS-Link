@@ -134,6 +134,10 @@ protected:
     const char* StartLabel() const override {
         return summary_ ? "Continue" : "Save & exit";
     }
+    // (1.1.5) The summary of the first start never asks "Plugin update in progress": Continue goes on and the pass over the games goes on with it (no CancelRefreshes on this way)
+    bool AsksBeforeLeavingDuringPluginPass() const override {
+        return !summary_;
+    }
     // On the boot9.bin row that is not fine, Y opens the guide (GodMode9's steps, a picture each) at once: it is not a button, so the footer's hint says it.
     const char* Hint() const override {
         return Boot9RowToFix() ? dlp::kGuideHint : "";

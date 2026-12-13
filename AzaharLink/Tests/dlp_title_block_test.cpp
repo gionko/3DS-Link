@@ -523,6 +523,7 @@ static void P_Package() {
         CHECK_EQ(p.required_size, f.cia.Size());
         CHECK_EQ(p.required_size - p.transfer_size, 0x3AC0u);
         CHECK_EQ(p.smdh_at, at[0] + f.cia.MetaAt() + 0x400);
+        CHECK_EQ(p.cia_at, at[0]);  // (2026-12-07: where the CIA starts, the first byte the console sends to an Azahar that asks for the child)
         CHECK_EQ(im.reads, 4u);  // the header, the root directory, the file's entry, the CIA's header
         CHECK(im.most <= 0x60);
         CHECK(!im.outside);
@@ -579,6 +580,7 @@ static void P_Package() {
         ChildPackage p = {};
         CHECK(Find(im, kIslandLow, &p) == PackageWhy::Ok);
         CHECK_EQ(p.smdh_at, at[0] + f.cia.MetaAt() + 0x400);
+        CHECK_EQ(p.cia_at, at[0]);  // (the IVFC's level 3 and the data's offset counted in)
         CHECK(at[0] > 0x1000);
         CHECK_EQ(im.reads, 6u);
         Image bad = im;
@@ -610,8 +612,10 @@ static void P_Package() {
             CHECK(Find(im, kIslandLow, &p) == PackageWhy::Ok);
             CHECK_EQ(p.required_size, mine.Size());
             CHECK_EQ(p.smdh_at, at.back() + mine.MetaAt() + 0x400);
+            CHECK_EQ(p.cia_at, at.back());
             CHECK(Find(im, kIslandLow | 1, &p) == PackageWhy::Ok);  // (the first file: the child 1)
             CHECK_EQ(p.required_size, files[0].cia.Size());
+            CHECK_EQ(p.cia_at, at[0]);
         } else {
             CHECK(Find(im, kIslandLow, &p) == PackageWhy::NoFile);  // (a ninth file is not looked at)
             CHECK_EQ(im.reads, 2u + dlp_real::kPackageFiles);
@@ -737,6 +741,8 @@ static void P_Package() {
                 ++ok;
                 CHECK(p.required_size >= p.transfer_size + 0x400 + dlp_real::kSmdhBytes);
                 CHECK(p.smdh_at >= p.transfer_size + 0x400u);
+                CHECK_EQ(p.cia_at + p.transfer_size + 0x400u, p.smdh_at);  // (what the app computes from smdh_at; the whole CIA in the file is NOT
+                                                                            //  checked here: the sender compares the file's size, PROGETTO 3.3)
                 CHECK(!im.outside);
             } else {
                 ++refused;

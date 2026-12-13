@@ -36,6 +36,10 @@
 #                                      CHAIN_SIM=skip leaves it out, KEEP_WORK=1 keeps the build copy)
 set -e
 cd "$(dirname "$0")/.."
+# (Docker on Linux writes the mounted folder as the container's user, root unless told: the copy could not be removed at the end, and
+#  the EXIT trap, under set -e, would turn a pass into a failure. Docker Desktop under Git Bash has no such owner: nothing added there.)
+DOCKER_USER=""
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) ;; *) DOCKER_USER="--user $(id -u):$(id -g)" ;; esac
 WORK=$(mktemp -d)
 if [ -z "$KEEP_WORK" ]; then trap 'rm -rf "$WORK"' EXIT; else echo "stack usage: build copy kept in $WORK"; fi
 # (only what the Makefile builds from: the project folder also holds gigabytes of console logs, captures and installers, and a copy of
@@ -44,7 +48,7 @@ tar -cf - Makefile 3gx.ld CTRPluginFramework.plgInfo Includes Sources third_part
 # (the Makefile's flags + -fstack-usage and the call graph of every unit, which Tests/dlp_chain_report.py joins; the build makes the ELF
 #  that the checks below read)
 sed -i 's/-fno-strict-aliasing/-fno-strict-aliasing -fstack-usage -fcallgraph-info=su/' "$WORK/Makefile"
-(cd "$WORK" && MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W 2>/dev/null || pwd):/src" -w /src \
+(cd "$WORK" && MSYS_NO_PATHCONV=1 docker run --rm $DOCKER_USER -v "$(pwd -W 2>/dev/null || pwd):/src" -w /src \
     pablomk7/libctrpf:0.8.0 make >"$WORK/build.log" 2>&1) || { tail -20 "$WORK/build.log"; exit 1; }
 
 FAILED=0
@@ -131,6 +135,8 @@ budget plugin "azl::ctr::Plugin::CheckPluginLoaderLink" 192
 budget plugin "azl::ctr::Plugin::SleepActs" 16
 budget uds_hle "azl::ctr::UdsHle::AccountCall" 40
 budget uds_hle "azl::ctr::UdsHle::ThrottleFailing" 40
+# 1.1.5 (issue 14): the wait of GetConnectionStatus of a title whose row has one (Culdcept), out of line beside Dispatch's frame (a load, a compare, a sleep)
+budget uds_hle "azl::ctr::UdsHle::YieldBeforeStatus" 16
 # What the front reaches in the engine and the room client when a session ends on the game's thread (no printf there any
 # more: the role line was a Log() + a DebugEvent(), a Deauthentication's capture line a DebugEvent())
 budget uds_engine "azl::UdsEngine::TraceRoleLocked" 40
@@ -323,7 +329,7 @@ elif [ ! -f "$WORK/AzaharLink.elf" ]; then
 else
   "$PY_ANY" Tests/callgraph_check.py --selftest || FAILED=1
   cp Tests/callgraph_dis.sh "$WORK/callgraph_dis.sh"
-  (cd "$WORK" && MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W 2>/dev/null || pwd):/src" -w /src \
+  (cd "$WORK" && MSYS_NO_PATHCONV=1 docker run --rm $DOCKER_USER -v "$(pwd -W 2>/dev/null || pwd):/src" -w /src \
       pablomk7/libctrpf:0.8.0 bash /src/callgraph_dis.sh /src/AzaharLink.elf /src/cg) || { echo "stack usage FAILED: could not disassemble the ELF"; FAILED=1; }
   if [ -f "$WORK/cg.dis" ]; then
     "$PY_ANY" Tests/callgraph_check.py "$WORK/cg" || FAILED=1
@@ -341,7 +347,7 @@ if [ ! -f "$WORK/cg.dis" ]; then
 else
   REPO_WIN="$(pwd -W 2>/dev/null || pwd)"
   WORK_WIN="$(cd "$WORK" && (pwd -W 2>/dev/null || pwd))"
-  MSYS_NO_PATHCONV=1 docker run --rm -v "$WORK_WIN:/src" -v "$REPO_WIN:/repo:ro" -w /src pablomk7/libctrpf:0.8.0 bash -c \
+  MSYS_NO_PATHCONV=1 docker run --rm $DOCKER_USER -v "$WORK_WIN:/src" -v "$REPO_WIN:/repo:ro" -w /src pablomk7/libctrpf:0.8.0 bash -c \
       'python3 /repo/Tests/dlp_chain_report.py --selftest && python3 /repo/Tests/dlp_chain_report.py /src/Build --src /src --repo /repo --path-map /src=/src --dis /src/cg.dis --gate' \
       || FAILED=1
 fi
@@ -368,7 +374,7 @@ if [ -z "$PY" ]; then
 else
   GATE_REPO_WIN="$(pwd -W 2>/dev/null || pwd)"
   GATE_WORK_WIN="$(cd "$WORK" && (pwd -W 2>/dev/null || pwd))"
-  if MSYS_NO_PATHCONV=1 docker run --rm -v "$GATE_REPO_WIN:/repo:ro" -v "$GATE_WORK_WIN:/work" -w /repo pablomk7/libctrpf:0.8.0 bash Tests/hook_sim/build_gate.sh /work/gate >"$WORK/gate_build.log" 2>&1; then
+  if MSYS_NO_PATHCONV=1 docker run --rm $DOCKER_USER -v "$GATE_REPO_WIN:/repo:ro" -v "$GATE_WORK_WIN:/work" -w /repo pablomk7/libctrpf:0.8.0 bash Tests/hook_sim/build_gate.sh /work/gate >"$WORK/gate_build.log" 2>&1; then
     "$PY" Tests/hook_sim/gate_sim.py "$WORK/gate" || FAILED=1
     "$PY" Tests/hook_sim/exit_tramp_sim.py "$WORK/gate" || FAILED=1 # (the exit guard's trampoline, assembled by the same build_gate.sh: REGISTRO phase Q)
   else

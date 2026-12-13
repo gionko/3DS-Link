@@ -166,6 +166,32 @@ static void TestProto() {
     bad.String("d");
     bad.U32(0x7FFFFFFF);
     CHECK(!room::DecodeRoomInformation(bad.data().data(), bad.data().size(), &info));
+    // A room lists at most 254 members (Azahar's MaxConcurrentConnections, room::kMaxRoomMembers): 254 whole members are taken, 255 are
+    // refused whole (2026-12-03: before, size / 34 let a 64 KB packet list about 1900, a few hundred KB on the plugin's heap per packet).
+    for (u32 members : {254u, 255u}) {
+        room::PacketWriter many;
+        many.U8(room::IdRoomInformation);
+        many.String("Many");
+        many.String("");
+        many.U32(254);
+        many.U16(24872);
+        many.String("Zelda");
+        many.String("host");
+        many.U32(members);
+        for (u32 i = 0; i < members; ++i) {
+            many.String("member");
+            many.MacAddress({0, 0x1F, 0x32, 0, static_cast<u8>(i >> 8), static_cast<u8>(i)});
+            many.String("game");
+            many.U64(i);
+            many.String("");
+            many.String("");
+            many.String("");
+        }
+        room::RoomInfo many_info;
+        const bool taken = room::DecodeRoomInformation(many.data().data(), many.data().size(), &many_info);
+        CHECK(taken == (members <= room::kMaxRoomMembers));
+        CHECK(!taken || many_info.members.size() == members);
+    }
 
     // The strings of the room's information are kept up to a limit each and skipped past it (2026-11-10: a member's client decides its
     // game's name, a host its room's; without a limit a packet of 64 KB was 64 KB of strings on the plugin's heap, measured a byte at a
@@ -384,6 +410,15 @@ static void TestFrames() {
     CHECK(ParseNodeMapPacket(nm, &ent) && ent.size() == 2 && ent[1].node_id == 3);
     nm[0] = 0xFF; // absurd count
     CHECK(!ParseNodeMapPacket(nm, &ent));
+    // a host lists at most kUdsMaxNodes nodes: 16 are taken, 17 are refused even when the packet holds them (2026-12-03)
+    for (u32 nodes : {16u, 17u}) {
+        std::vector<NodeMapEntry> many;
+        for (u32 i = 0; i < nodes; ++i) {
+            many.push_back({{2, 0, 0, 0, 0, static_cast<u8>(i + 1)}, static_cast<u16>(i + 1)});
+        }
+        const std::vector<u8> packet = GenerateNodeMapPacket(many);
+        CHECK(ParseNodeMapPacket(packet, &ent) == (nodes <= kUdsMaxNodes));
+    }
 
     // Beacon: structure matches what libctru's usd_parsebeacon expects
     NetworkInfo ni = MakeNetworkInfo(8, 10);
@@ -4411,6 +4446,9 @@ PrefilterOutcome RunPrefilter(Role role, bool use_prefilter, int count) {
     u8 buf[1700];
     while (DebugPop(&rec, buf, sizeof(buf))) {
     }
+    // (a loss of an earlier test - a producer that missed the lock, TestServiceStop's room thread - waits in the capture as a LOST
+    //  marker for the next admitted record: without the reset it lands in the first of the two runs and the runs differ by that line)
+    DebugReset();
     std::memset(&g_stats, 0, sizeof(g_stats));
     for (const auto& message : frames) {
         if (use_prefilter && engine->TryDiscardEncoded(message.data(), message.size())) {
@@ -4471,6 +4509,8 @@ static void TestPrefilterEquivalence() {
         full.stats.lock_hold_max = peek.stats.lock_hold_max = 0;
         full.stats.lock_hold_max_net = peek.stats.lock_hold_max_net = 0;
         full.stats.lock_hold_ticks = peek.stats.lock_hold_ticks = 0;
+        // (ForwardDedupe frees its slots after 250 ms of the real clock: its evictions depend on how long the run took, not on the prefilter)
+        full.stats.fwd_evictions = peek.stats.fwd_evictions = 0;
         std::printf("  %-16s %d of 6000 frames dropped before the decoder, %lu delivered\n", r.name, peek.discarded,
                     static_cast<unsigned long>(full.stats.data_delivered));
         if (std::memcmp(&full.stats, &peek.stats, sizeof(Stats)) != 0) {

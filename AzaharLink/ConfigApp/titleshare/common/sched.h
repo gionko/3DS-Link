@@ -27,6 +27,11 @@
 #define TS_FRESH_MS 1000        // urgenza e turno solo a chi ha mandato un riscontro da meno di cosi' (chi e' sparito non si insegue)
 #define TS_S_RETRY_MS 15        // dopo "niente da inviare" a un ricevente non si ricerca per questo tempo
 
+// S1, precedenza alla console lenta. Si attiva SOLO per i riceventi che dichiarano TS_CLASS_SLOW nel READY (sched_set_class): senza nessuno di loro lo
+// schedulatore sceglie gli stessi blocchi, nello stesso ordine, di prima.
+#define TS_SLOW_RUN 15           // scelte di precedenza di fila al massimo, poi tocca a un ricevente NON lento (se ha qualcosa da ricevere): gli resta almeno 1 blocco su 16
+#define TS_SLOW_LEAD(win) ((win) / 2) // la precedenza vale finche' al lento restano meno di cosi' blocchi pronti in ordine (first - inst)
+
 typedef struct {
     uint8_t used;
     uint16_t token;
@@ -57,10 +62,14 @@ typedef struct {
     uint32_t hint;                    // prossimo blocco locale da cui cercare (0xFFFFFFFF = dall'inizio degli intervalli)
     uint32_t sweepAt;                 // quando il suggerimento si azzera (per ritrovare i blocchi persi dietro la scansione)
     uint32_t retryAt;                 // fino a quando non si cerca di nuovo dopo un "niente da inviare"
+    uint8_t slow;                     // S1: nell'ultimo READY ha dichiarato la classe "lento"
+    uint32_t slowRetryAt;             // S1: come retryAt, per la ricerca di precedenza (separato: non deve fermare la ricerca normale)
+    uint32_t slowPicks;               // S1: scelte di precedenza fatte per lui (diagnostica)
 } ts_sclient;
 
 typedef struct {
     uint32_t picks, turnPicks, urgentPicks, idle, switches, tinySwitches, dwellSwitches;
+    uint32_t slowPicks;      // S1: scelte di precedenza (comprese in picks)
 } ts_sched_stats;
 
 typedef struct ts_sched {
@@ -82,6 +91,13 @@ typedef struct ts_sched {
     ts_sched_stats st;
     uint32_t* recentG;       // g + 1 (0 = vuoto)
     uint32_t* recentMs;
+    int slowNext;            // S1: da quale posto riparte il giro fra i lenti
+    int slowRun;             // S1: scelte di precedenza di fila
+    uint32_t slowLast;       // S1: g + 1 dell'ultima scelta se era di precedenza (0 = no): sched_unsend disfa esattamente quella
+    uint8_t slowLastT, slowLastWin, slowLastNeed, slowLastHint; // titolo, posto servito, maschere dei posti con needSent e con served/hint toccati
+    int slowLastNext, slowLastRun;
+    uint32_t normLast;       // S1: g + 1 dell'ultima scelta con le regole di sempre che ha azzerato il tetto (0 = nessuna): se non parte, il tetto torna com'era
+    int normRun;             // S1: slowRun prima di quella scelta
 } ts_sched;
 
 ts_sched* sched_create(const ts_manifest* m);
@@ -93,6 +109,10 @@ void sched_destroy(ts_sched* S);
 int sched_ready(ts_sched* S, uint16_t token, uint16_t ident, const uint8_t* bits, uint32_t freeMiB, uint32_t now, uint16_t* replaced);
 // Finestra del ricevente (blocchi), dichiarata nel READY.
 void sched_set_window(ts_sched* S, uint16_t token, uint32_t blocks);
+// S1: classe del ricevente (byte in coda al READY; 0 se il READY non lo porta). Si chiama a ogni READY accettato.
+void sched_set_class(ts_sched* S, uint16_t token, uint8_t cls);
+// S1: 1 se il ricevente nel posto `slot` e' servito ora dalla precedenza (per lo schermo del mittente: sta ricevendo anche se il titolo in corso e' un altro).
+int sched_slow_covered(const ts_sched* S, int slot, uint32_t now);
 // Riscontro. 1 se accettato (il ricevente deve essere registrato).
 int sched_ack(ts_sched* S, uint16_t token, uint32_t now, const ts_ack2* a);
 // Uscita pulita. 1 se lo conosceva.

@@ -14,6 +14,12 @@
 //        every packet is copied into a heap block of exactly its length, and every prefix of every golden is parsed)
 //   W10  the checksum with 1, 2 and 3 trailing bytes against a model written here; one bit changed changes it more often than not
 //        (NOT always: the step loses bits, see TestChecksumEdges); the step is (h >> s) | (h << s), not a rotation; +8..11 does not count
+//   W11  (2026-12-07, the child sent to an Azahar: T1 of analysis/dlp-invio-figlio-2026-12-04/PROGETTO.md) a fragment of the child (Data) against
+//        a model written here from Azahar's DLPSrvr_ContentDistributionFragment (dlp_base.h:237-249) and SendNextCIAFragment (dlp_srvr.cpp:898-929)
+//        with 1440, 224 and 1 bytes; nothing written past it; refused when empty, over 1440 or when its source is inside what it writes; never
+//        taken by a console's parser (a console receives no child); the number of fragments of a transfer_size (Azahar's GetNumFragmentsFromTitleSize)
+//        and the last one's size for the three games read on a console; the Finish with a label at +0x0D and next_ack; the FinishAck read
+//        with finished (+0x14) and seq_ack (BE32 +0x16), as Azahar's client writes it (dlp_clt_base.cpp:779-797)
 // Build (Tests/run.sh):
 //   gcc -O1 -g -fsanitize=address,undefined -c ConfigApp/dlph/dlph_wire.c -o dlph_wire.o
 //   g++ -std=c++17 -O1 -g -Wall -Wextra -IIncludes -fsanitize=address,undefined Tests/dlp_real_wire_test.cpp Sources/azl/dlp_real_wire.cpp dlph_wire.o
@@ -23,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <vector>
 
 #include "azl/dlp_real_wire.hpp"
 #include "../ConfigApp/dlph/dlph_wire.h"
@@ -622,6 +629,195 @@ static void TestChecksumEdges() {
     CHECK(Same(s, Dialog("A8").bytes, sizeof s));
 }
 
+// ---- W11 ----
+/// A fragment as Azahar's host builds it (PGen_SetPK + PGen_AddPacketData + SendNextCIAFragment), written from its structures, not from
+/// the library: the header (type 4, 0x02, the size BE, must_be_2 LE, index 1, default_resp_id 00 00 00), +0x10 unk2 = 1, the padding
+/// 8A 4A E3, content_block BE32, frag_index BE16, frag_size BE16, the bytes; the checksum by ModelChecksum.
+static std::vector<u8> ModelFragment(const u8 seed[4], u32 block, u16 frag, const u8* src, u16 n) {
+    std::vector<u8> p(0x1C + n, 0);
+    p[0] = 4;
+    p[1] = 0x02;
+    p[4] = static_cast<u8>((0x1C + n) >> 8);
+    p[5] = static_cast<u8>(0x1C + n);
+    p[6] = 0x02;
+    p[12] = 1;
+    p[0x10] = 0x01;
+    p[0x11] = 0x8A;
+    p[0x12] = 0x4A;
+    p[0x13] = 0xE3;
+    p[0x14] = static_cast<u8>(block >> 24);
+    p[0x15] = static_cast<u8>(block >> 16);
+    p[0x16] = static_cast<u8>(block >> 8);
+    p[0x17] = static_cast<u8>(block);
+    p[0x18] = static_cast<u8>(frag >> 8);
+    p[0x19] = static_cast<u8>(frag);
+    p[0x1A] = static_cast<u8>(n >> 8);
+    p[0x1B] = static_cast<u8>(n);
+    std::memcpy(p.data() + 0x1C, src, n);
+    const u32 c = ModelChecksum(seed, p.data(), p.size());
+    p[8] = static_cast<u8>(c >> 24);
+    p[9] = static_cast<u8>(c >> 16);
+    p[10] = static_cast<u8>(c >> 8);
+    p[11] = static_cast<u8>(c);
+    return p;
+}
+
+/// Azahar's client's answer to a Finish (DLPClt_FinishContentUploadAck, 0x1C bytes, packed by 2): index 0, the request's +0x0D..0F
+/// copied, initialized, finished_cur_block, needs_content, seq_ack BE32, unk4 zero.
+static std::vector<u8> ModelFinishAck(u8 label, const u8 rid[2], u8 finished, u8 needs, u32 seq_ack) {
+    std::vector<u8> a(0x1C, 0);
+    a[0] = 5;
+    a[1] = 0x02;
+    a[5] = 0x1C;
+    a[6] = 0x02;
+    a[13] = label;
+    a[14] = rid[0];
+    a[15] = rid[1];
+    a[0x10] = 1;
+    a[0x14] = finished;
+    a[0x15] = needs;
+    StoreBE32(a.data() + 0x16, seq_ack);
+    Seal(kTxSeed, a.data(), a.size());
+    return a;
+}
+
+static void TestContent() {
+    static_assert(kFragmentBytes == 1440 && kBlockFragments == 182 && kDataHeaderBytes == 0x1C, "Azahar's content_fragment_size, dlp_content_block_length, the fragment's header");
+    static_assert(kDataHeaderBytes + kFragmentBytes == kBufferBytes, "the biggest fragment fills a buffer of this codec");
+    u8 src[kFragmentBytes];
+    for (std::size_t i = 0; i < sizeof src; ++i) src[i] = static_cast<u8>(i * 7 + 3);
+    // the fragment, against Azahar's structures, three sizes, two seeds, the edges of the block and of the index
+    for (u16 n : {static_cast<u16>(1440), static_cast<u16>(224), static_cast<u16>(1)}) {
+        for (u32 block : {0u, 123u, 0x01020304u}) {
+            for (u16 frag : {static_cast<u16>(0), static_cast<u16>(181)}) {
+                for (const u8* seed : {kTxSeed, kDlpRealLuigiSeed}) {
+                    u8 buf[kBufferBytes + 16];
+                    std::memset(buf, 0xC3, sizeof buf);
+                    const std::size_t len = Data(buf, seed, block, frag, src, n);
+                    CHECK_EQ(len, kDataHeaderBytes + n);
+                    const std::vector<u8> want = ModelFragment(seed, block, frag, src, n);
+                    CHECK_EQ(want.size(), len);
+                    CHECK(len == want.size() && Same(buf, want.data(), len));
+                    CHECK_EQ(LoadBE32(buf + 8), Checksum(seed, buf, len));
+                    CHECK(buf[len] == 0xC3 && buf[sizeof buf - 1] == 0xC3);  // nothing past it
+                    CHECK_EQ(LoadBE16(buf + 4), len);
+                    CHECK_EQ(LoadBE32(buf + 0x14), block);
+                    CHECK_EQ(LoadBE16(buf + 0x18), frag);
+                    CHECK_EQ(LoadBE16(buf + 0x1A), n);
+                    // the library writes the same bytes
+                    u8 lib[DLPH_MAX_FRAME];
+                    CHECK_EQ(dlph_pk_data(lib, seed, block, frag, src, n), len);
+                    CHECK(Same(lib, buf, len));
+                    // a console never takes it: no parser of this codec reads a fragment of the child (the rule: a console never receives a game)
+                    auto b = Exact(buf, len);
+                    const Packet h = ParseFromHost(b.get(), len), c = ParseFromClient(b.get(), len), a = ParseAnnounce(b.get(), len);
+                    CHECK(h.kind == Kind::None && h.why == Why::Type);
+                    CHECK(c.kind == Kind::None && c.why == Why::Type);
+                    CHECK(a.kind == Kind::None && a.why == Why::Type);
+                }
+            }
+        }
+    }
+    // refused: empty, over 1440, no source, a source inside what it writes (the library zeroes the packet before it copies); nothing written
+    {
+        u8 arena[2 * kBufferBytes];
+        std::memset(arena, 0x5A, sizeof arena);
+        CHECK_EQ(Data(arena, kTxSeed, 0, 0, src, 0), 0u);
+        CHECK_EQ(Data(arena, kTxSeed, 0, 0, src, 1441), 0u);
+        CHECK_EQ(Data(arena, kTxSeed, 0, 0, src, 0xFFFF), 0u);
+        CHECK_EQ(Data(arena, kTxSeed, 0, 0, nullptr, 10), 0u);
+        CHECK_EQ(Data(arena, kTxSeed, 0, 0, arena + 0x1C, 100), 0u);             // the source where the bytes go
+        CHECK_EQ(Data(arena, kTxSeed, 0, 0, arena, 100), 0u);                    // the source where the header goes
+        CHECK_EQ(Data(arena, kTxSeed, 0, 0, arena + 0x1C + 99, 100), 0u);        // its last byte inside
+        CHECK_EQ(Data(arena + 200, kTxSeed, 0, 0, arena + 101, 100), 0u);        // its last byte on the packet's first
+        bool untouched = true;
+        for (u8 x : arena) untouched = untouched && x == 0x5A;
+        CHECK(untouched);
+        // a source right after what it writes, or right before it, is no overlap
+        std::memcpy(arena + 0x1C + 100, src, 100);
+        CHECK_EQ(Data(arena, kTxSeed, 7, 9, arena + 0x1C + 100, 100), 0x1Cu + 100);
+        CHECK(Same(arena + 0x1C, src, 100));
+        std::memcpy(arena, src, 100);
+        CHECK_EQ(Data(arena + 100, kTxSeed, 7, 9, arena, 100), 0x1Cu + 100);
+        CHECK(Same(arena + 100 + 0x1C, src, 100));
+    }
+    // the number of fragments of a transfer_size (Azahar: AlignUp(size, 1440) / 1440) and the size of the last one
+    CHECK_EQ(FragmentsFor(0), 0u);
+    CHECK_EQ(FragmentsFor(1), 1u);
+    CHECK_EQ(FragmentsFor(1439), 1u);
+    CHECK_EQ(FragmentsFor(1440), 1u);
+    CHECK_EQ(FragmentsFor(1441), 2u);
+    CHECK_EQ(FragmentsFor(182u * 1440u), 182u);
+    CHECK_EQ(FragmentsFor(182u * 1440u + 1), 183u);
+    CHECK_EQ(FragmentsFor(0xFFFFFFFFu), 2982617u);  // (no overflow: AlignUp in 64 bits would give the same)
+    struct Game { u32 transfer, frags, blocks, last; };
+    static const Game kGames[] = {{32401664u, 22502u, 124u, 224u},   // Mario Party: Island Tour EUR (STUDIO 1.7)
+                                  {28109056u, 19521u, 108u, 256u},   // Luigi's Mansion EUR
+                                  {27568384u, 19145u, 106u, 1024u}}; // Mario Kart 7 EUR
+    for (const Game& g : kGames) {
+        CHECK_EQ(FragmentsFor(g.transfer), g.frags);
+        CHECK_EQ((FragmentsFor(g.transfer) + kBlockFragments - 1) / kBlockFragments, g.blocks);
+        CHECK_EQ(g.transfer - kFragmentBytes * (FragmentsFor(g.transfer) - 1), g.last);
+    }
+    // the Finish with a label (+0x0D: Azahar's client copies it into its answer) and next_ack (+0x14 BE32: Azahar does not read it)
+    {
+        u8 buf[kBufferBytes], lib[DLPH_MAX_FRAME];
+        CHECK_EQ(Finish(buf, kDlpRealLuigiSeed, 2, kRid, 0), kFinishBytes);
+        CHECK(Same(buf, Dialog("A5").bytes, kFinishBytes));  // label 2 and next_ack 0: the golden A5
+        for (u8 label : {static_cast<u8>(0x10), static_cast<u8>(0x80), static_cast<u8>(0xFF)}) {
+            for (u32 next : {0u, 1u, 0x01020304u}) {
+                std::memset(buf, 0xEE, sizeof buf);
+                CHECK_EQ(Finish(buf, kTxSeed, label, kRid, next), kFinishBytes);
+                CHECK_EQ(dlph_pk_finish_req(lib, kTxSeed, label, kRid, next), kFinishBytes);
+                CHECK(Same(buf, lib, kFinishBytes));
+                CHECK(buf[13] == label && buf[14] == kRid[0] && buf[15] == kRid[1] && buf[12] == 1 && buf[0x10] == 1);
+                CHECK_EQ(LoadBE32(buf + 0x14), next);
+                CHECK_EQ(buf[kFinishBytes], 0xEE);
+                const Packet r = FromHost(buf, kFinishBytes);
+                CHECK(r.kind == Kind::Finish && r.seq == label);
+                // the fake client's answer carries the label back, and says what a client without content says
+                u8 ans[kBufferBytes];
+                CHECK_EQ(Reply(ans, kTxSeed, r), kFinishAckBytes);
+                const Packet q = FromClient(ans, kFinishAckBytes);
+                CHECK(q.kind == Kind::FinishAck && q.seq == label && q.finished && !q.needs_content && q.seq_ack == 0);
+            }
+        }
+        // the four-argument Finish is the five-argument one with next_ack 0
+        u8 four[kBufferBytes];
+        CHECK_EQ(Finish(four, kTxSeed, 0x33, kRid), kFinishBytes);
+        CHECK_EQ(Finish(buf, kTxSeed, 0x33, kRid, 0), kFinishBytes);
+        CHECK(Same(four, buf, kFinishBytes));
+    }
+    // the FinishAck read whole: the golden A6, and Azahar's answers in the middle of a block, at its end and at the end of the download
+    {
+        const Packet g = FromClient(Dialog("A6").bytes, kFinishAckBytes);
+        CHECK(g.kind == Kind::FinishAck && g.finished && !g.needs_content && g.seq_ack == 0);
+        struct Ack { u8 label, finished, needs; u32 seq_ack; };
+        static const Ack kAcks[] = {{0x10, 0, 1, 0}, {0x11, 1, 1, 1}, {0x37, 0, 1, 5}, {0xFF, 1, 1, 124}, {0x42, 1, 0, 123}, {0x43, 1, 0, 0x01020304}};
+        for (const Ack& k : kAcks) {
+            const std::vector<u8> a = ModelFinishAck(k.label, kRid, k.finished, k.needs, k.seq_ack);
+            const Packet r = FromClient(a.data(), a.size());
+            CHECK(r.kind == Kind::FinishAck && r.why == Why::Ok);
+            CHECK_EQ(r.seq, k.label);
+            CHECK(r.rid[0] == kRid[0] && r.rid[1] == kRid[1]);
+            CHECK_EQ(r.finished, k.finished != 0);
+            CHECK_EQ(r.needs_content, k.needs != 0);
+            CHECK_EQ(r.seq_ack, k.seq_ack);
+        }
+        // finished and seq_ack belong to the FinishAck only: an A4, an A2 and an A9 read them as zero
+        for (const char* id : {"A2", "A4", "A9"}) {
+            const Packet r = FromClient(Dialog(id).bytes, Dialog(id).size);
+            CHECK(r.why == Why::Ok && !r.finished && r.seq_ack == 0);
+        }
+        // a FinishAck one byte short (its size coherent) is refused, finished and seq_ack zero
+        std::vector<u8> a = ModelFinishAck(0x20, kRid, 1, 1, 9);
+        a.pop_back();
+        StoreBE16(a.data() + 4, static_cast<u16>(a.size()));
+        const Packet r = FromClient(a.data(), a.size());
+        CHECK(r.kind == Kind::None && r.why == Why::Length && !r.finished && r.seq_ack == 0);
+    }
+}
+
 int main() {
     TestChecksums();
     TestAnnounce();
@@ -630,6 +826,7 @@ int main() {
     TestParseGolden();
     TestParseRefusals();
     TestChecksumEdges();
+    TestContent();
     std::printf("dlp_real_wire_test: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

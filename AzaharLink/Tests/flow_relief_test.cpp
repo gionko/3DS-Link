@@ -70,6 +70,10 @@ void TestTitles() {
                 CHECK_EQ(app_rules.worker_off_core1, is_app && want.worker_off_core1);
                 CHECK_EQ(app_rules.late_soc_block, is_app && want.late_soc_block);
                 CHECK_EQ(app_rules.soc_guest, is_app && want.soc_guest);
+                // the rule of the HLE (1.1.5, issue 14): RulesFor's, the application and its child alike - the plugin reads it with RulesFor, so a
+                // prepared child gets its game's through rules_id_ - and AppRulesFor gives the child none, as for every rule
+                CHECK_EQ(got.status_yield_ns, want.status_yield_ns);
+                CHECK_EQ(app_rules.status_yield_ns, is_app ? want.status_yield_ns : 0u);
                 CHECK_EQ(flow::IsDenseTitle(id), relief);
                 CHECK_EQ(std::string(title_rules::NameOf(id)), std::string(row.name));
                 CHECK(title_rules::SameGame(id, app) && title_rules::SameGame(child, id));
@@ -97,6 +101,7 @@ void TestTitles() {
             CHECK(want.cap_drop_max <= title_rules::kCapDropMaxBound);
             CHECK(want.send_budget_bytes == 0 ||
                   (want.send_budget_bytes >= title_rules::kSendBudgetMin && want.send_budget_bytes <= title_rules::kSendBudgetMax));
+            CHECK(want.status_yield_ns <= title_rules::kStatusYieldNsMax);
         }
         CHECK(ids >= 1);
     }
@@ -129,6 +134,7 @@ void TestTitles() {
         const title_rules::Rules none = title_rules::RulesFor(id);
         CHECK(none.same_frame_ms == 0 && none.hand_over_burst == 1 && none.cap_drop_max == 0 && !none.host_keeps_to_its_game && none.send_budget_bytes == 0 &&
               !none.worker_off_core1 && !none.late_soc_block && !none.soc_guest);
+        CHECK_EQ(none.status_yield_ns, 0u); // (1.1.5, issue 14: GetConnectionStatus answers at once)
         CHECK_EQ(std::string(title_rules::NameOf(id)), std::string(""));
         CHECK(!title_rules::SameGame(id, id));
         CHECK(title_rules::DlpOf(id).mode == DlpGameMode::None);
@@ -153,10 +159,39 @@ void TestTitles() {
                   none.send_budget_bytes == 0 && !none.worker_off_core1 && !none.late_soc_block && !none.soc_guest);
             const title_rules::Rules start = title_rules::AppRulesFor(each);
             CHECK(!start.worker_off_core1 && !start.late_soc_block && !start.soc_guest);
+            CHECK_EQ(none.status_yield_ns, 0u);
         }
         CHECK(std::string(title_rules::NameOf(id)) != std::string(""));
     }
     CHECK_EQ(dlp_only, std::size_t(4));
+    // Culdcept (1.1.5, issue 14; the user's decision of 2026-12-07): its row turns on the rule of the HLE and nothing else - GetConnectionStatus gives
+    // the core up for 0.1 ms before it answers - for the application and its Download Play child (RulesFor); no start-up rule, no relief, no
+    // Download Play column. The catalogue has one id of its family (ACB): Japan 39A00.
+    {
+        const u64 culdcept = 0x0004000000039A00ull;
+        for (const u64 id : {culdcept, u64{culdcept | 0x0000000100000000ull}}) {
+            CHECK_EQ(std::string(title_rules::NameOf(id)), std::string("Culdcept"));
+            const title_rules::Rules yield = title_rules::RulesFor(id);
+            CHECK_EQ(yield.status_yield_ns, 100000u);
+            CHECK(yield.same_frame_ms == 0 && yield.hand_over_burst == 1 && yield.cap_drop_max == 0 && !yield.host_keeps_to_its_game &&
+                  yield.send_budget_bytes == 0 && !yield.worker_off_core1 && !yield.late_soc_block && !yield.soc_guest);
+            CHECK(!flow::IsDenseTitle(id));
+            CHECK(title_rules::DlpOf(id).mode == DlpGameMode::None);
+        }
+        CHECK_EQ(title_rules::AppRulesFor(culdcept).status_yield_ns, 100000u);
+        // its prepared child's own id is in no row: the plugin reads the rule with the game's id, rules_id_ (Tests/plugin_dlp_test.cpp, StatusYieldTest)
+        CHECK_EQ(title_rules::RowOf(title_rules::PreparedOf(culdcept)), -1);
+        CHECK_EQ(title_rules::RulesFor(title_rules::PreparedOf(culdcept)).status_yield_ns, 0u);
+        // every other row has it off: one row turns it on, Culdcept's
+        std::size_t yielding = 0;
+        for (const title_rules::Row& each : title_rules::kRows) {
+            if (each.rules.status_yield_ns != 0) {
+                ++yielding;
+                CHECK_EQ(std::string(each.name), std::string("Culdcept"));
+            }
+        }
+        CHECK_EQ(yielding, std::size_t(1));
+    }
     static_assert(flow::IsDenseTitle(0x00040000000F8200ull), "a constant expression");
     CHECK(flow::MoreThisRound(1, 16, true));
     CHECK(flow::MoreThisRound(15, 16, true));
